@@ -7,16 +7,24 @@ use pcbmaxxin_core::{Board, Knobs, Side, TrackSegment, Via};
 
 use crate::PnrError;
 
-/// Export a KiCad `Board` to Specctra `.dsn` format for Freerouting / external routers.
+/// Export a KiCad `Board` to Specctra `.dsn` format for Freerouting / `viahop`.
 /// Uses `um` (micrometers) integer resolution and Y-up Specctra coordinates (negating KiCad Y).
-pub fn export_specctra_dsn(board: &Board, knobs: &Knobs, path: &Path) -> Result<(), PnrError> {
+/// Any `protected_segs` / `protected_vias` (e.g. frozen Stage-1 power stitching) are emitted
+/// inside `(wiring ... (type protect))` so the router routes cleanly around them.
+pub fn export_specctra_dsn(
+    board: &Board,
+    knobs: &Knobs,
+    protected_segs: &[TrackSegment],
+    protected_vias: &[Via],
+    path: &Path,
+) -> Result<(), PnrError> {
     let mut out = String::with_capacity(64 * 1024);
     let to_um = |mm: f64| -> i64 { (mm * 1000.0).round() as i64 };
     let y_um = |mm: f64| -> i64 { -(mm * 1000.0).round() as i64 };
 
     out.push_str("(pcb \"pcbmaxxin.dsn\"\n");
     out.push_str("  (parser\n    (string_quote \")\n    (space_in_quoted_tokens on)\n    (host_cad \"pcbmaxxin\")\n    (host_version \"0.1\")\n  )\n");
-    out.push_str("  (resolution um 10)\n  (unit um)\n");
+    out.push_str("  (resolution um 1)\n  (unit um)\n");
 
     // Structure: layers, boundary, via, default rule.
     out.push_str("  (structure\n");
@@ -175,7 +183,7 @@ pub fn export_specctra_dsn(board: &Board, knobs: &Knobs, path: &Path) -> Result<
             net_pins
                 .entry(pad.net_id)
                 .or_default()
-                .push(format!("\"{}\"-\"{}\"", escape_dsn(&fp.refdes), escape_dsn(&pin_id)));
+                .push(format!("\"{}-{}\"", escape_dsn(&fp.refdes), escape_dsn(&pin_id)));
         }
     }
 
@@ -198,7 +206,40 @@ pub fn export_specctra_dsn(board: &Board, knobs: &Knobs, path: &Path) -> Result<
         "    (class kicad_default {}\n      (circuit (use_via \"Via_{via_d}\"))\n      (rule (width {tw}) (clearance {clr}))\n    )\n  )\n",
         class_nets.join(" ")
     ));
-    out.push_str("  (wiring)\n)\n");
+
+    // Protected pre-routed wiring (e.g. frozen Stage-1 power/GND stitching stubs & vias).
+    out.push_str("  (wiring\n");
+    for seg in protected_segs {
+        let nname = board
+            .net_name_by_id
+            .get(&seg.net_id)
+            .cloned()
+            .unwrap_or_else(|| format!("NET_{}", seg.net_id));
+        out.push_str(&format!(
+            "    (wire (path \"{}\" {} {} {} {} {}) (net \"{}\") (type protect))\n",
+            seg.layer,
+            to_um(seg.width),
+            to_um(seg.x0),
+            y_um(seg.y0),
+            to_um(seg.x1),
+            y_um(seg.y1),
+            escape_dsn(&nname),
+        ));
+    }
+    for via in protected_vias {
+        let nname = board
+            .net_name_by_id
+            .get(&via.net_id)
+            .cloned()
+            .unwrap_or_else(|| format!("NET_{}", via.net_id));
+        out.push_str(&format!(
+            "    (via \"Via_{via_d}\" {} {} (net \"{}\") (type protect))\n",
+            to_um(via.x),
+            y_um(via.y),
+            escape_dsn(&nname),
+        ));
+    }
+    out.push_str("  )\n)\n");
 
     std::fs::write(path, out).map_err(|e| PnrError::Drc(format!("failed writing DSN: {e}")))?;
     Ok(())
@@ -321,6 +362,38 @@ pub fn import_specctra_ses(board: &mut Board, knobs: &Knobs, ses_path: &Path) ->
     let n_vias = vias.len();
     board.append_routes(segments, vias);
     Ok((n_segs, n_vias))
+}
+
+/// Run `viahop` pure-Rust Specctra DSN/SES octilinear router in-process.
+pub fn run_viahop_inprocess(
+    dsn_path: &Path,
+    ses_path: &Path,
+    max_passes: usize,
+) -> Result<(), PnrError> {
+    let dsn_text = std::fs::read_to_string(dsn_path)
+        .map_err(|e| PnrError::Drc(format!("failed reading DSN for viahop: {e}")))?;
+    let design = viahop::DsnDesign::parse(&dsn_text)
+        .map_err(|e| PnrError::Drc(format!("viahop DSN parse error: {e}")))?;
+    let empty_ignored = std::collections::HashSet::new();
+    let board = viahop::Board::from_dsn_with_options(
+        &design,
+        &empty_ignored,
+        Some(false),
+        viahop::BoardOptions::default(),
+    )
+    .map_err(|e| PnrError::Drc(format!("viahop board build error: {e}")))?;
+    let config = viahop::RouterConfig {
+        max_passes,
+        optimize: true,
+        edge_clearance_um: Some(500.0),
+        hole_to_hole_um: Some(250.0),
+        ..viahop::RouterConfig::default()
+    };
+    let res = viahop::route_board(&board, &config);
+    let ses_text = viahop::ses::write_ses(&design, &board, &res.routes);
+    std::fs::write(ses_path, ses_text)
+        .map_err(|e| PnrError::Drc(format!("failed writing viahop SES: {e}")))?;
+    Ok(())
 }
 
 /// Run Freerouting headless via `freerouting` (or `nix-shell -p freerouting`) on a DSN file.

@@ -8,7 +8,7 @@ pub mod route;
 
 pub use delaunay_route::run_delaunay_routing;
 pub use drc::{DrcReport, run_kicad_drc};
-pub use dsn::{export_specctra_dsn, import_specctra_ses, run_freerouting_cli};
+pub use dsn::{export_specctra_dsn, import_specctra_ses, run_freerouting_cli, run_viahop_inprocess};
 pub use fanout::{EscapePort, FanoutResult, FanoutSummary, run_template_fanout};
 pub use place::{PlaceSummary, run_placement};
 pub use relax::{RelaxSummary, run_trace_relaxation};

@@ -25,6 +25,7 @@ spade = "2.15"
 thiserror = "2"
 tiny-skia = "0.12"
 toml = "0.8"
+viahop = "0.2"
 
 [workspace.lints.rust]
 unsafe_code = "warn"

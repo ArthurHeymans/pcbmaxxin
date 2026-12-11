@@ -1,5 +1,7 @@
-use std::path::Path;
+use std::collections::{BTreeSet, HashSet};
+use std::path::{Path, PathBuf};
 
+use kiutils_kicad::SchematicFile;
 use serde::{Deserialize, Serialize};
 
 use crate::{Board, CoreError};
@@ -281,6 +283,108 @@ impl Knobs {
             ..Self::default()
         }
     }
+
+    /// Enrich starter knobs by walking a KiCad `.kicad_sch` hierarchy:
+    /// - each hierarchical sub-sheet becomes a functional placement `Cluster`
+    ///   containing all board-present footprints instantiated on that sheet,
+    /// - returns the number of sheet clusters added.
+    pub fn enrich_from_schematic(
+        &mut self,
+        board: &Board,
+        root_sch: &Path,
+    ) -> Result<usize, CoreError> {
+        let board_refs: HashSet<&str> = board
+            .footprints
+            .iter()
+            .map(|fp| fp.refdes.as_str())
+            .collect();
+        let mut visited: HashSet<PathBuf> = HashSet::new();
+        let mut sheet_clusters: Vec<(String, Vec<String>)> = Vec::new();
+        collect_schematic_sheets(root_sch, None, &board_refs, &mut visited, &mut sheet_clusters)?;
+
+        let existing_names: HashSet<String> =
+            self.clusters.iter().map(|c| c.name.clone()).collect();
+        let mut added = 0usize;
+        for (name, members) in sheet_clusters {
+            if members.len() < 2 || existing_names.contains(&name) {
+                continue;
+            }
+            self.clusters.push(Cluster {
+                name,
+                members,
+                weight: 2.5,
+            });
+            added += 1;
+        }
+        Ok(added)
+    }
+}
+
+fn collect_schematic_sheets(
+    sch_path: &Path,
+    sheet_label: Option<&str>,
+    board_refs: &HashSet<&str>,
+    visited: &mut HashSet<PathBuf>,
+    out: &mut Vec<(String, Vec<String>)>,
+) -> Result<(), CoreError> {
+    let canonical = sch_path
+        .canonicalize()
+        .unwrap_or_else(|_| sch_path.to_path_buf());
+    if !visited.insert(canonical) {
+        return Ok(());
+    }
+
+    let doc = SchematicFile::read(sch_path)?;
+    let ast = doc.ast();
+
+    if let Some(label) = sheet_label {
+        let members: Vec<String> = ast
+            .symbols
+            .iter()
+            .filter(|s| !s.dnp && s.on_board != Some(false))
+            .filter_map(|s| s.reference.as_deref())
+            .filter(|r| !r.starts_with('#') && board_refs.contains(r))
+            .map(ToOwned::to_owned)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if members.len() >= 2 {
+            let slug: String = label
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() {
+                        c.to_ascii_lowercase()
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            let clean = slug.trim_matches('_');
+            if !clean.is_empty() {
+                out.push((format!("sheet_{clean}"), members));
+            }
+        }
+    }
+
+    let parent_dir = sch_path.parent().unwrap_or_else(|| Path::new("."));
+    for sheet in &ast.sheets {
+        let Some(filename) = sheet.filename.as_deref() else {
+            continue;
+        };
+        let child_path = parent_dir.join(filename);
+        if !child_path.exists() {
+            continue;
+        }
+        let label = sheet
+            .name
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| Path::new(filename).file_stem().and_then(|s| s.to_str()))
+            .unwrap_or("subsheet");
+        collect_schematic_sheets(&child_path, Some(label), board_refs, visited, out)?;
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]

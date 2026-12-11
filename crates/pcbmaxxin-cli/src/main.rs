@@ -7,7 +7,7 @@ use pcbmaxxin_gpu::gpu_available;
 use pcbmaxxin_pnr::{
     DrcReport, PlaceSummary, RelaxSummary, RouteSummary, export_specctra_dsn, import_specctra_ses,
     run_delaunay_routing, run_freerouting_cli, run_kicad_drc, run_placement, run_routing,
-    run_template_fanout, run_trace_relaxation,
+    run_template_fanout, run_trace_relaxation, run_viahop_inprocess,
 };
 use serde::Serialize;
 
@@ -31,6 +31,9 @@ enum Cmd {
         knobs: Option<PathBuf>,
         #[arg(long)]
         init_knobs: Option<PathBuf>,
+        /// Optional root .kicad_sch for hierarchical cluster inference (defaults to sibling .kicad_sch)
+        #[arg(long)]
+        sch: Option<PathBuf>,
         #[arg(long)]
         render: Option<PathBuf>,
     },
@@ -100,15 +103,18 @@ enum Cmd {
         #[arg(long)]
         render: Option<PathBuf>,
     },
-    /// Run Freerouting baseline via Specctra DSN/SES + power stitching + KiCad DRC
+    /// Run octilinear Specctra router (pure-Rust `viahop` or `freerouting`) + frozen power fanout + KiCad DRC
     Freeroute {
         board: PathBuf,
         #[arg(short, long)]
         output: PathBuf,
         #[arg(long)]
         knobs: Option<PathBuf>,
-        #[arg(long, default_value_t = 20)]
+        #[arg(long, default_value_t = 12)]
         passes: usize,
+        /// Use pure-Rust `viahop` in-process instead of Java `freerouting`
+        #[arg(long)]
+        viahop: bool,
         #[arg(long)]
         drc: bool,
         #[arg(long)]
@@ -182,6 +188,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             board: board_path,
             knobs: knobs_path,
             init_knobs,
+            sch,
             render,
         } => {
             let board = Board::load(&board_path)?;
@@ -189,12 +196,24 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let (metrics, cong) = evaluate_board(&board, &knobs);
 
             if let Some(out_k) = init_knobs {
-                let starter = Knobs::starter_from_board(&board);
+                let mut starter = Knobs::starter_from_board(&board);
+                let sch_path = sch.or_else(|| {
+                    let sibling = board_path.with_extension("kicad_sch");
+                    sibling.exists().then_some(sibling)
+                });
+                let sheet_clusters = if let Some(sp) = sch_path.as_deref() {
+                    starter.enrich_from_schematic(&board, sp)?
+                } else {
+                    0
+                };
                 starter.save(&out_k)?;
                 if !cli.json {
                     println!(
-                        "Wrote starter knobs ({} anchors) to {}",
+                        "Wrote starter knobs ({} anchors, {} clusters [{} from schematic], {} pin bindings) to {}",
                         starter.anchors.len(),
+                        starter.clusters.len(),
+                        sheet_clusters,
+                        starter.pin_bindings.len(),
                         out_k.display()
                     );
                 }
@@ -472,6 +491,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             output,
             knobs: knobs_path,
             passes,
+            viahop: use_viahop,
             drc,
             render,
         } => {
@@ -486,7 +506,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let ses_path = tmp.join("board.ses");
             let _ = std::fs::remove_file(&ses_path);
 
-            // Add frozen power/GND stitching vias first, then let Freerouting route signal nets.
+            // Generate frozen Stage-1 power/GND stitching stubs & vias and lock them inside DSN (wiring).
             let fan = run_template_fanout(&board, &knobs);
             let pwr_segs: Vec<_> = fan
                 .segments
@@ -495,8 +515,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .collect();
             let pwr_vias = fan.vias;
 
-            export_specctra_dsn(&board, &knobs, &dsn_path)?;
-            run_freerouting_cli(&dsn_path, &ses_path, passes)?;
+            export_specctra_dsn(&board, &knobs, &pwr_segs, &pwr_vias, &dsn_path)?;
+            let engine = if use_viahop {
+                run_viahop_inprocess(&dsn_path, &ses_path, passes)?;
+                "viahop-rust"
+            } else {
+                run_freerouting_cli(&dsn_path, &ses_path, passes)?;
+                "freerouting"
+            };
             let (fr_segs, fr_vias) = import_specctra_ses(&mut board, &knobs, &ses_path)?;
             board.append_routes(pwr_segs, pwr_vias);
             board.save(&output)?;
@@ -506,7 +532,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 render_board_png(&board, &knobs, None, &png_path, 1600)?;
             }
             println!(
-                "Freerouting ({passes} passes) in {:.1} s: {} segs, {} sig vias (+ {} pwr vias) | octilinear {:.1}%, off-axis exits: {}",
+                "{engine} ({passes} passes) in {:.1} s: {} segs, {} sig vias (+ {} pwr vias) | octilinear {:.1}%, off-axis exits: {}",
                 t0.elapsed().as_secs_f64(),
                 fr_segs,
                 fr_vias,
