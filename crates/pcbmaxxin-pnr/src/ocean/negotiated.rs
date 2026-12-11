@@ -705,7 +705,7 @@ impl Solver<'_> {
             }
             for reverse in [false, true] {
                 nets[idx].route.occupy(&mut self.grid, false);
-                let trial = self.propose(&nets[idx], Mode::Negotiate(150), reverse);
+                let trial = self.propose(&nets[idx], Mode::Rescue(150), reverse);
                 if trial.paths.len() < nets[idx].routable.len() {
                     nets[idx].route.occupy(&mut self.grid, true);
                     continue;

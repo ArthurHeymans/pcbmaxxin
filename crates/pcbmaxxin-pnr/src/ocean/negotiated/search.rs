@@ -18,6 +18,8 @@ const DIRS: [(isize, isize, u32); 8] = [
 #[derive(Clone, Copy)]
 pub(super) enum Mode {
     Negotiate(u32),
+    // Rescue tries both directions explicitly, even on dense boards.
+    Rescue(u32),
     Legal,
 }
 
@@ -28,7 +30,7 @@ impl Mode {
         }
         match self {
             Self::Legal => (cell.demand == 0).then_some(0),
-            Self::Negotiate(price) => {
+            Self::Negotiate(price) | Self::Rescue(price) => {
                 Some(cell.history as u32 + price * (cell.demand as u32).min(4))
             }
         }
