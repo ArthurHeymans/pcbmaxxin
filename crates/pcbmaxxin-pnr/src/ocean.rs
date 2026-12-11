@@ -3274,7 +3274,7 @@ fn eliminate_vias_single_layer_astar(
     let mut parent = vec![u32::MAX; n2d];
     let mut visited: Vec<usize> = Vec::with_capacity(4096);
     let mut heap: BinaryHeap<Reverse<(u32, usize)>> = BinaryHeap::new();
-    let clr_check = clearance_mm + 0.012;
+    let clr_check = clearance_mm + 0.005;
 
     for ci in 0..chains.len() {
         let net_id = chains[ci].net_id;
@@ -3832,7 +3832,8 @@ fn ripup_clearance_violators(
     }
 
     // 3. Reroute each violating chain on its own layer (0.125 mm GPU 8-dir wavefront) with
-    //    STRICT per-chain monotonic acceptance and high via cost (nudge on same layer first!).
+    //    STRICT per-chain monotonic acceptance and NO new vias (`via_owner = u32::MAX`)!
+    via_owner.fill(u32::MAX);
     let via_cost_steps = 500_000u32;
     let margin = ((5.0 / f_pitch).ceil() as usize).max(24);
     let mut cur_total: f64 = scores.iter().sum();
@@ -4150,9 +4151,15 @@ fn rescue_unconnected_conns(
     let mut f_via_static = vec![0u32; n2d];
 
     // Exact cell-center rounded-box obstacle rasterization:
-    // Use `0.25 mm` on ultra-fine 0.125mm pitch (unblocks 0.50mm USB-C/QFN twin pins; GPU shove polishes to 0.30mm!).
-    let pad_inf = 0.5 * knobs.route.trace_width_mm + 0.85 * knobs.route.clearance_mm;
-    let via_inf = 0.5 * knobs.route.via_diameter_mm + knobs.route.clearance_mm + 0.05;
+    // On `0.125 mm` rescue, use `0.225 mm` so off-grid `0.40 mm`-pitch QFN pads (BL616 U1 USB_DP/DM)
+    // and `0.50 mm` pads (U5/U8/J7) unblock cleanly; `prepend_append_axial_pad_exits` snaps actual
+    // copper to the exact pad centerline (`>= 0.200 mm` legal clearance!).
+    let pad_inf = if f_pitch <= 0.15 {
+        0.225
+    } else {
+        0.5 * knobs.route.trace_width_mm + 0.85 * knobs.route.clearance_mm
+    };
+    let via_inf = 0.5 * knobs.route.via_diameter_mm + knobs.route.clearance_mm + 0.06;
     for (o_idx, obs) in obstacles.iter().enumerate() {
         let is_escape = o_idx >= pad_obs_len && o_idx < base_obs_len;
         let cur_inf = if is_escape { 0.04 } else { pad_inf };
@@ -4275,7 +4282,7 @@ fn rescue_unconnected_conns(
         }
     }
     for v in sig_vias.iter() {
-        let r_via = v.size + knobs.route.clearance_mm + 0.05;
+        let r_via = v.size + knobs.route.clearance_mm + 0.10;
         let r_trace = 0.5 * v.size + 0.5 * knobs.route.trace_width_mm + knobs.route.clearance_mm + 0.015;
         let gx0 = (((v.x - r_via - x0) / f_pitch).floor() as isize).clamp(0, (nx - 1) as isize) as usize;
         let gx1 = (((v.x + r_via - x0) / f_pitch).ceil() as isize).clamp(0, (nx - 1) as isize) as usize;
@@ -4350,7 +4357,6 @@ fn rescue_unconnected_conns(
         if path.is_empty() {
             continue;
         }
-        rescued += 1;
         let conn = &missing_owned[mi];
         if path.len() == 1 {
             if let Some(ch) = OctiChain::from_polyline(
@@ -4358,9 +4364,10 @@ fn rescue_unconnected_conns(
                 sig_layers[path[0].2].clone(),
                 knobs.route.trace_width_mm,
                 &[conn.src_xy, conn.dst_xy],
-                0.25,
+                0.15,
             ) {
                 chains.push(ch);
+                rescued += 1;
             }
             continue;
         }
@@ -4381,6 +4388,8 @@ fn rescue_unconnected_conns(
                 }
             }
         }
+        let mut cand_chains: Vec<OctiChain> = Vec::new();
+        let mut cand_vias: Vec<Via> = Vec::new();
         let mut run_start = 0usize;
         for k in 1..path.len() {
             if path[k].2 != path[k - 1].2 {
@@ -4397,12 +4406,12 @@ fn rescue_unconnected_conns(
                     sig_layers[path[run_start].2].clone(),
                     knobs.route.trace_width_mm,
                     &pts,
-                    0.30,
+                    0.15,
                 ) {
-                    chains.push(ch);
+                    cand_chains.push(ch);
                 }
                 let (vx, vy) = to_world(path[k - 1].0, path[k - 1].1);
-                sig_vias.push(Via {
+                cand_vias.push(Via {
                     x: vx,
                     y: vy,
                     size: knobs.route.via_diameter_mm,
@@ -4426,9 +4435,31 @@ fn rescue_unconnected_conns(
             sig_layers[path[run_start].2].clone(),
             knobs.route.trace_width_mm,
             &pts,
-            0.30,
+            0.15,
         ) {
-            chains.push(ch);
+            cand_chains.push(ch);
+        }
+        // Reject any rescued path whose new via violates foreign pad/via clearance!
+        let via_req_pad = 0.5 * knobs.route.via_diameter_mm + knobs.route.clearance_mm;
+        let via_req_via = knobs.route.via_diameter_mm + knobs.route.clearance_mm;
+        let vias_ok = cand_vias.iter().all(|v| {
+            let obs_ok = obstacles.iter().all(|o| {
+                if o.net_id == v.net_id {
+                    return true;
+                }
+                let ddx = ((v.x - o.x as f64).abs() - o.hw as f64).max(0.0);
+                let ddy = ((v.y - o.y as f64).abs() - o.hh as f64).max(0.0);
+                ddx.hypot(ddy) >= via_req_pad - 0.005
+            });
+            let sv_ok = sig_vias.iter().all(|sv| {
+                sv.net_id == v.net_id || (v.x - sv.x).hypot(v.y - sv.y) >= via_req_via - 0.005
+            });
+            obs_ok && sv_ok
+        });
+        if vias_ok && !cand_chains.is_empty() {
+            chains.extend(cand_chains);
+            sig_vias.extend(cand_vias);
+            rescued += 1;
         }
     }
     rescued
