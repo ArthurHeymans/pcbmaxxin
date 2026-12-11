@@ -1512,7 +1512,7 @@ pub fn run_ocean_routing(
         // Final exact 0.0625mm (8 cells = 0.50mm pitch!) local-window micro-rescue (with 1-2 blocker rip-up!)
         // + 2-pass clearance zeroing!
         let mut micro_rescued = 0usize;
-        for _mr in 0..5 {
+        for _mr in 0..3 {
             let r = micro_rescue_unconnected(
                 &conns,
                 &port_to_raw,
@@ -1527,7 +1527,7 @@ pub fn run_ocean_routing(
                 &pad_extents,
             );
             micro_rescued += r;
-            if r == 0 {
+            if r < 2 {
                 break;
             }
             sync_via_obstacles(&mut obstacles, &sig_vias);
@@ -5633,6 +5633,31 @@ fn local_micro_astar(
             }
         }
     }
+    // Also prevent same-net via hole_to_hole collisions against existing signal vias!
+    if allow_vias {
+        let same_via_r = knobs.route.via_drill_mm + 0.25;
+        for sv in sig_vias {
+            if sv.net_id != net_id {
+                continue;
+            }
+            if sv.x + same_via_r < bx0 || sv.x - same_via_r > bx1 || sv.y + same_via_r < by0 || sv.y - same_via_r > by1 {
+                continue;
+            }
+            let vgx0 = (((sv.x - same_via_r - bx0) / pitch).floor() as isize).clamp(0, (nx - 1) as isize) as usize;
+            let vgx1 = (((sv.x + same_via_r - bx0) / pitch).ceil() as isize).clamp(0, (nx - 1) as isize) as usize;
+            let vgy0 = (((sv.y - same_via_r - by0) / pitch).floor() as isize).clamp(0, (ny - 1) as isize) as usize;
+            let vgy1 = (((sv.y + same_via_r - by0) / pitch).ceil() as isize).clamp(0, (ny - 1) as isize) as usize;
+            for gy in vgy0..=vgy1 {
+                let cy = by0 + gy as f64 * pitch;
+                for gx in vgx0..=vgx1 {
+                    let cx = bx0 + gx as f64 * pitch;
+                    if (cx - sv.x).hypot(cy - sv.y) < same_via_r {
+                        via_blocked[gy * nx + gx] = true;
+                    }
+                }
+            }
+        }
+    }
 
     // 2. Foreign chains (exact Euclidean distance to segment).
     let via_seg_r = 0.5 * knobs.route.via_diameter_mm + 0.5 * knobs.route.trace_width_mm + knobs.route.clearance_mm + 0.02;
@@ -5890,7 +5915,13 @@ fn micro_rescue_unconnected(
     all_layers_mask: u32,
     pad_extents: &[(u32, f64, f64, f64, f64)],
 ) -> usize {
-    let pairs = find_unconnected_pairs(conns, port_to_raw, chains, sig_vias);
+    let mut pairs = find_unconnected_pairs(conns, port_to_raw, chains, sig_vias);
+    pairs.sort_by(|a, b| {
+        (a.1.0 - a.2.0)
+            .hypot(a.1.1 - a.2.1)
+            .total_cmp(&(b.1.0 - b.2.0).hypot(b.1.1 - b.2.1))
+    });
+    pairs.truncate(90);
     let mut rescued = 0usize;
     let mut local_obs: Vec<StaticObs> = obstacles.to_vec();
 
@@ -6144,9 +6175,102 @@ fn micro_rescue_unconnected(
     rescued
 }
 
+/// Fast O(local) violation score of a small set of candidate chains (`cands`) plus optional `new_vias`
+/// against static `obstacles` and all foreign `chains` (excluding `skip_ci`), matching `chain_violation_scores`.
+fn local_candidate_violation_score(
+    cands: &[OctiChain],
+    new_vias: &[Via],
+    skip_ci: usize,
+    chains: &[OctiChain],
+    obstacles: &[StaticObs],
+    sig_layers: &[String],
+    eff_clr: f64,
+) -> f64 {
+    let mut score = 0.0;
+    for ch in cands {
+        let li = sig_layers.iter().position(|l| l == &ch.layer).unwrap_or(0) as u32;
+        let lbit = 1u32 << li;
+        let hw = 0.5 * ch.width;
+        let obs_req = hw + eff_clr;
+        let verts = ch.vertices();
+        let (mut bx0, mut by0, mut bx1, mut by1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+        for &(x, y) in &verts {
+            bx0 = bx0.min(x);
+            by0 = by0.min(y);
+            bx1 = bx1.max(x);
+            by1 = by1.max(y);
+        }
+        let pad_m = obs_req + 0.05;
+        for o in obstacles {
+            if (o.layer_mask & lbit) == 0 || o.net_id == ch.net_id {
+                continue;
+            }
+            let (ox0, oy0, ox1, oy1) = ((o.x - o.hw) as f64, (o.y - o.hh) as f64, (o.x + o.hw) as f64, (o.y + o.hh) as f64);
+            if ox1 + pad_m < bx0 || ox0 - pad_m > bx1 || oy1 + pad_m < by0 || oy0 - pad_m > by1 {
+                continue;
+            }
+            for w in verts.windows(2) {
+                let d = seg_box_dist(w[0], w[1], ox0, oy0, ox1, oy1);
+                if d < obs_req {
+                    let pen = obs_req - d;
+                    score += if d < hw { 10.0 * pen + 1.0 } else { pen };
+                }
+            }
+        }
+        for (oci, och) in chains.iter().enumerate() {
+            if oci == skip_ci || och.net_id == ch.net_id || och.layer != ch.layer {
+                continue;
+            }
+            let req = hw + 0.5 * och.width + eff_clr;
+            let overts = och.vertices();
+            let mut obx0 = f64::INFINITY;
+            let mut oby0 = f64::INFINITY;
+            let mut obx1 = f64::NEG_INFINITY;
+            let mut oby1 = f64::NEG_INFINITY;
+            for &(x, y) in &overts {
+                obx0 = obx0.min(x);
+                oby0 = oby0.min(y);
+                obx1 = obx1.max(x);
+                oby1 = oby1.max(y);
+            }
+            if obx1 + req < bx0 || obx0 - req > bx1 || oby1 + req < by0 || oby0 - req > by1 {
+                continue;
+            }
+            for w in verts.windows(2) {
+                for ow in overts.windows(2) {
+                    let d = seg_seg_dist(w[0], w[1], ow[0], ow[1]);
+                    if d < req {
+                        let pen = req - d;
+                        // Factor 2.0 matches symmetric counting in `chain_violation_scores`.
+                        score += 2.0 * if d < hw + 0.5 * och.width { 10.0 * pen + 1.0 } else { pen };
+                    }
+                }
+            }
+        }
+    }
+    // Also penalize any newly added vias that infringe on foreign chains!
+    for v in new_vias {
+        let vr = 0.5 * v.size;
+        for (oci, och) in chains.iter().enumerate() {
+            if oci == skip_ci || och.net_id == v.net_id {
+                continue;
+            }
+            let req = vr + 0.5 * och.width + eff_clr;
+            for ow in och.vertices().windows(2) {
+                let d = seg_box_dist(ow[0], ow[1], v.x - vr, v.y - vr, v.x + vr, v.y + vr);
+                if d < req {
+                    let pen = req - d;
+                    score += if d < vr + 0.5 * och.width { 10.0 * pen + 1.0 } else { pen };
+                }
+            }
+        }
+    }
+    score
+}
+
 /// Final `0.0625 mm` local-window clearance zeroing: reroutes each remaining chain that violates
 /// `eff_clr` on an exact `62.5 um` grid (same-layer first, then 2-layer fallback), committing ONLY
-/// if total board `rstar` violation score strictly improves!
+/// if local board violation score strictly improves!
 #[allow(clippy::too_many_arguments)]
 fn micro_zero_clearance(
     chains: &mut Vec<OctiChain>,
@@ -6159,9 +6283,9 @@ fn micro_zero_clearance(
     pad_extents: &[(u32, f64, f64, f64, f64)],
     eff_clr: f64,
 ) -> usize {
-    let mut scores = chain_violation_scores(chains, obstacles, sig_layers, eff_clr);
-    let mut cur_total: f64 = scores.iter().sum();
-    if cur_total <= 1e-4 {
+    let scores = chain_violation_scores(chains, obstacles, sig_layers, eff_clr);
+    let init_total: f64 = scores.iter().sum();
+    if init_total <= 1e-4 {
         return 0;
     }
     let viols: Vec<usize> = scores
@@ -6180,13 +6304,22 @@ fn micro_zero_clearance(
 
     let mut local_obs: Vec<StaticObs> = obstacles.to_vec();
     for ci in viols {
-        if scores[ci] <= 1e-4 {
-            continue;
-        }
         let ch = chains[ci].clone();
         let Some(li) = sig_layers.iter().position(|l| l == &ch.layer) else {
             continue;
         };
+        let old_local = local_candidate_violation_score(
+            std::slice::from_ref(&ch),
+            &[],
+            ci,
+            chains,
+            &local_obs,
+            sig_layers,
+            eff_clr,
+        );
+        if old_local <= 1e-4 {
+            continue;
+        }
         let lmask = 1u32 << li;
         for &(clr_try, allow_vias) in &tries {
             let pad_inf = 0.5 * knobs.route.trace_width_mm + clr_try;
@@ -6211,38 +6344,40 @@ fn micro_zero_clearance(
                 allow_vias,
                 4.0,
             ) {
-                let old_len = chains.len();
-                let old_obs_len = local_obs.len();
-                chains[ci] = new_ch[0].clone();
-                for extra in new_ch.iter().skip(1) {
-                    chains.push(extra.clone());
-                }
-                for v in &new_v {
-                    local_obs.push(StaticObs {
-                        x: v.x as f32,
-                        y: v.y as f32,
-                        hw: (0.5 * v.size) as f32,
-                        hh: (0.5 * v.size) as f32,
-                        layer_mask: all_layers_mask,
-                        net_id: v.net_id,
-                    });
-                }
-                let next_scores = chain_violation_scores(chains, &local_obs, sig_layers, eff_clr);
-                let next_total: f64 = next_scores.iter().sum();
-                if next_total + 1e-4 < cur_total {
-                    cur_total = next_total;
-                    scores = next_scores;
+                let new_local = local_candidate_violation_score(
+                    &new_ch,
+                    &new_v,
+                    ci,
+                    chains,
+                    &local_obs,
+                    sig_layers,
+                    eff_clr,
+                );
+                if new_local + 1e-4 < old_local {
+                    chains[ci] = new_ch[0].clone();
+                    for extra in new_ch.iter().skip(1) {
+                        chains.push(extra.clone());
+                    }
+                    for v in &new_v {
+                        local_obs.push(StaticObs {
+                            x: v.x as f32,
+                            y: v.y as f32,
+                            hw: (0.5 * v.size) as f32,
+                            hh: (0.5 * v.size) as f32,
+                            layer_mask: all_layers_mask,
+                            net_id: v.net_id,
+                        });
+                    }
                     sig_vias.extend(new_v);
                     fixed += 1;
                     break;
-                } else {
-                    local_obs.truncate(old_obs_len);
-                    chains.truncate(old_len);
-                    chains[ci] = ch.clone();
                 }
             }
         }
     }
-    eprintln!("[ocean] micro_zero_clearance (0.0625mm): fixed={} remaining_score={:.3}", fixed, cur_total);
+    let final_total: f64 = chain_violation_scores(chains, &local_obs, sig_layers, eff_clr)
+        .iter()
+        .sum();
+    eprintln!("[ocean] micro_zero_clearance (0.0625mm): fixed={} remaining_score={:.3}", fixed, final_total);
     fixed
 }

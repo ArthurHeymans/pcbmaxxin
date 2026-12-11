@@ -314,36 +314,57 @@ pub fn run_template_fanout(board: &Board, knobs: &Knobs) -> FanoutResult {
                         })
                     })
             };
-            'search: for &(dx, dy) in &dirs {
-                for dist in [0.56, 0.65, 0.90, 1.15, 1.45, 1.80] {
+            let mut best_cand: Option<(f64, f64, f64)> = None;
+            for dist in [0.56, 0.65, 0.90, 1.15, 1.45, 1.80] {
+                for &(dx, dy) in &dirs {
                     let vx = wx + dx * dist;
                     let vy = wy + dy * dist;
                     if zone_hit_other_layer(vx, vy)
                         && via_clear(vx, vy, pad.net_id, &vias, &segments)
                         && seg_clear_with_vias(wx, wy, vx, vy, pad.net_id, lbit, &vias)
                     {
-                        segments.push(TrackSegment {
-                            x0: wx,
-                            y0: wy,
-                            x1: vx,
-                            y1: vy,
-                            width: tw,
-                            layer: layers[fp_layer].clone(),
-                            net_id: pad.net_id,
-                        });
-                        vias.push(Via {
-                            x: vx,
-                            y: vy,
-                            size: knobs.route.via_diameter_mm,
-                            drill: knobs.route.via_drill_mm,
-                            net_id: pad.net_id,
-                        });
-                        power_stubs += 1;
-                        power_vias += 1;
-                        placed = true;
-                        break 'search;
+                        // Prefer placing the power via on the open side away from nearby foreign pads!
+                        let probe = 1.6;
+                        let env = AABB::from_corners([vx - probe, vy - probe], [vx + probe, vy + probe]);
+                        let mut min_clr = probe;
+                        for o in tree.locate_in_envelope_intersecting(env) {
+                            if o.net_id == pad.net_id {
+                                continue;
+                            }
+                            let ddx = ((o.x0 - vx).max(0.0)).max((vx - o.x1).max(0.0));
+                            let ddy = ((o.y0 - vy).max(0.0)).max((vy - o.y1).max(0.0));
+                            min_clr = min_clr.min(ddx.hypot(ddy));
+                        }
+                        let score = min_clr - 0.15 * dist;
+                        if best_cand.is_none_or(|(bs, _, _)| score > bs) {
+                            best_cand = Some((score, vx, vy));
+                        }
                     }
                 }
+                if best_cand.is_some() {
+                    break;
+                }
+            }
+            if let Some((_, vx, vy)) = best_cand {
+                segments.push(TrackSegment {
+                    x0: wx,
+                    y0: wy,
+                    x1: vx,
+                    y1: vy,
+                    width: tw,
+                    layer: layers[fp_layer].clone(),
+                    net_id: pad.net_id,
+                });
+                vias.push(Via {
+                    x: vx,
+                    y: vy,
+                    size: knobs.route.via_diameter_mm,
+                    drill: knobs.route.via_drill_mm,
+                    net_id: pad.net_id,
+                });
+                power_stubs += 1;
+                power_vias += 1;
+                placed = true;
             }
             let _ = placed;
         }
