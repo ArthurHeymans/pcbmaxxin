@@ -283,7 +283,7 @@ extern "C" __global__ void octi_shove_step(
     float hit_w = 0.0f;
 
     // 1. Static obstacles (pads, vias, keepouts, locked fanout).
-    float obs_req = hw_i + clearance + 0.015f;
+    float obs_req = hw_i + clearance + 0.045f;
     for (unsigned int o = 0u; o < num_obs; ++o) {
         if ((obs_mask[o] & layer_bit) == 0u) continue;
         if (obs_net[o] == net_i) continue;
@@ -332,7 +332,7 @@ extern "C" __global__ void octi_shove_step(
         if (seg_layer[j] != layer_i || seg_net[j] == net_i) continue;
         float j_ax = seg_ax[j], j_ay = seg_ay[j];
         float j_bx = seg_bx[j], j_by = seg_by[j];
-        float req = hw_i + 0.5f * seg_width[j] + clearance + 0.015f;
+        float req = hw_i + 0.5f * seg_width[j] + clearance + 0.045f;
         if (fmaxf(j_ax, j_bx) + req < min_x || fminf(j_ax, j_bx) - req > max_x ||
             fmaxf(j_ay, j_by) + req < min_y || fminf(j_ay, j_by) - req > max_y) {
             continue;
@@ -507,8 +507,8 @@ extern "C" __global__ void octi_shove_step(
         let t0 = Instant::now();
         for iter in 0..problem.iterations {
             let frac = iter as f32 / problem.iterations.max(1) as f32;
-            let max_step = 0.25f32 * (1.0f32 - 0.5f32 * frac);
-            let pull_tight_w = 0.04f32 * (1.0f32 - 0.5f32 * frac);
+            let max_step = 0.12f32 * (1.0f32 - 0.75f32 * frac);
+            let pull_tight_w = if frac < 0.70 { 0.03f32 * (1.0f32 - frac) } else { 0.0f32 };
 
             {
                 let mut b = st.stream.launch_builder(&st.recompute_fn);

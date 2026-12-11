@@ -104,16 +104,28 @@ pub fn run_ocean_routing(
         .filter(|&id| id != 0)
         .collect();
     let locked_vias: Vec<Via> = fan.vias;
-    let locked_segs: Vec<TrackSegment> = fan.segments;
+    let power_stub_count = fan.summary.power_stubs;
+    let power_segs: Vec<TrackSegment> = fan.segments.iter().take(power_stub_count).cloned().collect();
+    let escape_segs: Vec<TrackSegment> = fan.segments.iter().skip(power_stub_count).cloned().collect();
     let power_vias = locked_vias.len();
-    // Map (fp_refdes, pad_name) -> EscapePort for multi-pin ICs so Stage 2 routes cleanly from ports.
-    let escape_by_pad: HashMap<(&str, &str), (f64, f64, &str)> = fan
+    // Map (fp_refdes, pad_name) -> (port_x, port_y, port_layer, escape_seg_idx) for multi-pin nets only.
+    let mut pad_count_by_net: HashMap<u32, usize> = HashMap::new();
+    for fp in &board.footprints {
+        for p in &fp.pads {
+            if p.net_id != 0 {
+                *pad_count_by_net.entry(p.net_id).or_default() += 1;
+            }
+        }
+    }
+    let escape_by_pad: HashMap<(&str, &str), (f64, f64, &str, usize)> = fan
         .ports
         .iter()
-        .map(|p| {
+        .enumerate()
+        .filter(|(_, p)| pad_count_by_net.get(&p.net_id).copied().unwrap_or(0) >= 2)
+        .map(|(idx, p)| {
             (
                 (p.fp_refdes.as_str(), p.pad_name.as_str()),
-                (p.x, p.y, p.layer.as_str()),
+                (p.x, p.y, p.layer.as_str(), idx),
             )
         })
         .collect();
@@ -205,8 +217,12 @@ pub fn run_ocean_routing(
             net_id: v.net_id,
         });
     }
-    // Add locked Stage-1 axial escape stubs as static obstacles so other nets clear them.
-    for s in &locked_segs {
+    // Add locked Stage-1 power stubs and multi-pin axial escape stubs as static obstacles.
+    for s in power_segs.iter().chain(
+        escape_segs
+            .iter()
+            .filter(|s| pad_count_by_net.get(&s.net_id).copied().unwrap_or(0) >= 2),
+    ) {
         if let Some(li) = layer_idx_of(&s.layer) {
             let cx = 0.5 * (s.x0 + s.x1);
             let cy = 0.5 * (s.y0 + s.y1);
@@ -236,7 +252,7 @@ pub fn run_ocean_routing(
     for v in &locked_vias {
         plane_anchors.entry(v.net_id).or_default().push((v.x, v.y));
     }
-    let stitched_pad_pts: Vec<(u32, f64, f64)> = locked_segs
+    let stitched_pad_pts: Vec<(u32, f64, f64)> = power_segs
         .iter()
         .flat_map(|s| [(s.net_id, s.x0, s.y0), (s.net_id, s.x1, s.y1)])
         .collect();
@@ -280,7 +296,7 @@ pub fn run_ocean_routing(
                     continue;
                 }
             }
-            let (route_pos, route_mask) = if let Some(&(ex, ey, elayer)) =
+            let (route_pos, route_mask) = if let Some(&(ex, ey, elayer, _)) =
                 escape_by_pad.get(&(fp.refdes.as_str(), pad.name.as_str()))
             {
                 let emask = layer_idx_of(elayer).map_or(mask, |li| 1u32 << li);
@@ -434,7 +450,8 @@ pub fn run_ocean_routing(
         }
     }
 
-    // Precompute via-clearance static owner per 2D cell (vias need larger radius than traces!).
+    // Precompute via-clearance static owner per 2D cell (vias need larger radius than traces,
+    // and drilled holes require hole-to-hole clearance EVEN on the same net!).
     let mut via_static_owner = vec![0u32; n2d];
     let via_inflate = 0.5 * knobs.route.via_diameter_mm + knobs.route.clearance_mm + 0.05;
     for obs in &obstacles {
@@ -444,11 +461,13 @@ pub fn run_ocean_routing(
         let gx1 = (((obs.x as f64 + rx - x0) / pitch).ceil() as isize).clamp(0, (nx - 1) as isize) as usize;
         let gy0 = (((obs.y as f64 - ry - y0) / pitch).floor() as isize).clamp(0, (ny - 1) as isize) as usize;
         let gy1 = (((obs.y as f64 + ry - y0) / pitch).ceil() as isize).clamp(0, (ny - 1) as isize) as usize;
+        // Any all-layer obstacle (thru-hole pad, locked via, keepout) blocks vias even on same net!
+        let is_drill_or_keepout = obs.net_id == 0 || obs.layer_mask == all_layers_mask;
         for gy in gy0..=gy1 {
             let row = gy * nx;
             for gx in gx0..=gx1 {
                 let cur = via_static_owner[row + gx];
-                let next = if obs.net_id == 0 {
+                let next = if is_drill_or_keepout {
                     u32::MAX
                 } else if cur == 0 || cur == obs.net_id {
                     obs.net_id
@@ -710,11 +729,24 @@ pub fn run_ocean_routing(
         }
     }
 
-    // Emit final copper: locked power fanout + 100%-octilinear signal chains + vias.
-    let mut final_segs = locked_segs;
+    // Emit final copper: locked power fanout + ONLY connected axial escape stubs + 100%-octilinear signal chains + vias.
+    let mut final_segs = power_segs;
     let mut sig_segs = Vec::new();
     for ch in &chains {
         sig_segs.extend(ch.to_track_segments());
+    }
+    // Keep only axial escape stubs whose outer port actually connects to a routed signal segment.
+    let routed_endpoints: Vec<(u32, f64, f64)> = sig_segs
+        .iter()
+        .flat_map(|s| [(s.net_id, s.x0, s.y0), (s.net_id, s.x1, s.y1)])
+        .collect();
+    for es in escape_segs {
+        let connected = routed_endpoints.iter().any(|&(nid, x, y)| {
+            nid == es.net_id && (x - es.x1).hypot(y - es.y1) < 0.08
+        });
+        if connected {
+            final_segs.push(es);
+        }
     }
     let octi_ok = all_octilinear(&sig_segs, 0.05);
     final_segs.extend(sig_segs);
@@ -913,13 +945,14 @@ where
                     let v = l * n2d + ngy * nx + ngx;
 
                     let is_dst = ngx == tx && ngy == ty;
-                    let near_pad = (ngx.abs_diff(sx) <= 1 && ngy.abs_diff(sy) <= 1)
-                        || (ngx.abs_diff(tx) <= 1 && ngy.abs_diff(ty) <= 1);
+                    let d_src = ngx.abs_diff(sx).max(ngy.abs_diff(sy));
+                    let d_dst = ngx.abs_diff(tx).max(ngy.abs_diff(ty));
+                    let near_d = d_src.min(d_dst);
                     let owner = static_owner[v];
                     let mut pad_exit_pen = 0u32;
                     if !is_dst && owner != 0 && owner != conn.net_id {
-                        if near_pad && !hard_blocked[v] {
-                            pad_exit_pen = 25;
+                        if near_d <= 2 && !hard_blocked[v] {
+                            pad_exit_pen = 20 * (near_d as u32);
                         } else {
                             continue;
                         }
@@ -989,7 +1022,7 @@ where
                     let vown = via_static_owner[v2];
                     let mut via_ok = vown == 0 || vown == conn.net_id;
                     if via_ok {
-                        // Check via-to-via halo against already placed foreign signal vias.
+                        // Check via-to-via halo against ALL already placed signal vias (even same net!).
                         let x_lo = (gx as isize - via_halo_cells).max(0) as usize;
                         let x_hi = (gx as isize + via_halo_cells).min(nx as isize - 1) as usize;
                         let y_lo = (gy as isize - via_halo_cells).max(0) as usize;
@@ -997,8 +1030,7 @@ where
                         'halo: for hy in y_lo..=y_hi {
                             let hrow = hy * nx;
                             for hx in x_lo..=x_hi {
-                                let hc = via_occ_count[hrow + hx];
-                                if hc > 0 && via_occ_owner[hrow + hx] != conn.net_id {
+                                if via_occ_count[hrow + hx] > 0 {
                                     via_ok = false;
                                     break 'halo;
                                 }
