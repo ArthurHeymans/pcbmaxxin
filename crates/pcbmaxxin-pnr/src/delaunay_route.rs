@@ -279,8 +279,8 @@ pub fn run_delaunay_routing(board: &mut Board, knobs: &Knobs) -> Result<RouteSum
             let raw_gap = (dist - ra - rb).max(0.0);
             let open = (raw_gap - knobs.route.clearance_mm).max(0.0);
             let mut cap = (open / pitch_track).floor().clamp(0.0, 64.0) as u16;
-            // Allow 1 necked-down escape track through tight BGA/QFN/connector gaps (>= 0.22 mm open).
-            if cap == 0 && raw_gap >= 0.22 {
+            // Allow 1 necked-down escape track through tight BGA/QFP/connector gaps (>= 0.16 mm open).
+            if cap == 0 && raw_gap >= 0.16 {
                 cap = 1;
             }
             caps.push(cap);

@@ -30,7 +30,7 @@ pub fn run_trace_relaxation(
 ) -> Result<RelaxSummary, PnrError> {
     let mut summary = run_trace_relaxation_inner(board, knobs, iterations, true)?;
     if summary.bridges_inserted > 0 {
-        let polish = run_trace_relaxation_inner(board, knobs, 250, false)?;
+        let polish = run_trace_relaxation_inner(board, knobs, 350, false)?;
         summary.segments_out = polish.segments_out;
         summary.vias = polish.vias;
         summary.crossings_after = polish.crossings_after;
@@ -479,6 +479,23 @@ fn segs_intersect(a: (f64, f64), b: (f64, f64), c: (f64, f64), d: (f64, f64)) ->
     (o1 * o2 < -1e-9) && (o3 * o4 < -1e-9)
 }
 
+/// Parameter `t in (0, 1)` along `a -> b` where `a -> b` intersects `c -> d`.
+fn seg_intersection_t(a: (f64, f64), b: (f64, f64), c: (f64, f64), d: (f64, f64)) -> Option<f64> {
+    if !segs_intersect(a, b, c, d) {
+        return None;
+    }
+    let rx = b.0 - a.0;
+    let ry = b.1 - a.1;
+    let sx = d.0 - c.0;
+    let sy = d.1 - c.1;
+    let denom = rx * sy - ry * sx;
+    if denom.abs() < 1e-12 {
+        return None;
+    }
+    let t = ((c.0 - a.0) * sy - (c.1 - a.1) * sx) / denom;
+    (0.0..=1.0).contains(&t).then_some(t)
+}
+
 fn count_crossings(segs: &[TrackSegment]) -> usize {
     let mut cnt = 0usize;
     for i in 0..segs.len() {
@@ -542,14 +559,14 @@ fn via_spot_clear(
 }
 
 fn untangle_crossings_with_bridges(
-    segs: &mut [TrackSegment],
+    segs: &mut Vec<TrackSegment>,
     vias: &mut Vec<Via>,
     signal_layers: &[String],
     problem: &GpuRelaxProblem,
     knobs: &Knobs,
 ) -> usize {
     let mut bridges = 0usize;
-    for _pass in 0..2 {
+    for _pass in 0..4 {
         let n = segs.len();
         let mut xing_deg = vec![0usize; n];
         for i in 0..n {
@@ -572,65 +589,133 @@ fn untangle_crossings_with_bridges(
         order.sort_by(|&a, &b| xing_deg[b].cmp(&xing_deg[a]));
 
         let mut changed = false;
+        let mut appended_segs: Vec<TrackSegment> = Vec::new();
         for idx in order {
             let s = segs[idx].clone();
-            let cur_xings = segs
-                .iter()
-                .enumerate()
-                .filter(|&(j, other)| {
-                    j != idx
-                        && other.layer == s.layer
-                        && other.net_id != s.net_id
-                        && segs_intersect((s.x0, s.y0), (s.x1, s.y1), (other.x0, other.y0), (other.x1, other.y1))
-                })
-                .count();
+            let mut ts: Vec<f64> = Vec::new();
+            for (j, other) in segs.iter().enumerate() {
+                if j == idx || other.layer != s.layer || other.net_id == s.net_id {
+                    continue;
+                }
+                if let Some(t) = seg_intersection_t(
+                    (s.x0, s.y0),
+                    (s.x1, s.y1),
+                    (other.x0, other.y0),
+                    (other.x1, other.y1),
+                ) {
+                    ts.push(t);
+                }
+            }
+            let cur_xings = ts.len();
             if cur_xings == 0 {
                 continue;
             }
-            // Check if both endpoints can host clean vias.
-            if !via_spot_clear(s.x0, s.y0, s.net_id, vias, problem, knobs)
-                || !via_spot_clear(s.x1, s.y1, s.net_id, vias, problem, knobs)
+
+            let count_on_layer = |p0: (f64, f64), p1: (f64, f64), layer: &str, segs_ref: &[TrackSegment]| -> usize {
+                segs_ref
+                    .iter()
+                    .enumerate()
+                    .filter(|&(j, other)| {
+                        j != idx
+                            && other.layer == layer
+                            && other.net_id != s.net_id
+                            && segs_intersect(p0, p1, (other.x0, other.y0), (other.x1, other.y1))
+                    })
+                    .count()
+            };
+
+            // Option A: full-segment layer flip if both endpoints can host clean vias.
+            if via_spot_clear(s.x0, s.y0, s.net_id, vias, problem, knobs)
+                && via_spot_clear(s.x1, s.y1, s.net_id, vias, problem, knobs)
+            {
+                let best_alt = signal_layers
+                    .iter()
+                    .filter(|l| **l != s.layer)
+                    .map(|alt_layer| (count_on_layer((s.x0, s.y0), (s.x1, s.y1), alt_layer, segs), alt_layer))
+                    .min_by_key(|&(x, _)| x);
+                if let Some((alt_xings, alt_layer)) = best_alt
+                    && alt_xings < cur_xings
+                {
+                    segs[idx].layer = alt_layer.clone();
+                    vias.push(Via {
+                        x: s.x0,
+                        y: s.y0,
+                        size: knobs.route.via_diameter_mm,
+                        drill: knobs.route.via_drill_mm,
+                        net_id: s.net_id,
+                    });
+                    vias.push(Via {
+                        x: s.x1,
+                        y: s.y1,
+                        size: knobs.route.via_diameter_mm,
+                        drill: knobs.route.via_drill_mm,
+                        net_id: s.net_id,
+                    });
+                    bridges += 1;
+                    changed = true;
+                    continue;
+                }
+            }
+
+            // Option B: mid-segment split bridge around `[t_min, t_max]` (works even for pad-connected segments!).
+            let len = (s.x1 - s.x0).hypot(s.y1 - s.y0);
+            if len < 0.95 {
+                continue;
+            }
+            let t_min = ts.iter().copied().fold(f64::INFINITY, f64::min);
+            let t_max = ts.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let dt = (0.45 / len).min(0.35);
+            let tb0 = (t_min - dt).clamp(0.05, 0.90);
+            let tb1 = (t_max + dt).clamp(0.10, 0.95);
+            if tb1 <= tb0 + 0.05 {
+                continue;
+            }
+            let b0 = (s.x0 + (s.x1 - s.x0) * tb0, s.y0 + (s.y1 - s.y0) * tb0);
+            let b1 = (s.x0 + (s.x1 - s.x0) * tb1, s.y0 + (s.y1 - s.y0) * tb1);
+            if !via_spot_clear(b0.0, b0.1, s.net_id, vias, problem, knobs)
+                || !via_spot_clear(b1.0, b1.1, s.net_id, vias, problem, knobs)
             {
                 continue;
             }
-            // Find best alternate signal layer with strictly fewer crossings.
             let best_alt = signal_layers
                 .iter()
                 .filter(|l| **l != s.layer)
-                .map(|alt_layer| {
-                    let alt_xings = segs
-                        .iter()
-                        .enumerate()
-                        .filter(|&(j, other)| {
-                            j != idx
-                                && other.layer == *alt_layer
-                                && other.net_id != s.net_id
-                                && segs_intersect(
-                                    (s.x0, s.y0),
-                                    (s.x1, s.y1),
-                                    (other.x0, other.y0),
-                                    (other.x1, other.y1),
-                                )
-                        })
-                        .count();
-                    (alt_xings, alt_layer)
-                })
+                .map(|alt_layer| (count_on_layer(b0, b1, alt_layer, segs), alt_layer))
                 .min_by_key(|&(x, _)| x);
-
             if let Some((alt_xings, alt_layer)) = best_alt
                 && alt_xings < cur_xings
             {
-                segs[idx].layer = alt_layer.clone();
+                // Replace segs[idx] with `p0 -> b0` on original layer, and append bridge + tail.
+                segs[idx].x1 = b0.0;
+                segs[idx].y1 = b0.1;
+                appended_segs.push(TrackSegment {
+                    x0: b0.0,
+                    y0: b0.1,
+                    x1: b1.0,
+                    y1: b1.1,
+                    width: s.width,
+                    layer: alt_layer.clone(),
+                    net_id: s.net_id,
+                });
+                appended_segs.push(TrackSegment {
+                    x0: b1.0,
+                    y0: b1.1,
+                    x1: s.x1,
+                    y1: s.y1,
+                    width: s.width,
+                    layer: s.layer.clone(),
+                    net_id: s.net_id,
+                });
                 vias.push(Via {
-                    x: s.x0,
-                    y: s.y0,
+                    x: b0.0,
+                    y: b0.1,
                     size: knobs.route.via_diameter_mm,
                     drill: knobs.route.via_drill_mm,
                     net_id: s.net_id,
                 });
                 vias.push(Via {
-                    x: s.x1,
-                    y: s.y1,
+                    x: b1.0,
+                    y: b1.1,
                     size: knobs.route.via_diameter_mm,
                     drill: knobs.route.via_drill_mm,
                     net_id: s.net_id,
@@ -639,6 +724,7 @@ fn untangle_crossings_with_bridges(
                 changed = true;
             }
         }
+        segs.extend(appended_segs);
         if !changed {
             break;
         }
