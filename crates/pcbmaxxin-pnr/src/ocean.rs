@@ -394,7 +394,9 @@ pub fn run_ocean_routing(
                 }
                 continue;
             }
-            if let Some(name) = board.net_name_by_id.get(&pad.net_id) {
+            if !plane_nets.is_empty()
+                && let Some(name) = board.net_name_by_id.get(&pad.net_id)
+            {
                 let up = name.to_uppercase();
                 if ignore_upper.contains(&up) || up == "GND" || up.ends_with("/GND") {
                     continue;
@@ -404,7 +406,11 @@ pub fn run_ocean_routing(
             let (route_pos, route_mask) = if let Some(&(ex, ey, elayer, _)) =
                 escape_by_pad.get(&(fp.refdes.as_str(), pad.name.as_str()))
             {
-                let emask = layer_idx_of(elayer).map_or(mask, |li| 1u32 << li);
+                let emask = if bga_refs.contains(&fp.refdes) {
+                    all_layers_mask
+                } else {
+                    layer_idx_of(elayer).map_or(mask, |li| 1u32 << li)
+                };
                 let key = (pad.net_id, (ex * 100.0).round() as i32, (ey * 100.0).round() as i32);
                 port_to_raw.insert(key, (pos.0, pos.1, mask));
                 ((ex, ey), emask)
@@ -491,7 +497,13 @@ pub fn run_ocean_routing(
 
     // Stage 2: Parallel-Universe Coarse 8-Direction Planar PathFinder.
     let t_s2 = Instant::now();
-    let pitch = coarse_pitch_mm.clamp(0.20, 0.80);
+    let pitch = if !bga_refs.is_empty()
+        && knobs.route.trace_width_mm + knobs.route.clearance_mm <= 0.30
+    {
+        coarse_pitch_mm.min(0.20).clamp(0.16, 0.80)
+    } else {
+        coarse_pitch_mm.clamp(0.20, 0.80)
+    };
     let x0 = board.outline.x0;
     let y0 = board.outline.y0;
     let nx = ((board.outline.width() / pitch).ceil() as usize).max(4);
@@ -6025,9 +6037,13 @@ fn micro_zero_clearance(
         .filter(|&(_, &s)| s > 1e-4)
         .map(|(i, _)| i)
         .collect();
-    let pad_inf = 0.5 * knobs.route.trace_width_mm + eff_clr + 0.005;
-    let seg_r = knobs.route.trace_width_mm + eff_clr + 0.005;
     let mut fixed = 0usize;
+    let tries = [
+        (eff_clr + 0.005, false),
+        (eff_clr + 0.005, true),
+        (knobs.route.clearance_mm + 0.004, false),
+        (knobs.route.clearance_mm + 0.004, true),
+    ];
 
     for ci in viols {
         if scores[ci] <= 1e-4 {
@@ -6038,7 +6054,9 @@ fn micro_zero_clearance(
             continue;
         };
         let lmask = 1u32 << li;
-        for allow_vias in [false, true] {
+        for &(clr_try, allow_vias) in &tries {
+            let pad_inf = 0.5 * knobs.route.trace_width_mm + clr_try;
+            let seg_r = knobs.route.trace_width_mm + clr_try;
             if let Some((new_ch, new_v)) = local_micro_astar(
                 ch.net_id,
                 ch.start,

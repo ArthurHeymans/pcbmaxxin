@@ -130,9 +130,9 @@ pub fn run_template_fanout(board: &Board, knobs: &Knobs) -> FanoutResult {
     let clr = knobs.route.clearance_mm;
     let tw = knobs.route.trace_width_mm;
     let via_r = 0.5 * knobs.route.via_diameter_mm;
-    let via_pad_clr = via_r + clr + 0.03;
-    let via_via_clr = knobs.route.via_diameter_mm + clr + 0.08;
-    let seg_clr = 0.5 * tw + clr + 0.02;
+    let via_pad_clr = via_r + clr + 0.005;
+    let via_via_clr = knobs.route.via_diameter_mm + clr + 0.02;
+    let seg_clr = 0.5 * tw + clr + 0.005;
 
     let mut segments: Vec<TrackSegment> = Vec::new();
     let mut vias: Vec<Via> = Vec::new();
@@ -188,9 +188,19 @@ pub fn run_template_fanout(board: &Board, knobs: &Knobs) -> FanoutResult {
             if o.net_id == net_id {
                 continue;
             }
-            let dx = ((o.x0 - x).max(0.0)).max((x - o.x1).max(0.0));
-            let dy = ((o.y0 - y).max(0.0)).max((y - o.y1).max(0.0));
-            if dx.hypot(dy) < via_pad_clr {
+            let ow = o.x1 - o.x0;
+            let oh = o.y1 - o.y0;
+            let dist = if (ow - oh).abs() < 0.01 && ow <= 0.52 {
+                // Round BGA ball: exact circular distance instead of inflated square corners!
+                let cx = 0.5 * (o.x0 + o.x1);
+                let cy = 0.5 * (o.y0 + o.y1);
+                ((x - cx).hypot(y - cy) - 0.5 * ow).max(0.0)
+            } else {
+                let dx = ((o.x0 - x).max(0.0)).max((x - o.x1).max(0.0));
+                let dy = ((o.y0 - y).max(0.0)).max((y - o.y1).max(0.0));
+                dx.hypot(dy)
+            };
+            if dist < via_pad_clr {
                 return false;
             }
         }
