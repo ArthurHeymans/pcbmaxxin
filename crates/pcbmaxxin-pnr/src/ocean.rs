@@ -315,7 +315,7 @@ pub fn run_ocean_routing(
         .collect();
 
     type PadEntry = ((f64, f64), u32);
-    let mut pads_by_net: HashMap<u32, Vec<PadEntry>> = HashMap::new();
+    let mut pads_by_net: BTreeMap<u32, Vec<PadEntry>> = BTreeMap::new();
     let mut raw_pad_pts: Vec<(u32, f64, f64, u32)> = Vec::new();
     let mut port_to_raw: HashMap<(u32, i32, i32), (f64, f64, u32)> = HashMap::new();
     let mut unstitched_plane_pads: Vec<(u32, String, (f64, f64), u32)> = Vec::new();
@@ -1299,7 +1299,7 @@ pub fn run_ocean_routing(
             eff_clr,
         );
         sync_via_obstacles(&mut obstacles, &sig_vias);
-        for _vp in 0..2 {
+        for _vp in 0..3 {
             let removed = eliminate_vias_single_layer_astar(
                 &mut chains,
                 &mut sig_vias,
@@ -3293,8 +3293,8 @@ fn eliminate_vias_single_layer_astar(
         if !(has_start_via || start_th) || !(has_end_via || end_th) || (!has_start_via && !has_end_via) {
             continue;
         }
-        // Only try bounded single-layer reroute for bridges <= 45 mm.
-        if (end.0 - start.0).hypot(end.1 - start.1) > 45.0 {
+        // Only try bounded single-layer reroute for bridges <= 60 mm.
+        if (end.0 - start.0).hypot(end.1 - start.1) > 60.0 {
             continue;
         }
         let (sx, sy) = to_grid(start);
@@ -3352,7 +3352,7 @@ fn eliminate_vias_single_layer_astar(
                     break;
                 }
                 pops += 1;
-                if pops > 12000 {
+                if pops > 16000 {
                     break;
                 }
                 let ux = u % nx;
@@ -3892,6 +3892,23 @@ fn ripup_clearance_violators(
             .collect();
         let mut new_parts: Vec<OctiChain> = Vec::new();
         let mut new_vias: Vec<Via> = Vec::new();
+        let mut pad_extents: Vec<(u32, f64, f64, f64, f64)> = Vec::new();
+        for fp in &board.footprints {
+            let rad = fp.rot_deg.to_radians();
+            let rc = rad.cos().abs();
+            let rs = rad.sin().abs();
+            for pad in &fp.pads {
+                if pad.thru_hole || pad.net_id != ch.net_id {
+                    continue;
+                }
+                let pw = pad.size_x * rc + pad.size_y * rs;
+                let ph = pad.size_x * rs + pad.size_y * rc;
+                if (ph - pw).abs() > 0.05 {
+                    let (px, py) = fp.pad_world_pos(pad);
+                    pad_extents.push((pad.net_id, px, py, 0.5 * pw, 0.5 * ph));
+                }
+            }
+        }
         let mut run_start = 0usize;
         for k in 1..decoded.len() {
             if decoded[k].2 != decoded[k - 1].2 {
@@ -3902,6 +3919,7 @@ fn ripup_clearance_violators(
                 for &(gx, gy, _) in &decoded[run_start..k] {
                     pts.push(to_world(gx, gy));
                 }
+                prepend_append_axial_pad_exits(&mut pts, ch.net_id, &pad_extents);
                 if let Some(nc) = OctiChain::from_polyline(
                     ch.net_id,
                     sig_layers[decoded[run_start].2].clone(),
@@ -3930,6 +3948,7 @@ fn ripup_clearance_violators(
             pts.push(to_world(gx, gy));
         }
         pts.push(ch.end);
+        prepend_append_axial_pad_exits(&mut pts, ch.net_id, &pad_extents);
         if let Some(nc) = OctiChain::from_polyline(
             ch.net_id,
             sig_layers[decoded[run_start].2].clone(),
@@ -4818,7 +4837,7 @@ fn find_unconnected_pairs(
                 parent[ra] = rb;
             }
         }
-        let mut by_root: HashMap<usize, Vec<usize>> = HashMap::new();
+        let mut by_root: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
         for i in 0..base_terms {
             by_root.entry(find(&mut parent, i)).or_default().push(i);
         }
@@ -4956,7 +4975,7 @@ fn atomic_blocker_rescue(
             continue;
         }
         cands.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(Ordering::Equal));
-        let max_k = cands.len().min(3);
+        let max_k = cands.len().min(2);
 
         for k in 1..=max_k {
             let victims: Vec<usize> = cands.iter().take(k).map(|&(ci, _)| ci).collect();
