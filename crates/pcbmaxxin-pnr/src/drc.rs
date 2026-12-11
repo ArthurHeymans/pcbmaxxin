@@ -24,6 +24,8 @@ struct RawDrc {
 
 #[derive(Deserialize)]
 struct RawItem {
+    #[serde(default)]
+    description: String,
     #[serde(rename = "type", default)]
     kind: String,
     #[serde(default)]
@@ -33,17 +35,33 @@ struct RawItem {
 #[derive(Deserialize)]
 struct DrcItem {
     description: String,
+    pos: Option<Position>,
+}
+
+#[derive(Deserialize)]
+struct Position {
+    x: f64,
+    y: f64,
+}
+
+pub(crate) struct Thermal {
+    pub layer: String,
+    pub center: (f64, f64),
+    pub item: String,
 }
 
 pub(crate) struct Checked {
     pub report: DrcReport,
     pub open_items: Vec<String>,
+    pub thermals: Vec<Thermal>,
     violations: BTreeMap<(String, Vec<String>), usize>,
 }
 
 impl Checked {
     pub fn improves(&self, before: &Self) -> bool {
-        self.report.unconnected_count < before.report.unconnected_count
+        (self.report.unconnected_count < before.report.unconnected_count
+            || (self.report.unconnected_count == before.report.unconnected_count
+                && self.thermals.len() < before.thermals.len()))
             && self
                 .violations
                 .iter()
@@ -102,9 +120,31 @@ fn check(board_path: &Path, save: bool) -> Result<Checked, PnrError> {
 
     let mut by_type = BTreeMap::new();
     let mut violations = BTreeMap::new();
+    let mut thermals = Vec::new();
     for item in &raw.violations {
+        if item.kind == "starved_thermal"
+            && let Some((_, tail)) = item.description.split_once("(layer ")
+            && let Some((layer, _)) = tail.split_once(';')
+            && let Some(pad) = item.items.iter().find(|i| {
+                i.description.starts_with("Pad ") || i.description.starts_with("PTH pad ")
+            })
+            && let Some(p) = &pad.pos
+        {
+            thermals.push(Thermal {
+                layer: layer.to_owned(),
+                center: (p.x, p.y),
+                item: pad.description.clone(),
+            });
+        }
         *by_type.entry(item.kind.clone()).or_insert(0) += 1;
-        let mut objects: Vec<_> = item.items.iter().map(|x| x.description.clone()).collect();
+        let mut objects: Vec<_> = item
+            .items
+            .iter()
+            .map(|x| match &x.pos {
+                Some(p) => format!("{} at {},{}", x.description, p.x, p.y),
+                None => x.description.clone(),
+            })
+            .collect();
         objects.sort();
         *violations.entry((item.kind.clone(), objects)).or_insert(0) += 1;
     }
@@ -122,6 +162,7 @@ fn check(board_path: &Path, save: bool) -> Result<Checked, PnrError> {
         .collect();
     Ok(Checked {
         report,
+        thermals,
         open_items,
         violations,
     })

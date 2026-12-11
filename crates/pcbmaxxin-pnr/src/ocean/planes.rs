@@ -1,6 +1,6 @@
 //! Connect pieces of a split inner pour using existing through vias and outer
 //! tracks. Only KiCad may certify a proposed bridge after the next refill.
-use super::{Board, Knobs, OctiChain, StaticObs, TrackSegment, local_micro_astar};
+use super::{Board, Circuit, Knobs, OctiChain, StaticObs, TrackSegment, local_micro_astar};
 use crate::drc::refill_copy;
 use pcbmaxxin_core::Side;
 use std::collections::BTreeMap;
@@ -171,6 +171,134 @@ pub fn repair_planes(
         };
         added += next.segments.len() - board.segments.len();
         *board = next;
+    }
+    added += restore_spokes(board, knobs, &copy)?;
+    Ok(added)
+}
+
+/// Where a refill left only one thermal spoke, try an additional radial
+/// connection to *filled* copper. A track ending in an empty zone outline
+/// is not a spoke. Reject any proposal that leaves a new DRC finding.
+fn restore_spokes(
+    board: &mut Board,
+    knobs: &Knobs,
+    copy: &Path,
+) -> Result<usize, Box<dyn std::error::Error>> {
+    board.save(copy)?;
+    let mut before = refill_copy(copy)?;
+    let mut added = 0;
+    for pass in 0..3 {
+        if before.thermals.is_empty() {
+            break;
+        }
+        let fills = Board::load(copy)?.saved_fills();
+        let layers: Vec<_> = board.copper_layers.iter().map(|l| l.name.clone()).collect();
+        if layers.len() > 31 {
+            break;
+        }
+        let mut circuit = Circuit::new(board, &layers, &[], &Default::default(), &[], &[]);
+        circuit.lock(&board.segments, &board.vias);
+        circuit.set_clearance(knobs.route.clearance_mm);
+        let mut proposals = Vec::new();
+        let d = std::f64::consts::FRAC_1_SQRT_2;
+        let dirs = [
+            (-d, d),
+            (d, -d),
+            (d, d),
+            (-d, -d),
+            (1., 0.),
+            (0., 1.),
+            (-1., 0.),
+            (0., -1.),
+        ];
+        for thermal in &before.thermals {
+            let (x, y) = thermal.center;
+            let Some(pad) = board.footprints.iter().find_map(|fp| {
+                fp.pads.iter().find(|p| {
+                    let (u, v) = fp.pad_world_pos(p);
+                    (x - u).hypot(y - v) < 0.00001
+                        && board
+                            .net_name_by_id
+                            .get(&p.net_id)
+                            .is_some_and(|n| thermal.item.contains(&format!("[{n}]")))
+                })
+            }) else {
+                continue;
+            };
+            let name = &board.net_name_by_id[&pad.net_id];
+            let islands: Vec<_> = fills
+                .iter()
+                .filter(|(n, p)| n == name && p.layer == thermal.layer)
+                .collect();
+            if islands.is_empty() {
+                continue;
+            }
+            let width = knobs
+                .route
+                .trace_width_mm
+                .max(0.20)
+                .min(pad.size_x.min(pad.size_y));
+            let mut candidates = Vec::new();
+            for (dx, dy) in dirs {
+                let r = 0.5 * pad.size_x.max(pad.size_y);
+                for i in 0..=10 {
+                    let len = r + 0.6 + 0.1 * i as f64;
+                    let (u, v) = (x + dx * len, y + dy * len);
+                    let arm = TrackSegment {
+                        x0: x,
+                        y0: y,
+                        x1: u,
+                        y1: v,
+                        width,
+                        net_id: pad.net_id,
+                        layer: thermal.layer.clone(),
+                    };
+                    if circuit.clashes(&arm, &[]) {
+                        break;
+                    }
+                    if islands
+                        .iter()
+                        .any(|(_, p)| p.contains_disk(u, v, 0.5 * width))
+                    {
+                        candidates.push(arm);
+                        break;
+                    }
+                }
+            }
+            if let Some(arm) = candidates.into_iter().nth(pass) {
+                circuit.lock(std::slice::from_ref(&arm), &[]);
+                proposals.push(arm);
+            }
+        }
+        if proposals.is_empty() {
+            break;
+        }
+        let mut trial = board.clone();
+        trial.append_routes(proposals.clone(), vec![]);
+        trial.save(copy)?;
+        let after = refill_copy(copy)?;
+        if after.improves(&before) {
+            // Do not add a redundant spoke when a different pad in the
+            // same batch was responsible for the improvement.
+            proposals.retain(|s| {
+                !after
+                    .thermals
+                    .iter()
+                    .any(|t| t.center == (s.x0, s.y0) && t.layer == s.layer)
+            });
+            let mut accepted = board.clone();
+            accepted.append_routes(proposals, vec![]);
+            accepted.save(copy)?;
+            let verified = refill_copy(copy)?;
+            if verified.improves(&before) {
+                added += accepted.segments.len() - board.segments.len();
+                *board = accepted;
+                before = verified;
+                continue;
+            }
+        }
+        board.save(copy)?;
+        before = refill_copy(copy)?;
     }
     Ok(added)
 }
