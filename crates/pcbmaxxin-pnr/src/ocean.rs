@@ -1229,7 +1229,7 @@ pub fn run_ocean_routing(
     let octi_ok = all_octilinear(&sig_segs, 0.05);
     final_segs.extend(sig_segs);
 
-    // Deduplicate vias (within 0.26 mm) so no duplicate/overlapping drills ever trigger `hole_to_hole`.
+    // Deduplicate vias (within 0.56 mm for same-net drills) so no drill pair ever triggers `hole_to_hole`.
     let mut final_vias: Vec<Via> = locked_vias;
     let mut dedup_sig_vias: Vec<Via> = Vec::with_capacity(sig_vias.len());
     for v in sig_vias.into_iter().chain(fanout_sig_vias.into_iter().filter(|fv| {
@@ -1240,7 +1240,10 @@ pub fn run_ocean_routing(
         let dup = final_vias
             .iter()
             .chain(dedup_sig_vias.iter())
-            .any(|e| (e.x - v.x).hypot(e.y - v.y) < 0.26);
+            .any(|e| {
+                let d = (e.x - v.x).hypot(e.y - v.y);
+                d < 0.26 || (e.net_id == v.net_id && d < 0.56)
+            });
         if !dup {
             dedup_sig_vias.push(v);
         }
@@ -2046,6 +2049,29 @@ where
 
                     if hard_planar && !is_dst && occ_count[v] > 0 && occ_owner[v] != conn.net_id {
                         continue;
+                    }
+                    // On fine grids (nx >= 330, pitch <= 0.30mm), enforce 1-cell orthogonal trace-to-trace
+                    // clearance (0.50mm on 0.25mm grid) so parallel traces never violate 0.20mm clearance!
+                    if nx >= 330 && !is_dst && near_d > 2 {
+                        let lbase = l * n2d;
+                        let mut adj_clash = false;
+                        for &(adx, ady) in &[(1isize, 0isize), (-1, 0), (0, 1), (0, -1)] {
+                            let ax = ngx as isize + adx;
+                            let ay = ngy as isize + ady;
+                            if ax >= 0 && ax < nx as isize && ay >= 0 && ay < ny as isize {
+                                let aidx = lbase + (ay as usize) * nx + (ax as usize);
+                                if occ_count[aidx] > 0 && occ_owner[aidx] != conn.net_id {
+                                    adj_clash = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if adj_clash {
+                            if hard_planar {
+                                continue;
+                            }
+                            diag_pen = diag_pen.saturating_add(present_pen);
+                        }
                     }
 
                     // Preferred layer direction bias.
