@@ -364,6 +364,10 @@ impl Grid {
         grid.diagonal = diagonal;
         Some(grid)
     }
+    pub fn free_for_wire(&self, id: usize, net: u32) -> bool {
+        let c = self.cells[id];
+        !self.solid[id % self.area] && c.demand == 0 && (c.owner == 0 || c.owner == net)
+    }
     #[inline]
     pub fn permits_diagonal(&self, id: usize, next: usize, dx: isize, dy: isize, net: u32) -> bool {
         let from = if dx > 0 { id } else { next };

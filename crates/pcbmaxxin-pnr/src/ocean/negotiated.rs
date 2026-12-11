@@ -205,6 +205,77 @@ impl Path {
     fn used(&self) -> impl Iterator<Item = usize> + '_ {
         self.nodes.iter().chain(&self.drills).copied()
     }
+    // Try both shortest octilinear elbows between existing corners. The
+    // two runs are monotone between valid endpoints on the same layer.
+    fn shortcut(grid: &Grid, net: u32, run: &[usize], bends: usize) -> Option<Vec<usize>> {
+        let start = run[0];
+        let end = *run.last()?;
+        let (s, t) = (start % grid.area, end % grid.area);
+        let dx = (t % grid.nx) as isize - (s % grid.nx) as isize;
+        let dy = (t / grid.nx) as isize - (s / grid.nx) as isize;
+        let (u, v) = (dx.signum(), dy.signum());
+        let diagonal = dx.abs().min(dy.abs());
+        let axial = (dx.abs() - dy.abs()).abs();
+        // Do not move an already minimal single elbow.
+        if bends == 1 && diagonal > 0 && axial > 0 && (diagonal + axial) as usize == run.len() - 1 {
+            return None;
+        }
+        let axis = if dx.abs() > dy.abs() { (u, 0) } else { (0, v) };
+        let mut parts = [((u, v), diagonal), (axis, axial)];
+        let mut result = Vec::new();
+        'elbow: for _ in 0..2 {
+            let mut id = start;
+            result.clear();
+            for ((x, y), len) in parts {
+                for _ in 0..len {
+                    let next = id.wrapping_add_signed(x + y * grid.nx as isize);
+                    if !grid.free_for_wire(next, net)
+                        || (x != 0 && y != 0 && !grid.permits_diagonal(id, next, x, y, net))
+                    {
+                        parts.reverse();
+                        continue 'elbow;
+                    }
+                    result.push(next);
+                    id = next;
+                }
+            }
+            debug_assert_eq!(id, end);
+            return Some(result);
+        }
+        None
+    }
+
+    fn straighten(&mut self, grid: &Grid, net: u32) {
+        let nodes = &self.nodes;
+        let mut out = vec![nodes[0]];
+        let mut i = 0;
+        while i + 1 < nodes.len() {
+            // Never shortcut a layer transition: it fixes a physical drill.
+            let layer = nodes[i] / grid.area;
+            let corners: Vec<_> = (i + 1..nodes.len())
+                .take_while(|&j| nodes[j] / grid.area == layer)
+                .filter(|&j| j + 1 == nodes.len() || nodes[j + 1] + nodes[j - 1] != 2 * nodes[j])
+                .collect();
+            let shortcut = corners
+                .iter()
+                .enumerate()
+                .skip(1)
+                .rev()
+                .find_map(|(bends, &j)| {
+                    Self::shortcut(grid, net, &nodes[i..=j], bends).map(|path| (j, path))
+                });
+            if let Some((j, path)) = shortcut {
+                out.extend(path);
+                i = j;
+            } else {
+                let j = corners.first().copied().unwrap_or(i + 1);
+                out.extend_from_slice(&nodes[i + 1..=j]);
+                i = j;
+            }
+        }
+        self.nodes = out;
+    }
+
     fn emit(
         &self,
         net: u32,
@@ -493,9 +564,15 @@ impl Solver<'_> {
                 paths.push(path);
             }
         }
-        let mut halo = Vec::new();
         for p in &paths {
             self.search.reserve(&self.grid, p, false);
+        }
+        self.stamp_paths(paths)
+    }
+
+    fn stamp_paths(&mut self, paths: Vec<Path>) -> NetRoute {
+        let mut halo = Vec::new();
+        for p in &paths {
             for cell in p.used() {
                 self.grid.halo(cell, |i| {
                     if !self.stamp[i] {
@@ -509,6 +586,24 @@ impl Solver<'_> {
             self.stamp[i as usize] = false;
         }
         NetRoute { paths, halo }
+    }
+
+    fn straighten(&mut self, nets: &mut [Net]) {
+        for net in nets {
+            // A branch or a plane drop can have other copper attached
+            // anywhere along its length. Only move isolated pin pairs.
+            if net.tasks.len() != 1
+                || !matches!(net.tasks[0].goal, Goal::Pin(_))
+                || net.route.paths.is_empty()
+            {
+                continue;
+            }
+            net.route.occupy(&mut self.grid, false);
+            let mut paths = std::mem::take(&mut net.route.paths);
+            paths[0].straighten(&self.grid, net.id);
+            net.route = self.stamp_paths(paths);
+            net.route.occupy(&mut self.grid, true);
+        }
     }
 
     fn negotiate(&mut self, nets: &mut [Net], rounds: usize) {
@@ -709,6 +804,7 @@ pub fn route(board: &mut Board, rules: &Rules, rounds: usize) -> Option<OceanSum
         rules,
     };
     solver.negotiate(&mut nets, rounds.clamp(1, 1000));
+    solver.straighten(&mut nets);
     // Each path stamps its own clearance once. Anything above one is a
     // contested wire or drill. Fail closed instead of exporting a short.
     if nets
