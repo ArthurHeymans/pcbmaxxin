@@ -10,6 +10,7 @@ struct ObsBox {
     y0: f64,
     x1: f64,
     y1: f64,
+    radius: f64,
     net_id: u32,
     layer_mask: u32,
 }
@@ -95,6 +96,7 @@ pub fn run_template_fanout(board: &Board, knobs: &Knobs) -> FanoutResult {
                 y0: wy - hh,
                 x1: wx + hw,
                 y1: wy + hh,
+                radius: pad.corner_radius,
                 net_id: pad.net_id,
                 layer_mask: mask,
             });
@@ -109,6 +111,7 @@ pub fn run_template_fanout(board: &Board, knobs: &Knobs) -> FanoutResult {
             y0: ko.rect.y0,
             x1: ko.rect.x1,
             y1: ko.rect.y1,
+            radius: 0.0,
             net_id: u32::MAX,
             layer_mask: all_layers_mask,
         });
@@ -158,39 +161,6 @@ pub fn run_template_fanout(board: &Board, knobs: &Knobs) -> FanoutResult {
         (px - (ax + u * vx)).hypot(py - (ay + u * vy))
     };
 
-    let has_bga = board.footprints.iter().any(|fp| {
-        let smd: Vec<(f64, f64)> = fp
-            .pads
-            .iter()
-            .filter(|p| !p.thru_hole)
-            .map(|p| fp.pad_world_pos(p))
-            .collect();
-        if smd.len() < 36 {
-            return false;
-        }
-        let (mut min_x, mut max_x) = (f64::INFINITY, f64::NEG_INFINITY);
-        let (mut min_y, mut max_y) = (f64::INFINITY, f64::NEG_INFINITY);
-        for &(x, y) in &smd {
-            min_x = min_x.min(x);
-            max_x = max_x.max(x);
-            min_y = min_y.min(y);
-            max_y = max_y.max(y);
-        }
-        let (bw, bh) = (max_x - min_x, max_y - min_y);
-        bw > 1.0
-            && bh > 1.0
-            && smd
-                .iter()
-                .filter(|&&(x, y)| {
-                    x > min_x + 0.15 * bw
-                        && x < max_x - 0.15 * bw
-                        && y > min_y + 0.15 * bh
-                        && y < max_y - 0.15 * bh
-                })
-                .count()
-                >= 12
-    });
-
     let via_clear = |x: f64, y: f64, net_id: u32, placed_vias: &[Via], placed_segs: &[TrackSegment]| -> bool {
         if !in_board(x, y, 0.55 + via_r) {
             return false;
@@ -219,18 +189,9 @@ pub fn run_template_fanout(board: &Board, knobs: &Knobs) -> FanoutResult {
             if o.net_id == net_id {
                 continue;
             }
-            let ow = o.x1 - o.x0;
-            let oh = o.y1 - o.y0;
-            let dist = if has_bga && (ow - oh).abs() < 0.01 && ow <= 0.52 {
-                // Round BGA ball: exact circular distance instead of inflated square corners!
-                let cx = 0.5 * (o.x0 + o.x1);
-                let cy = 0.5 * (o.y0 + o.y1);
-                ((x - cx).hypot(y - cy) - 0.5 * ow).max(0.0)
-            } else {
-                let dx = ((o.x0 - x).max(0.0)).max((x - o.x1).max(0.0));
-                let dy = ((o.y0 - y).max(0.0)).max((y - o.y1).max(0.0));
-                dx.hypot(dy)
-            };
+            let dx = ((o.x0 - x).max(x - o.x1) + o.radius).max(0.0);
+            let dy = ((o.y0 - y).max(y - o.y1) + o.radius).max(0.0);
+            let dist = dx.hypot(dy) - o.radius;
             if dist < via_pad_clr {
                 return false;
             }
@@ -300,17 +261,11 @@ pub fn run_template_fanout(board: &Board, knobs: &Knobs) -> FanoutResult {
             let pad_layer_name = &layers[fp_layer];
             let zone_hit_other_layer = |x: f64, y: f64| -> bool {
                 board
-                    .zone_bboxes_by_net
+                    .pours
                     .get(&pad.net_id)
-                    .is_some_and(|zs| {
-                        zs.iter().any(|(zl, r)| {
-                            zl != pad_layer_name
-                                && x >= r.x0 + 0.25
-                                && x <= r.x1 - 0.25
-                                && y >= r.y0 + 0.25
-                                && y <= r.y1 - 0.25
-                        })
-                    })
+                    .is_some_and(|zs| zs.iter().any(|z| {
+                        z.layer != *pad_layer_name && z.contains_disk(x, y, via_r)
+                    }))
             };
             let mut best_cand: Option<(f64, f64, f64)> = None;
             for dist in [0.56, 0.65, 0.90, 1.15, 1.45, 1.80] {

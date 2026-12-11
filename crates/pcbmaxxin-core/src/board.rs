@@ -61,6 +61,9 @@ pub struct Pad {
     pub local_y: f64,
     pub size_x: f64,
     pub size_y: f64,
+    /// Radius of the Minkowski disk for circles, ovals and rounded rectangles.
+    #[serde(default)]
+    pub corner_radius: f64,
     /// KiCad absolute world rotation of the pad in degrees (3rd arg of `(pad ... (at x y [rot]))`, default 0).
     #[serde(default)]
     pub rot_deg: f64,
@@ -164,8 +167,8 @@ pub struct Board {
     pub net_name_by_id: HashMap<u32, String>,
     /// Copper zone pour layers per net ID (non-keepout, non-teardrop zones).
     pub zone_layers_by_net: HashMap<u32, Vec<String>>,
-    /// Copper zone bounding boxes `(layer, Rect)` per net ID (non-keepout, non-teardrop zones).
-    pub zone_bboxes_by_net: HashMap<u32, Vec<(String, Rect)>>,
+    /// Intended pours. Only KiCad's refill can confirm actual plane connectivity.
+    pub pours: HashMap<u32, Vec<Pour>>,
     /// Board-level and footprint-level keepout zones (world coordinates).
     pub keepouts: Vec<KeepoutZone>,
     pub footprints: Vec<Footprint>,
@@ -281,6 +284,11 @@ impl Board {
                             local_y,
                             size_x,
                             size_y,
+                            corner_radius: size_x.min(size_y) * match p.shape.as_deref() {
+                                Some("circle" | "oval") => 0.5,
+                                Some("roundrect") => p.roundrect_rratio.unwrap_or(0.0).clamp(0.0, 0.5),
+                                _ => 0.0,
+                            },
                             rot_deg: pad_rot,
                             net_id,
                             thru_hole,
@@ -316,7 +324,7 @@ impl Board {
 
         let net_name_by_id: HashMap<u32, String> =
             nets.iter().map(|n| (n.id, n.name.clone())).collect();
-        let (zone_layers_by_net, zone_bboxes_by_net) =
+        let (zone_layers_by_net, pours) =
             extract_zone_layers_from_cst(doc.cst().nodes.first(), &net_id_by_name);
         let keepouts = extract_keepouts_from_cst(doc.cst().nodes.first(), &footprints);
 
@@ -375,7 +383,7 @@ impl Board {
             nets,
             net_name_by_id,
             zone_layers_by_net,
-            zone_bboxes_by_net,
+            pours,
             keepouts,
             footprints,
             segments,
@@ -751,56 +759,52 @@ fn is_teardrop_zone(node: &Node) -> bool {
     })
 }
 
-fn zone_bbox_rect(z_items: &[Node]) -> Option<Rect> {
-    let mut x0 = f64::INFINITY;
-    let mut y0 = f64::INFINITY;
-    let mut x1 = f64::NEG_INFINITY;
-    let mut y1 = f64::NEG_INFINITY;
-    for c in z_items {
-        if list_head(c) != Some("polygon") {
-            continue;
-        }
-        let Node::List { items: pi, .. } = c else {
-            continue;
-        };
-        for pc in pi {
-            if list_head(pc) != Some("pts") {
-                continue;
-            }
-            let Node::List { items: pts, .. } = pc else {
-                continue;
-            };
-            for pt in pts {
-                if list_head(pt) != Some("xy") {
-                    continue;
-                }
-                if let Node::List { items: xyi, .. } = pt
-                    && let (Some(x), Some(y)) = (
-                        xyi.get(1).and_then(atom_str).and_then(|s| s.parse::<f64>().ok()),
-                        xyi.get(2).and_then(atom_str).and_then(|s| s.parse::<f64>().ok()),
-                    )
-                {
-                    x0 = x0.min(x);
-                    y0 = y0.min(y);
-                    x1 = x1.max(x);
-                    y1 = y1.max(y);
-                }
-            }
-        }
-    }
-    (x0.is_finite() && x1 >= x0 && y1 >= y0).then_some(Rect { x0, y0, x1, y1 })
+#[derive(Clone, Debug)]
+pub struct Pour {
+    pub layer: String,
+    contours: Vec<Vec<(f64, f64)>>,
 }
 
-type ZoneMap = (HashMap<u32, Vec<String>>, HashMap<u32, Vec<(String, Rect)>>);
+impl Pour {
+    /// Even-odd containment handles concavity and interior cutouts. Require the
+    /// whole annulus to fit, not just its center.
+    pub fn contains_disk(&self, x: f64, y: f64, radius: f64) -> bool {
+        let mut inside = false;
+        for ring in &self.contours {
+            for (&(ax, ay), &(bx, by)) in ring.iter().zip(ring.iter().cycle().skip(1)) {
+                let (dx, dy) = (bx - ax, by - ay);
+                let length2 = dx * dx + dy * dy;
+                if length2 == 0.0 { continue; }
+                let t = (((x - ax) * dx + (y - ay) * dy) / length2).clamp(0.0, 1.0);
+                if (x - ax - t * dx).hypot(y - ay - t * dy) < radius {
+                    return false;
+                }
+                if (ay > y) != (by > y) && x < ax + dx * (y - ay) / dy {
+                    inside = !inside;
+                }
+            }
+        }
+        inside
+    }
+}
+
+fn children<'a>(nodes: &'a [Node], head: &'a str) -> impl Iterator<Item = &'a [Node]> {
+    nodes.iter().filter_map(move |n| match n {
+        Node::List { items, .. } if list_head(n) == Some(head) => Some(items.as_slice()),
+        _ => None,
+    })
+}
+
+type ZoneMap = (HashMap<u32, Vec<String>>, HashMap<u32, Vec<Pour>>);
 
 fn extract_zone_layers_from_cst(
     root: Option<&Node>,
     net_id_by_name: &HashMap<String, u32>,
 ) -> ZoneMap {
     let mut map: HashMap<u32, Vec<String>> = HashMap::new();
-    let mut bboxes: HashMap<u32, Vec<(String, Rect)>> = HashMap::new();
+    let mut pours: HashMap<u32, Vec<Pour>> = HashMap::new();
     let Some(Node::List { items, .. }) = root else {
-        return (map, bboxes);
+        return (map, pours);
     };
     for node in items {
         if list_head(node) != Some("zone") {
@@ -814,11 +818,18 @@ fn extract_zone_layers_from_cst(
             continue;
         }
         // Skip tiny local copper islands (< 6mm x 6mm) so pad heatsinks aren't mistaken for power planes.
-        let zrect = zone_bbox_rect(z_items);
-        if let Some(r) = zrect
-            && (r.x1 - r.x0) < 6.0
-            && (r.y1 - r.y0) < 6.0
-        {
+        let contours: Vec<Vec<_>> = children(z_items, "polygon")
+            .flat_map(|poly| children(poly, "pts"))
+            .map(|pts| pts.iter().filter(|n| list_head(n) == Some("xy")).filter_map(node_xy).collect::<Vec<_>>())
+            .filter(|ring| ring.len() >= 3)
+            .collect();
+        let mut lo = [f64::INFINITY; 2];
+        let mut hi = [f64::NEG_INFINITY; 2];
+        for &(x, y) in contours.iter().flatten() {
+            lo = [lo[0].min(x), lo[1].min(y)];
+            hi = [hi[0].max(x), hi[1].max(y)];
+        }
+        if hi[0] - lo[0] < 6.0 && hi[1] - lo[1] < 6.0 {
             continue;
         }
         // Extract net ID (KiCad 10: `(net "Name")`, KiCad 8/9: `(net 1)` + `(net_name "Name")`).
@@ -864,14 +875,15 @@ fn extract_zone_layers_from_cst(
                     if !entry.iter().any(|l| l == lname) {
                         entry.push(lname.to_owned());
                     }
-                    if let Some(r) = zrect {
-                        bboxes.entry(net_id).or_default().push((lname.to_owned(), r));
-                    }
+                    pours.entry(net_id).or_default().push(Pour {
+                        layer: lname.to_owned(),
+                        contours: contours.clone(),
+                    });
                 }
             }
         }
     }
-    (map, bboxes)
+    (map, pours)
 }
 
 fn extract_pad_rots_from_cst(root: Option<&Node>) -> Vec<Vec<f64>> {

@@ -43,8 +43,23 @@ struct StaticObs {
     y: f32,
     hw: f32,
     hh: f32,
+    radius: f32,
     layer_mask: u32,
     net_id: u32,
+}
+
+impl StaticObs {
+    fn via(v: &Via, layer_mask: u32) -> Self {
+        let radius = (0.5 * v.size) as f32;
+        Self { x: v.x as f32, y: v.y as f32, hw: radius, hh: radius, radius, layer_mask, net_id: v.net_id }
+    }
+
+    fn distance(self, x: f64, y: f64) -> f64 {
+        let r = f64::from(self.radius);
+        let dx = ((x - f64::from(self.x)).abs() - f64::from(self.hw) + r).max(0.0);
+        let dy = ((y - f64::from(self.y)).abs() - f64::from(self.hh) + r).max(0.0);
+        dx.hypot(dy) - r
+    }
 }
 
 #[derive(Clone)]
@@ -245,6 +260,7 @@ pub fn run_ocean_routing(
                 y: py as f32,
                 hw: (0.5 * pw) as f32,
                 hh: (0.5 * ph) as f32,
+                radius: pad.corner_radius as f32,
                 layer_mask: mask,
                 net_id: pad.net_id,
             });
@@ -272,31 +288,18 @@ pub fn run_ocean_routing(
                 y: (0.5 * (ko.rect.y0 + ko.rect.y1)) as f32,
                 hw: (0.5 * (ko.rect.x1 - ko.rect.x0)) as f32,
                 hh: (0.5 * (ko.rect.y1 - ko.rect.y0)) as f32,
+                radius: 0.0,
                 layer_mask: mask,
                 net_id: 0,
             });
         }
     }
     for v in &locked_vias {
-        obstacles.push(StaticObs {
-            x: v.x as f32,
-            y: v.y as f32,
-            hw: (0.5 * v.size) as f32,
-            hh: (0.5 * v.size) as f32,
-            layer_mask: all_layers_mask,
-            net_id: v.net_id,
-        });
+        obstacles.push(StaticObs::via(v, all_layers_mask));
     }
     for v in &fanout_sig_vias {
         if pad_count_by_net.get(&v.net_id).copied().unwrap_or(0) >= 2 {
-            obstacles.push(StaticObs {
-                x: v.x as f32,
-                y: v.y as f32,
-                hw: (0.5 * v.size) as f32,
-                hh: (0.5 * v.size) as f32,
-                layer_mask: all_layers_mask,
-                net_id: v.net_id,
-            });
+            obstacles.push(StaticObs::via(v, all_layers_mask));
         }
     }
     // Keep Stage-1 axial escape stubs in a separate list so Stage 2 uses wire-only
@@ -317,6 +320,7 @@ pub fn run_ocean_routing(
                 y: cy as f32,
                 hw: hw as f32,
                 hh: hh as f32,
+                radius: 0.0,
                 layer_mask: 1u32 << li,
                 net_id: s.net_id,
             });
@@ -336,6 +340,7 @@ pub fn run_ocean_routing(
                 y: (0.5 * (ey0 + ey1)) as f32,
                 hw: (0.5 * (ex1 - ex0).abs()) as f32 + edge_cut_margin,
                 hh: (0.5 * (ey1 - ey0).abs()) as f32 + edge_cut_margin,
+                radius: 0.0,
                 layer_mask: all_layers_mask,
                 net_id: 0,
             });
@@ -348,6 +353,7 @@ pub fn run_ocean_routing(
                     y: (ey0 + t * (ey1 - ey0)) as f32,
                     hw: edge_cut_margin,
                     hh: edge_cut_margin,
+                    radius: 0.0,
                     layer_mask: all_layers_mask,
                     net_id: 0,
                 });
@@ -547,27 +553,11 @@ pub fn run_ocean_routing(
         let gx1 = (((ox + rx - x0) / pitch).ceil() as isize).clamp(0, (nx - 1) as isize) as usize;
         let gy0 = (((oy - ry - y0) / pitch).floor() as isize).clamp(0, (ny - 1) as isize) as usize;
         let gy1 = (((oy + ry - y0) / pitch).ceil() as isize).clamp(0, (ny - 1) as isize) as usize;
-        let is_round_bga = !bga_refs.is_empty() && (ohw - ohh).abs() < 0.01 && ohw <= 0.26;
-        // On 0.80mm BGAs with 0.42mm vias + 5-mil trace/clr, the exact midpoint between two vias
-        // has 0.00mm margin, so a 0.25mm coarse grid misses the channel unless we relax round-BGA
-        // inflation slightly in Stage 2A (GPU shove + 0.0625mm micro-polish centers it afterward!).
-        let cur_inflate = if is_round_bga {
-            0.5 * knobs.route.trace_width_mm + 0.65 * knobs.route.clearance_mm
-        } else {
-            pad_inflate
-        };
         for gy in gy0..=gy1 {
             let cy = y0 + gy as f64 * pitch;
-            let ddy = ((cy - oy).abs() - ohh).max(0.0);
             for gx in gx0..=gx1 {
                 let cx = x0 + gx as f64 * pitch;
-                let dist = if is_round_bga {
-                    ((cx - ox).hypot(cy - oy) - ohw).max(0.0)
-                } else {
-                    let ddx = ((cx - ox).abs() - ohw).max(0.0);
-                    ddx.hypot(ddy)
-                };
-                if dist >= cur_inflate {
+                if obs.distance(cx, cy) >= pad_inflate {
                     continue;
                 }
                 for l in 0..nlayers {
@@ -645,20 +635,12 @@ pub fn run_ocean_routing(
         let gy0 = (((oy - ry - y0) / pitch).floor() as isize).clamp(0, (ny - 1) as isize) as usize;
         let gy1 = (((oy + ry - y0) / pitch).ceil() as isize).clamp(0, (ny - 1) as isize) as usize;
         let is_drill_or_keepout = obs.net_id == 0 || obs.layer_mask == all_layers_mask;
-        let is_round_bga = !bga_refs.is_empty() && (ohw - ohh).abs() < 0.01 && ohw <= 0.26;
         for gy in gy0..=gy1 {
             let cy = y0 + gy as f64 * pitch;
-            let ddy = ((cy - oy).abs() - ohh).max(0.0);
             let row = gy * nx;
             for gx in gx0..=gx1 {
                 let cx = x0 + gx as f64 * pitch;
-                let dist = if is_round_bga {
-                    ((cx - ox).hypot(cy - oy) - ohw).max(0.0)
-                } else {
-                    let ddx = ((cx - ox).abs() - ohw).max(0.0);
-                    ddx.hypot(ddy)
-                };
-                if dist >= via_inflate {
+                if obs.distance(cx, cy) >= via_inflate {
                     continue;
                 }
                 let cur = via_static_owner[row + gx];
@@ -1165,14 +1147,7 @@ pub fn run_ocean_routing(
         |obstacles: &mut Vec<StaticObs>, sig_vias: &[Via]| {
             obstacles.truncate(base_obs_len);
             for v in sig_vias {
-                obstacles.push(StaticObs {
-                    x: v.x as f32,
-                    y: v.y as f32,
-                    hw: (0.5 * v.size) as f32,
-                    hh: (0.5 * v.size) as f32,
-                    layer_mask: all_layers_mask,
-                    net_id: v.net_id,
-                });
+                obstacles.push(StaticObs::via(v, all_layers_mask));
             }
         };
     sync_via_obstacles(&mut obstacles, &sig_vias);
@@ -5398,14 +5373,7 @@ fn nudge_violating_vias(
                 sig_vias[vi].y = ny;
                 obstacles.truncate(base_obs_len);
                 for sv in sig_vias.iter() {
-                    obstacles.push(StaticObs {
-                        x: sv.x as f32,
-                        y: sv.y as f32,
-                        hw: (0.5 * sv.size) as f32,
-                        hh: (0.5 * sv.size) as f32,
-                        layer_mask: all_layers_mask,
-                        net_id: sv.net_id,
-                    });
+                    obstacles.push(StaticObs::via(sv, all_layers_mask));
                 }
                 let next_total: f64 = chain_violation_scores(chains, obstacles, sig_layers, eff_clr)
                     .iter()
@@ -5424,14 +5392,7 @@ fn nudge_violating_vias(
             }
             obstacles.truncate(base_obs_len);
             for sv in sig_vias.iter() {
-                obstacles.push(StaticObs {
-                    x: sv.x as f32,
-                    y: sv.y as f32,
-                    hw: (0.5 * sv.size) as f32,
-                    hh: (0.5 * sv.size) as f32,
-                    layer_mask: all_layers_mask,
-                    net_id: sv.net_id,
-                });
+                obstacles.push(StaticObs::via(sv, all_layers_mask));
             }
         }
     }
@@ -5903,14 +5864,7 @@ fn micro_rescue_unconnected(
     let rebuild_obs = |local_obs: &mut Vec<StaticObs>, sig_vias: &[Via]| {
         local_obs.truncate(base_obs_len);
         for v in sig_vias.iter() {
-            local_obs.push(StaticObs {
-                x: v.x as f32,
-                y: v.y as f32,
-                hw: (0.5 * v.size) as f32,
-                hh: (0.5 * v.size) as f32,
-                layer_mask: all_layers_mask,
-                net_id: v.net_id,
-            });
+            local_obs.push(StaticObs::via(v, all_layers_mask));
         }
     };
 
@@ -6334,14 +6288,7 @@ fn micro_zero_clearance(
                         chains.push(extra.clone());
                     }
                     for v in &new_v {
-                        local_obs.push(StaticObs {
-                            x: v.x as f32,
-                            y: v.y as f32,
-                            hw: (0.5 * v.size) as f32,
-                            hh: (0.5 * v.size) as f32,
-                            layer_mask: all_layers_mask,
-                            net_id: v.net_id,
-                        });
+                        local_obs.push(StaticObs::via(v, all_layers_mask));
                     }
                     sig_vias.extend(new_v);
                     fixed += 1;
