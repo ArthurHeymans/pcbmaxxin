@@ -580,6 +580,70 @@ impl Solver<'_> {
                 self.restore(nets, &first);
             }
         }
+        self.rescue(nets);
+    }
+
+    // Legalization can strand a pin behind a single movable wire. Try an
+    // entire replacement path, then reroute every net it displaced. Keep
+    // the exchange only if all affected nets are complete and conflict free.
+    fn rescue(&mut self, nets: &mut [Net]) {
+        for idx in 0..nets.len() {
+            if nets[idx].route.paths.len() == nets[idx].tasks.len()
+                || nets[idx].trapped.iter().any(|&v| v)
+            {
+                continue;
+            }
+            for reverse in [false, true] {
+                nets[idx].route.occupy(&mut self.grid, false);
+                let trial = self.propose(&nets[idx], Mode::Negotiate(150), reverse);
+                if trial.paths.len() < nets[idx].tasks.len() {
+                    nets[idx].route.occupy(&mut self.grid, true);
+                    continue;
+                }
+                trial.occupy(&mut self.grid, true);
+                let mut undo = vec![(idx, std::mem::replace(&mut nets[idx].route, trial))];
+                let blockers: Vec<_> = nets
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, n)| {
+                        (i != idx && n.route.used().any(|id| self.grid.cells[id].demand > 1))
+                            .then_some(i)
+                    })
+                    .collect();
+                let mut ok = blockers.len() <= 4;
+                if ok {
+                    for i in blockers {
+                        let net = &mut nets[i];
+                        net.route.occupy(&mut self.grid, false);
+                        let replacement = self.propose(net, Mode::Legal, reverse);
+                        replacement.occupy(&mut self.grid, true);
+                        undo.push((i, std::mem::replace(&mut net.route, replacement)));
+                        if net.route.paths.len() != net.tasks.len() {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok
+                    && !nets[idx]
+                        .route
+                        .used()
+                        .any(|id| self.grid.cells[id].demand > 1)
+                {
+                    eprintln!(
+                        "[negotiate] rescued {} with {} reroutes",
+                        self.board.net_name_by_id[&nets[idx].id],
+                        undo.len() - 1
+                    );
+                    break;
+                }
+                for (i, old) in undo {
+                    nets[i].route.occupy(&mut self.grid, false);
+                    old.occupy(&mut self.grid, true);
+                    nets[i].route = old;
+                }
+            }
+        }
     }
 
     fn restore(&mut self, nets: &mut [Net], saved: &[NetRoute]) {
