@@ -80,9 +80,6 @@ pub fn run_template_fanout(board: &Board, knobs: &Knobs) -> FanoutResult {
             Side::Front => 0u32,
             Side::Back => (nlayers - 1) as u32,
         };
-        let rad = fp.rot_deg.to_radians();
-        let c_r = rad.cos().abs();
-        let s_r = rad.sin().abs();
         for pad in &fp.pads {
             let (wx, wy) = fp.pad_world_pos(pad);
             let (pw, ph) = pad.world_size();

@@ -230,9 +230,6 @@ pub fn run_ocean_routing(
     // Build static obstacle list (pads, drills, keepouts, locked power vias/stubs).
     let mut obstacles: Vec<StaticObs> = Vec::new();
     for fp in &board.footprints {
-        let rad = fp.rot_deg.to_radians();
-        let rc = rad.cos().abs();
-        let rs = rad.sin().abs();
         let smd_mask = 1u32
             << if fp.side == pcbmaxxin_core::Side::Front {
                 0
@@ -824,9 +821,6 @@ pub fn run_ocean_routing(
     // fine-pitch pads dead-center along the pad's long axis past the adjacent pad tip!
     let mut pad_extents: Vec<(u32, f64, f64, f64, f64)> = Vec::new();
     for fp in &board.footprints {
-        let rad = fp.rot_deg.to_radians();
-        let rc = rad.cos().abs();
-        let rs = rad.sin().abs();
         for pad in &fp.pads {
             if pad.thru_hole || pad.net_id == 0 {
                 continue;
@@ -1639,7 +1633,8 @@ pub fn run_ocean_routing(
     let mut dedup_sig_vias: Vec<Via> = Vec::with_capacity(sig_vias.len());
     // Pre-collect per-net copper segments with their layer mask (checks full segment interior for T-junctions!)
     // so we never drop a valid T-junction via AND never emit a dangling signal via.
-    let mut segs_by_net: HashMap<u32, Vec<(f64, f64, f64, f64, u32)>> = HashMap::new();
+    type NetSeg = (f64, f64, f64, f64, u32);
+    let mut segs_by_net: HashMap<u32, Vec<NetSeg>> = HashMap::new();
     for s in &final_segs {
         if let Some(li) = layer_idx_of(&s.layer) {
             segs_by_net
@@ -3457,6 +3452,7 @@ fn via_connected_layer_mask(
     layer_mask
 }
 
+#[allow(clippy::too_many_arguments)]
 fn eliminate_vias_single_layer_astar(
     chains: &mut [OctiChain],
     sig_vias: &mut Vec<Via>,
@@ -3884,7 +3880,7 @@ fn prune_hard_shorts(
                 [a.0.max(b.0) + hw + 0.15, a.1.max(b.1) + hw + 0.15],
             );
             for o in obs_tree.locate_in_envelope_intersecting(env) {
-                if (o.layer_mask & lbit) == 0 || o.net_id == ch.net_id || o.net_id == 0 {
+                if (o.layer_mask & lbit) == 0 || o.net_id == ch.net_id {
                     continue;
                 }
                 if seg_box_dist(a, b, o.x0, o.y0, o.x1, o.y1) < hw - 0.005 {
@@ -4185,9 +4181,6 @@ fn ripup_clearance_violators(
         let mut new_vias: Vec<Via> = Vec::new();
         let mut pad_extents: Vec<(u32, f64, f64, f64, f64)> = Vec::new();
         for fp in &board.footprints {
-            let rad = fp.rot_deg.to_radians();
-            let rc = rad.cos().abs();
-            let rs = rad.sin().abs();
             for pad in &fp.pads {
                 if pad.thru_hole || pad.net_id != ch.net_id {
                     continue;
@@ -4725,9 +4718,6 @@ fn rescue_unconnected_conns(
         }
         let mut pad_extents: Vec<(u32, f64, f64, f64, f64)> = Vec::new();
         for fp in &board.footprints {
-            let rad = fp.rot_deg.to_radians();
-            let rc = rad.cos().abs();
-            let rs = rad.sin().abs();
             for pad in &fp.pads {
                 if pad.thru_hole || pad.net_id != conn.net_id {
                     continue;
@@ -4941,9 +4931,6 @@ fn align_pad_exits(
     // Collect `(net_id, px, py, hw, hh)` for non-square SMD pads.
     let mut pad_axes: Vec<(u32, f64, f64, f64, f64)> = Vec::new();
     for fp in &board.footprints {
-        let rad = fp.rot_deg.to_radians();
-        let rc = rad.cos().abs();
-        let rs = rad.sin().abs();
         for pad in &fp.pads {
             if pad.thru_hole || pad.net_id == 0 {
                 continue;
@@ -5345,7 +5332,21 @@ fn nudge_violating_vias(
                 }
             })
             .collect();
-        if attached.is_empty() {
+        // Skip nudging any via that has an interior T-junction touch on a same-net chain
+        // (moving the via would disconnect the T-junction!).
+        let has_t_junction = chains.iter().any(|ch| {
+            if ch.net_id != v.net_id {
+                return false;
+            }
+            let at_end = (ch.start.0 - v.x).hypot(ch.start.1 - v.y) < 0.08
+                || (ch.end.0 - v.x).hypot(ch.end.1 - v.y) < 0.08;
+            !at_end
+                && ch
+                    .vertices()
+                    .windows(2)
+                    .any(|w| seg_box_dist(w[0], w[1], v.x, v.y, v.x, v.y) < 0.5 * v.size + 0.05)
+        });
+        if attached.is_empty() || has_t_junction {
             continue;
         }
         for &(dx, dy) in &OFFSETS {
