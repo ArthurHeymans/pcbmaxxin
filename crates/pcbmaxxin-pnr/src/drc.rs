@@ -33,15 +33,15 @@ struct RawItem {
 }
 
 #[derive(Deserialize)]
-struct DrcItem {
-    description: String,
-    pos: Option<Position>,
+pub(crate) struct DrcItem {
+    pub description: String,
+    pub pos: Option<Position>,
 }
 
 #[derive(Deserialize)]
-struct Position {
-    x: f64,
-    y: f64,
+pub(crate) struct Position {
+    pub x: f64,
+    pub y: f64,
 }
 
 pub(crate) struct Thermal {
@@ -52,7 +52,7 @@ pub(crate) struct Thermal {
 
 pub(crate) struct Checked {
     pub report: DrcReport,
-    pub open_items: Vec<String>,
+    pub open_items: Vec<Vec<DrcItem>>,
     pub thermals: Vec<Thermal>,
     violations: BTreeMap<(String, Vec<String>), usize>,
 }
@@ -155,11 +155,7 @@ fn check(board_path: &Path, save: bool) -> Result<Checked, PnrError> {
         schematic_parity_count: raw.schematic_parity.len(),
         by_type,
     };
-    let open_items = raw
-        .unconnected_items
-        .into_iter()
-        .flat_map(|x| x.items.into_iter().map(|i| i.description))
-        .collect();
+    let open_items = raw.unconnected_items.into_iter().map(|x| x.items).collect();
     Ok(Checked {
         report,
         thermals,

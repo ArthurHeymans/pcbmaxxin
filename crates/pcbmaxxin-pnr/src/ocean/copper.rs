@@ -541,68 +541,94 @@ impl<'a> Circuit<'a> {
             sites: by_root,
         }
     }
-    /// Find short outer-layer bridges between distinct copper components of
+    /// Find short same-layer bridges between distinct copper components of
     /// a net KiCad reported open. Include PTHs, vias, pads and trace ends.
     pub(super) fn plane_pairs(
         &self,
         board: &Board,
         fills: &[(String, pcbmaxxin_core::board::Pour)],
-        opens: &[String],
-    ) -> Vec<Pin2Pin> {
+        opens: &[Vec<crate::drc::DrcItem>],
+    ) -> Vec<Vec<Pin2Pin>> {
         let nets: std::collections::BTreeSet<_> = board
             .pours
             .keys()
             .copied()
             .filter(|n| {
                 let tag = format!("[{}]", self.names[n]);
-                opens.iter().any(|d| d.contains(&tag))
+                opens.iter().flatten().any(|d| d.description.contains(&tag))
             })
             .collect();
         if nets.is_empty() {
             return vec![];
         }
         let state = self.measure_filled(&board.segments, &board.vias, fills);
-        let front = self.mask("F.Cu");
-        let back = self.mask("B.Cu");
-        let side =
-            |t: Terminal| u32::from(t.layers & front != 0) | (u32::from(t.layers & back != 0) << 1);
+        // A thermal can touch the edge of a land without covering its
+        // center. Such a component is not by itself evidence of an open.
+        // Use KiCad's endpoint pairs to decide which groups need a bridge.
         let mut pairs = Vec::new();
         for net in nets {
             let groups: Vec<_> = state.sites.values().filter(|v| v[0].net == net).collect();
-            for (i, a) in groups.iter().enumerate() {
-                for b in &groups[..i] {
-                    let mut closest = [None, None];
-                    for &s in a.iter() {
-                        for &t in b.iter() {
-                            let common = side(s) & side(t);
-                            if common == 0 {
-                                continue;
-                            }
-                            let (x, y) = s.xy();
-                            let (u, v) = t.xy();
-                            let d = (x - u).hypot(y - v);
-                            for (idx, choice) in closest.iter_mut().enumerate() {
-                                if common & (1 << idx) != 0
-                                    && choice.as_ref().is_none_or(|p: &Pin2Pin| d < p.hpwl)
-                                {
-                                    *choice = Some(Pin2Pin {
-                                        net_id: net,
-                                        net_name: String::new(),
-                                        src_xy: (x, y),
-                                        dst_xy: (u, v),
-                                        src_layers: 1 << idx,
-                                        dst_layers: 1 << idx,
-                                        hpwl: d,
-                                    });
-                                }
+            let tag = format!("[{}]", self.names[&net]);
+            let group = |item: &crate::drc::DrcItem| {
+                let p = item.pos.as_ref()?;
+                if !item.description.contains(&tag) || item.description.starts_with("Zone ") {
+                    return None;
+                }
+                let key = Terminal::new(net, (p.x, p.y), 0).nm;
+                let mut hits = groups
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, sites)| sites.iter().any(|t| t.nm == key));
+                let (idx, _) = hits.next()?;
+                hits.next().is_none().then_some(idx)
+            };
+            let mut seen = std::collections::BTreeSet::new();
+            for open in opens {
+                let [src, dst] = open.as_slice() else {
+                    continue;
+                };
+                let (Some(i), Some(j)) = (group(src), group(dst)) else {
+                    continue;
+                };
+                if i == j || !seen.insert((i.min(j), i.max(j))) {
+                    continue;
+                }
+                let (a, b) = (groups[i], groups[j]);
+                let mut closest = vec![None; self.layers.len()];
+                for &s in a.iter() {
+                    for &t in b.iter() {
+                        let common = s.layers & t.layers;
+                        if common == 0 {
+                            continue;
+                        }
+                        let (x, y) = s.xy();
+                        let (u, v) = t.xy();
+                        let d = (x - u).hypot(y - v);
+                        for (idx, choice) in closest.iter_mut().enumerate() {
+                            if common & (1 << idx) != 0
+                                && choice.as_ref().is_none_or(|p: &Pin2Pin| d < p.hpwl)
+                            {
+                                *choice = Some(Pin2Pin {
+                                    net_id: net,
+                                    net_name: String::new(),
+                                    src_xy: (x, y),
+                                    dst_xy: (u, v),
+                                    src_layers: 1 << idx,
+                                    dst_layers: 1 << idx,
+                                    hpwl: d,
+                                });
                             }
                         }
                     }
-                    pairs.extend(closest.into_iter().flatten());
+                }
+                let mut options: Vec<_> = closest.into_iter().flatten().collect();
+                options.sort_by(|a, b| a.hpwl.total_cmp(&b.hpwl));
+                if !options.is_empty() {
+                    pairs.push(options);
                 }
             }
         }
-        pairs.sort_by(|a, b| a.hpwl.total_cmp(&b.hpwl));
+        pairs.sort_by(|a, b| a[0].hpwl.total_cmp(&b[0].hpwl));
         pairs
     }
 
