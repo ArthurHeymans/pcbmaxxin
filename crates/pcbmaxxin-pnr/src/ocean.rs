@@ -1423,7 +1423,7 @@ pub fn run_ocean_routing(
         // Final exact 0.0625mm (8 cells = 0.50mm pitch!) local-window micro-rescue (with 1-2 blocker rip-up!)
         // + 2-pass clearance zeroing!
         let mut micro_rescued = 0usize;
-        for _mr in 0..2 {
+        for _mr in 0..3 {
             let r = micro_rescue_unconnected(
                 &conns,
                 &port_to_raw,
@@ -5722,8 +5722,12 @@ fn micro_rescue_unconnected(
             for vi in victims {
                 ripped.push(chains.remove(vi));
             }
-            // Remove any via exclusively attached to ripped chains (not touching remaining chains on >=2 layers).
+            // ONLY prune vias belonging to the ripped chains' nets (NEVER touch unrelated nets' vias!).
+            let ripped_nets: HashSet<u32> = ripped.iter().map(|r| r.net_id).collect();
             sig_vias.retain(|v| {
+                if !ripped_nets.contains(&v.net_id) {
+                    return true;
+                }
                 let mut lmask = 0u32;
                 for ch in chains.iter() {
                     if ch.net_id == v.net_id
