@@ -165,6 +165,13 @@ pub struct KeepoutZone {
     pub no_vias: bool,
 }
 
+/// Copper artwork requires electrical clearance. Mask graphics instead
+/// expose copper underneath their stroke, including rounded line caps.
+pub enum Artwork {
+    Copper(Rect),
+    Aperture { start: (f64,f64), end: (f64,f64), radius: f64 },
+}
+
 /// Extracted PCB IR backed by a lossless `kiutils_kicad::PcbDocument`.
 #[derive(Debug, Clone)]
 pub struct Board {
@@ -430,28 +437,37 @@ impl Board {
         })
     }
 
-    /// Unnetted copper artwork, in the current placement. These polygons
-    /// must repel tracks and vias but can never connect terminals.
-    pub fn copper_graphics(&self) -> Vec<(String, Rect)> {
+    /// Unnetted artwork in the current placement. A mask graphic opens a
+    /// window on the corresponding outer copper layer, not a new terminal.
+    pub fn copper_graphics(&self) -> Vec<(String, Artwork)> {
         let Some(Node::List {items, ..}) = self.doc.cst().nodes.first() else { return vec![]; };
         let mut result = Vec::new();
         for (fp, nodes) in self.footprints.iter().zip(children(items, "footprint")) {
             let (sin,cos) = fp.rot_deg.to_radians().sin_cos();
-            for poly in children(nodes, "fp_poly") {
-                let Some(layer) = children(poly, "layer").next().and_then(|n| n.get(1)).and_then(atom_str)
-                    .filter(|l| l.ends_with(".Cu")) else { continue };
+            for poly in children(nodes, "fp_poly").chain(children(nodes, "fp_line")) {
+                let Some(layer) = children(poly, "layer").next().and_then(|n| n.get(1)).and_then(atom_str) else { continue; };
+                if !layer.ends_with(".Cu") && !layer.ends_with(".Mask") {continue;}
                 let half = children(poly, "stroke").flat_map(|s| children(s,"width"))
                     .chain(children(poly,"width")).next().and_then(|w| w.get(1))
                     .and_then(atom_str).and_then(|s| s.parse::<f64>().ok()).unwrap_or_default()*0.5;
+                if let Some(side)=layer.strip_suffix(".Mask") {
+                    let point=|key| poly.iter().find(|c|list_head(c)==Some(key)).and_then(node_xy)
+                        .map(|(u,v)| (fp.x+u*cos+v*sin,fp.y-u*sin+v*cos));
+                    if let (Some(start),Some(end))=(point("start"),point("end")) {
+                        result.push((format!("{side}.Cu"),Artwork::Aperture{start,end,radius:half}));
+                    }
+                    continue;
+                }
                 let mut bounds=Rect{x0:f64::INFINITY, y0:f64::INFINITY, x1:f64::NEG_INFINITY, y1:f64::NEG_INFINITY};
-                for (u,v) in children(poly,"pts").flatten().filter_map(node_xy) {
+                let points=children(poly,"pts").flatten().chain(poly.iter().filter(|n| matches!(list_head(n),Some("start" | "end"))));
+                for (u,v) in points.filter_map(node_xy) {
                     let (x,y)=(fp.x+u*cos+v*sin,fp.y-u*sin+v*cos);
                     bounds.x0=bounds.x0.min(x-half);
                     bounds.x1=bounds.x1.max(x+half);
                     bounds.y0=bounds.y0.min(y-half);
                     bounds.y1=bounds.y1.max(y+half);
                 }
-                if bounds.x0.is_finite() {result.push((layer.to_owned(),bounds));}
+                if bounds.x0.is_finite() {result.push((layer.to_owned(), Artwork::Copper(bounds)));}
             }
         }
         result
@@ -862,9 +878,11 @@ impl Pour {
                 let (dx, dy) = (bx - ax, by - ay);
                 let length2 = dx * dx + dy * dy;
                 if length2 == 0.0 { continue; }
-                let t = (((x - ax) * dx + (y - ay) * dy) / length2).clamp(0.0, 1.0);
-                if (x - ax - t * dx).hypot(y - ay - t * dy) < radius {
-                    return false;
+                if radius > 0. && y >= ay.min(by) - radius && y <= ay.max(by) + radius {
+                    let t = (((x - ax) * dx + (y - ay) * dy) / length2).clamp(0.0, 1.0);
+                    if (x - ax - t * dx).hypot(y - ay - t * dy) < radius {
+                        return false;
+                    }
                 }
                 if (ay > y) != (by > y) && x < ax + dx * (y - ay) / dy {
                     inside = !inside;

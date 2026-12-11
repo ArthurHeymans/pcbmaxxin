@@ -203,8 +203,37 @@ impl Grid {
                 );
             }
         }
-        for (layer, rect) in board.copper_graphics() {
+        for (layer, artwork) in board.copper_graphics() {
+            use pcbmaxxin_core::board::Artwork;
             let index = grid.layers.iter().position(|l| *l == layer);
+            let rect = match artwork {
+                Artwork::Copper(rect) => rect,
+                Artwork::Aperture {
+                    start: a,
+                    end: b,
+                    radius: r,
+                } => {
+                    grid.visit(
+                        ((a.0 + b.0) * 0.5, (a.1 + b.1) * 0.5),
+                        (
+                            (a.0 - b.0).abs() * 0.5 + r + via,
+                            (a.1 - b.1).abs() * 0.5 + r + via,
+                        ),
+                        |id, p| {
+                            let d = pt_seg_dist(p, a, b) - r;
+                            if d < via {
+                                cells[id + holes].block(0);
+                            }
+                            if let Some(li) = index
+                                && d < radius + 0.001
+                            {
+                                cells[id + area * li].block(0);
+                            }
+                        },
+                    );
+                    continue;
+                }
+            };
             let margin = via + clr;
             grid.visit(
                 rect.center(),

@@ -331,8 +331,10 @@ fn requests(grid: &Grid, board: &Board, rules: &Rules) -> Vec<Net> {
             if !allowed(cell) {
                 let mut best = f64::INFINITY;
                 let (sin, cos) = pad.rot_deg.to_radians().sin_cos();
-                for i in -3..=3 {
-                    for j in -3..=3 {
+                let reach =
+                    ((pad.size_x.max(pad.size_y) * 0.75 / grid.pitch).ceil() as i32).clamp(3, 80);
+                for i in -reach..=reach {
+                    for j in -reach..=reach {
                         let id = grid.at((
                             center.0 + i as f64 * grid.pitch,
                             center.1 + j as f64 * grid.pitch,
@@ -340,11 +342,11 @@ fn requests(grid: &Grid, board: &Board, rules: &Rules) -> Vec<Net> {
                         let p = grid.xy(id);
                         let (x, y) = (p.0 - center.0, p.1 - center.1);
                         let d = x.hypot(y);
-                        if d < best
-                            && (cos * x - sin * y).abs() < pad.size_x * 0.5
-                            && (sin * x + cos * y).abs() < pad.size_y * 0.5
-                            && allowed(id)
-                        {
+                        let dx = ((cos * x - sin * y).abs() - pad.size_x * 0.5 + pad.corner_radius)
+                            .max(0.);
+                        let dy = ((sin * x + cos * y).abs() - pad.size_y * 0.5 + pad.corner_radius)
+                            .max(0.);
+                        if d < best && dx.hypot(dy) <= pad.corner_radius && allowed(id) {
                             best = d;
                             cell = id;
                         }
@@ -513,14 +515,59 @@ impl Solver<'_> {
             order.reverse();
             order.sort_by_key(|&i| std::cmp::Reverse(nets[i].contested));
         }
+        if best.0 == 0 {
+            return;
+        }
+        self.restore(nets, &saved);
+        let mut order: Vec<_> = (0..nets.len()).collect();
+        let competing = order
+            .iter()
+            .filter(|&&i| {
+                nets[i]
+                    .route
+                    .used()
+                    .any(|id| self.grid.cells[id].demand > 1)
+            })
+            .count();
+        self.legalize(nets, &order);
+        if competing > 1 {
+            // Greedy legalization depends on which competing net moves first.
+            // Compare against a second pass that prioritizes the most contested
+            // resources per branch. Never publish the provisional state.
+            let first: Vec<_> = nets.iter().map(|n| n.route.clone()).collect();
+            self.restore(nets, &saved);
+            order.sort_by_cached_key(|&i| {
+                let net = &nets[i];
+                let excess = net
+                    .route
+                    .used()
+                    .filter(|&id| self.grid.cells[id].demand > 1)
+                    .count();
+                std::cmp::Reverse(excess * 100 / net.tasks.len())
+            });
+            self.legalize(nets, &order);
+            let connected =
+                |routes: &[NetRoute]| routes.iter().map(|r| r.paths.len()).sum::<usize>();
+            let second = nets.iter().map(|n| n.route.paths.len()).sum::<usize>();
+            if connected(&first) >= second {
+                self.restore(nets, &first);
+            }
+        }
+    }
+
+    fn restore(&mut self, nets: &mut [Net], saved: &[NetRoute]) {
         for (net, solution) in nets.iter_mut().zip(saved) {
             net.route.occupy(&mut self.grid, false);
-            net.route = solution;
+            net.route.clone_from(solution);
             net.route.occupy(&mut self.grid, true);
         }
+    }
+
+    fn legalize(&mut self, nets: &mut [Net], order: &[usize]) {
         // Take out one competing net at a time. Previously legal paths remain
         // untouched. Only demand-free cells may be used for the last pass.
-        for net in nets.iter_mut() {
+        for &idx in order {
+            let net = &mut nets[idx];
             if !net.route.used().any(|id| self.grid.cells[id].demand > 1) {
                 continue;
             }
@@ -553,7 +600,15 @@ pub fn route(board: &mut Board, rules: &Rules, rounds: usize) -> Option<OceanSum
         board,
         rules,
     };
-    solver.negotiate(&mut nets, rounds.max(1));
+    solver.negotiate(&mut nets, rounds.clamp(1, 1000));
+    // Each path stamps its own clearance once. Anything above one is a
+    // contested wire or drill. Fail closed instead of exporting a short.
+    if nets
+        .iter()
+        .any(|n| n.route.used().any(|i| solver.grid.cells[i].demand > 1))
+    {
+        return None;
+    }
     let mut tracks = vec![];
     let mut vias = vec![];
     let mut total = 0;
