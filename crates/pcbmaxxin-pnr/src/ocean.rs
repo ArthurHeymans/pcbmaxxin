@@ -610,7 +610,7 @@ pub fn run_ocean_routing(
     let base_via_cost_mm = knobs.route.via_cost.max(32.0) as f64;
     let num_u = universes.max(1);
 
-    let best_universe: UniverseResult = if use_gpu_wave {
+    let mut best_universe: UniverseResult = if use_gpu_wave {
         // Run `min(num_u, 4)` GPU batched 8-dir octilinear wavefront universes sequentially on RTX 3090
         // (each universe uses full GPU parallelism across 16-24 nets at once!).
         let gpu_u = num_u.min(3);
@@ -660,6 +660,76 @@ pub fn run_ocean_routing(
             .min_by_key(|r| (r.unrouted, r.congested, r.vias, r.length_steps, r.universe_id))
             .unwrap()
     };
+
+    // Round 2 Failed-Net Promotion: promote every net that failed in Round 1 to the very front of
+    // `conns` and run 8 parallel PathFinder universes so trapped QFP/QFN/USB-C nets escape FIRST!
+    if !use_gpu_wave && best_universe.unrouted > 0 && num_u >= 4 {
+        let failed_nets: HashSet<u32> = best_universe
+            .paths
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.is_empty())
+            .map(|(ci, _)| conns[ci].net_id)
+            .collect();
+        let mut perm: Vec<usize> = Vec::with_capacity(conns.len());
+        for (ci, c) in conns.iter().enumerate() {
+            if failed_nets.contains(&c.net_id) {
+                perm.push(ci);
+            }
+        }
+        for (ci, c) in conns.iter().enumerate() {
+            if !failed_nets.contains(&c.net_id) {
+                perm.push(ci);
+            }
+        }
+        let promoted_conns: Vec<Pin2Pin> = perm.iter().map(|&ci| conns[ci].clone()).collect();
+        let r2_u = num_u.min(8);
+        let best_r2 = (0..r2_u)
+            .into_par_iter()
+            .map(|k| {
+                let u_via_mm = 28.0 + (k % 4) as f64 * 8.0;
+                let u_via_steps = ((u_via_mm / pitch) * 10.0).round() as u32;
+                run_single_universe(
+                    100 + k,
+                    nx,
+                    ny,
+                    nlayers,
+                    &static_owner,
+                    &hard_blocked,
+                    &via_static_owner,
+                    via_halo_cells,
+                    via_halo_r2,
+                    via_trace_r,
+                    via_trace_r2,
+                    &promoted_conns,
+                    to_grid,
+                    u_via_steps,
+                )
+            })
+            .min_by_key(|r| (r.unrouted, r.congested, r.vias, r.length_steps, r.universe_id))
+            .unwrap();
+        if (best_r2.unrouted, best_r2.congested, best_r2.vias, best_r2.length_steps)
+            < (
+                best_universe.unrouted,
+                best_universe.congested,
+                best_universe.vias,
+                best_universe.length_steps,
+            )
+        {
+            let mut remapped = vec![Vec::new(); conns.len()];
+            for (pi, path) in best_r2.paths.into_iter().enumerate() {
+                remapped[perm[pi]] = path;
+            }
+            best_universe = UniverseResult {
+                universe_id: best_r2.universe_id,
+                paths: remapped,
+                unrouted: best_r2.unrouted,
+                congested: best_r2.congested,
+                vias: best_r2.vias,
+                length_steps: best_r2.length_steps,
+            };
+        }
+    }
 
     let stage2_ms = t_s2.elapsed().as_secs_f64() * 1000.0;
 
@@ -3987,7 +4057,7 @@ fn ripup_clearance_violators(
         if new_parts.is_empty() {
             continue;
         }
-        // Verify any new via clears all foreign pads/vias before testing replacement!
+        // Verify any new via clears all foreign pads, vias, AND existing traces on ALL layers!
         let via_req_pad = 0.5 * knobs.route.via_diameter_mm + knobs.route.clearance_mm;
         let via_req_via = knobs.route.via_diameter_mm + knobs.route.clearance_mm;
         let vias_ok = new_vias.iter().all(|v| {
@@ -4002,7 +4072,16 @@ fn ripup_clearance_violators(
             let sv_ok = sig_vias.iter().all(|sv| {
                 sv.net_id == v.net_id || (v.x - sv.x).hypot(v.y - sv.y) >= via_req_via - 0.005
             });
-            obs_ok && sv_ok
+            let tr_ok = chains.iter().enumerate().all(|(och_i, och)| {
+                if och_i == ci || och.net_id == v.net_id {
+                    return true;
+                }
+                let req = 0.5 * v.size + 0.5 * och.width + knobs.route.clearance_mm;
+                och.vertices()
+                    .windows(2)
+                    .all(|w| seg_box_dist(w[0], w[1], v.x, v.y, v.x, v.y) >= req - 0.005)
+            });
+            obs_ok && sv_ok && tr_ok
         });
         if !vias_ok {
             rasterize_chain(&chains[ci], &mut cell_cost, &mut cell_owner, &mut via_owner);
@@ -4505,7 +4584,7 @@ fn rescue_unconnected_conns(
         ) {
             cand_chains.push(ch);
         }
-        // Reject any rescued path whose new via violates foreign pad/via clearance!
+        // Reject any rescued path whose new via violates foreign pad, via, or trace clearance!
         let via_req_pad = 0.5 * knobs.route.via_diameter_mm + knobs.route.clearance_mm;
         let via_req_via = knobs.route.via_diameter_mm + knobs.route.clearance_mm;
         let vias_ok = cand_vias.iter().all(|v| {
@@ -4520,7 +4599,16 @@ fn rescue_unconnected_conns(
             let sv_ok = sig_vias.iter().all(|sv| {
                 sv.net_id == v.net_id || (v.x - sv.x).hypot(v.y - sv.y) >= via_req_via - 0.005
             });
-            obs_ok && sv_ok
+            let tr_ok = chains.iter().all(|och| {
+                if och.net_id == v.net_id {
+                    return true;
+                }
+                let req = 0.5 * v.size + 0.5 * och.width + knobs.route.clearance_mm;
+                och.vertices()
+                    .windows(2)
+                    .all(|w| seg_box_dist(w[0], w[1], v.x, v.y, v.x, v.y) >= req - 0.005)
+            });
+            obs_ok && sv_ok && tr_ok
         });
         if vias_ok && !cand_chains.is_empty() {
             chains.extend(cand_chains);
@@ -5060,6 +5148,19 @@ fn atomic_blocker_rescue(
                 lmask.count_ones() >= 2
             });
 
+            // Rebuild `local_obs` without the deleted blocker vias so they don't act as ghost walls!
+            let mut local_obs: Vec<StaticObs> = obstacles[..base_obs_len].to_vec();
+            for v in sig_vias.iter() {
+                local_obs.push(StaticObs {
+                    x: v.x as f32,
+                    y: v.y as f32,
+                    hw: (0.5 * v.size) as f32,
+                    hh: (0.5 * v.size) as f32,
+                    layer_mask: all_layers_mask,
+                    net_id: v.net_id,
+                });
+            }
+
             // Step 1: Route the trapped net FIRST through the newly opened gap!
             let trapped_conns: Vec<Pin2Pin> = conns.iter().filter(|c| c.net_id == net_id).cloned().collect();
             let added_trapped = rescue_unconnected_conns(
@@ -5067,7 +5168,7 @@ fn atomic_blocker_rescue(
                 port_to_raw,
                 chains,
                 sig_vias,
-                obstacles,
+                &local_obs,
                 pad_obs_len,
                 base_obs_len,
                 board,
@@ -5077,6 +5178,18 @@ fn atomic_blocker_rescue(
                 0.125,
             );
             if added_trapped > 0 {
+                // Sync `local_obs` with any new vias placed by the trapped net before rerouting blockers!
+                local_obs.truncate(base_obs_len);
+                for v in sig_vias.iter() {
+                    local_obs.push(StaticObs {
+                        x: v.x as f32,
+                        y: v.y as f32,
+                        hw: (0.5 * v.size) as f32,
+                        hh: (0.5 * v.size) as f32,
+                        layer_mask: all_layers_mask,
+                        net_id: v.net_id,
+                    });
+                }
                 // Step 2: Re-route ONLY the k ripped blocker nets around the newly placed trapped net!
                 let blocker_conns: Vec<Pin2Pin> = conns
                     .iter()
@@ -5088,7 +5201,7 @@ fn atomic_blocker_rescue(
                     port_to_raw,
                     chains,
                     sig_vias,
-                    obstacles,
+                    &local_obs,
                     pad_obs_len,
                     base_obs_len,
                     board,
@@ -5098,7 +5211,7 @@ fn atomic_blocker_rescue(
                     0.125,
                 );
                 let next_unconn = find_unconnected_pairs(conns, port_to_raw, chains, sig_vias).len();
-                if next_unconn < cur_unconn && !has_any_hard_short(chains, obstacles, sig_layers) {
+                if next_unconn < cur_unconn && !has_any_hard_short(chains, &local_obs, sig_layers) {
                     cur_unconn = next_unconn;
                     total_rescued += 1;
                     break;
