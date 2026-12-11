@@ -457,33 +457,44 @@ pub fn run_ocean_routing(
     // Separate `hard_blocked` tracks keepouts & board edges that even pad-exit moves cannot cross.
     let mut static_owner = vec![0u32; total_cells];
     let mut hard_blocked = vec![false; total_cells];
-    // Use near-full pad inflation in Stage 2 so Pad-Track clearance is already ~0.20mm before GPU shove.
-    let pad_inflate = 0.5 * knobs.route.trace_width_mm + 0.85 * knobs.route.clearance_mm;
+    // Exact cell-center rounded-box distance check (NO floor/ceil over-rasterization!).
+    // On 0.50mm QFP/QFN pads (hw=0.15), a trace centered at 0.00 has exact distance 0.35mm > 0.30mm from neighbor at 0.50!
+    let pad_inflate = 0.5 * knobs.route.trace_width_mm + knobs.route.clearance_mm;
     for obs in &obstacles {
-        let rx = obs.hw as f64 + pad_inflate;
-        let ry = obs.hh as f64 + pad_inflate;
-        let gx0 = (((obs.x as f64 - rx - x0) / pitch).floor() as isize).clamp(0, (nx - 1) as isize) as usize;
-        let gx1 = (((obs.x as f64 + rx - x0) / pitch).ceil() as isize).clamp(0, (nx - 1) as isize) as usize;
-        let gy0 = (((obs.y as f64 - ry - y0) / pitch).floor() as isize).clamp(0, (ny - 1) as isize) as usize;
-        let gy1 = (((obs.y as f64 + ry - y0) / pitch).ceil() as isize).clamp(0, (ny - 1) as isize) as usize;
-        for l in 0..nlayers {
-            if (obs.layer_mask & (1u32 << l)) == 0 {
-                continue;
-            }
-            let base = l * n2d;
-            for gy in gy0..=gy1 {
-                let row = base + gy * nx;
-                for gx in gx0..=gx1 {
-                    let cur = static_owner[row + gx];
+        let ox = obs.x as f64;
+        let oy = obs.y as f64;
+        let ohw = obs.hw as f64;
+        let ohh = obs.hh as f64;
+        let rx = ohw + pad_inflate;
+        let ry = ohh + pad_inflate;
+        let gx0 = (((ox - rx - x0) / pitch).floor() as isize).clamp(0, (nx - 1) as isize) as usize;
+        let gx1 = (((ox + rx - x0) / pitch).ceil() as isize).clamp(0, (nx - 1) as isize) as usize;
+        let gy0 = (((oy - ry - y0) / pitch).floor() as isize).clamp(0, (ny - 1) as isize) as usize;
+        let gy1 = (((oy + ry - y0) / pitch).ceil() as isize).clamp(0, (ny - 1) as isize) as usize;
+        for gy in gy0..=gy1 {
+            let cy = y0 + gy as f64 * pitch;
+            let ddy = ((cy - oy).abs() - ohh).max(0.0);
+            for gx in gx0..=gx1 {
+                let cx = x0 + gx as f64 * pitch;
+                let ddx = ((cx - ox).abs() - ohw).max(0.0);
+                if ddx.hypot(ddy) >= pad_inflate {
+                    continue;
+                }
+                for l in 0..nlayers {
+                    if (obs.layer_mask & (1u32 << l)) == 0 {
+                        continue;
+                    }
+                    let idx = l * n2d + gy * nx + gx;
+                    let cur = static_owner[idx];
                     let next = if obs.net_id == 0 {
-                        hard_blocked[row + gx] = true;
+                        hard_blocked[idx] = true;
                         u32::MAX
                     } else if cur == 0 || cur == obs.net_id {
                         obs.net_id
                     } else {
                         u32::MAX
                     };
-                    static_owner[row + gx] = next;
+                    static_owner[idx] = next;
                 }
             }
         }
@@ -528,22 +539,31 @@ pub fn run_ocean_routing(
         }
     }
 
-    // Precompute via-clearance static owner per 2D cell (vias need larger radius than traces,
-    // and drilled holes require hole-to-hole clearance EVEN on the same net!).
+    // Precompute via-clearance static owner per 2D cell using exact cell-center rounded-box distance!
     let mut via_static_owner = vec![0u32; n2d];
-    let via_inflate = 0.5 * knobs.route.via_diameter_mm + knobs.route.clearance_mm + 0.05;
+    let via_inflate = 0.5 * knobs.route.via_diameter_mm + knobs.route.clearance_mm + 0.02;
     for obs in &obstacles {
-        let rx = obs.hw as f64 + via_inflate;
-        let ry = obs.hh as f64 + via_inflate;
-        let gx0 = (((obs.x as f64 - rx - x0) / pitch).floor() as isize).clamp(0, (nx - 1) as isize) as usize;
-        let gx1 = (((obs.x as f64 + rx - x0) / pitch).ceil() as isize).clamp(0, (nx - 1) as isize) as usize;
-        let gy0 = (((obs.y as f64 - ry - y0) / pitch).floor() as isize).clamp(0, (ny - 1) as isize) as usize;
-        let gy1 = (((obs.y as f64 + ry - y0) / pitch).ceil() as isize).clamp(0, (ny - 1) as isize) as usize;
-        // Any all-layer obstacle (thru-hole pad, locked via, keepout) blocks vias even on same net!
+        let ox = obs.x as f64;
+        let oy = obs.y as f64;
+        let ohw = obs.hw as f64;
+        let ohh = obs.hh as f64;
+        let rx = ohw + via_inflate;
+        let ry = ohh + via_inflate;
+        let gx0 = (((ox - rx - x0) / pitch).floor() as isize).clamp(0, (nx - 1) as isize) as usize;
+        let gx1 = (((ox + rx - x0) / pitch).ceil() as isize).clamp(0, (nx - 1) as isize) as usize;
+        let gy0 = (((oy - ry - y0) / pitch).floor() as isize).clamp(0, (ny - 1) as isize) as usize;
+        let gy1 = (((oy + ry - y0) / pitch).ceil() as isize).clamp(0, (ny - 1) as isize) as usize;
         let is_drill_or_keepout = obs.net_id == 0 || obs.layer_mask == all_layers_mask;
         for gy in gy0..=gy1 {
+            let cy = y0 + gy as f64 * pitch;
+            let ddy = ((cy - oy).abs() - ohh).max(0.0);
             let row = gy * nx;
             for gx in gx0..=gx1 {
+                let cx = x0 + gx as f64 * pitch;
+                let ddx = ((cx - ox).abs() - ohw).max(0.0);
+                if ddx.hypot(ddy) >= via_inflate {
+                    continue;
+                }
                 let cur = via_static_owner[row + gx];
                 let next = if is_drill_or_keepout {
                     u32::MAX
@@ -3338,28 +3358,37 @@ fn rescue_unconnected_conns(
     let mut f_hard = vec![false; total];
     let mut f_via_static = vec![0u32; n2d];
 
-    // Tight pad inflation (0.20mm) so 0.50mm-pitch U5/U8 QFP/QFN pads don't merge into a wall;
-    // GPU Simultaneous 45° Push-and-Shove immediately polishes exact clearance!
-    let pad_inf = 0.5 * knobs.route.trace_width_mm + 0.50 * knobs.route.clearance_mm;
-    let via_inf = 0.5 * knobs.route.via_diameter_mm + knobs.route.clearance_mm + 0.05;
+    // Exact cell-center rounded-box obstacle rasterization (`0.30 mm` clearance without floor/ceil bloat!).
+    let pad_inf = 0.5 * knobs.route.trace_width_mm + knobs.route.clearance_mm;
+    let via_inf = 0.5 * knobs.route.via_diameter_mm + knobs.route.clearance_mm + 0.02;
     for obs in obstacles {
-        let rx = obs.hw as f64 + pad_inf;
-        let ry = obs.hh as f64 + pad_inf;
-        let gx0 = (((obs.x as f64 - rx - x0) / f_pitch).floor() as isize).clamp(0, (nx - 1) as isize) as usize;
-        let gx1 = (((obs.x as f64 + rx - x0) / f_pitch).ceil() as isize).clamp(0, (nx - 1) as isize) as usize;
-        let gy0 = (((obs.y as f64 - ry - y0) / f_pitch).floor() as isize).clamp(0, (ny - 1) as isize) as usize;
-        let gy1 = (((obs.y as f64 + ry - y0) / f_pitch).ceil() as isize).clamp(0, (ny - 1) as isize) as usize;
-        for l in 0..nlayers {
-            if (obs.layer_mask & (1u32 << l)) == 0 {
-                continue;
-            }
-            let base = l * n2d;
-            for gy in gy0..=gy1 {
-                let row = base + gy * nx;
-                for gx in gx0..=gx1 {
-                    let cur = f_static[row + gx];
-                    f_static[row + gx] = if obs.net_id == 0 {
-                        f_hard[row + gx] = true;
+        let ox = obs.x as f64;
+        let oy = obs.y as f64;
+        let ohw = obs.hw as f64;
+        let ohh = obs.hh as f64;
+        let rx = ohw + pad_inf;
+        let ry = ohh + pad_inf;
+        let gx0 = (((ox - rx - x0) / f_pitch).floor() as isize).clamp(0, (nx - 1) as isize) as usize;
+        let gx1 = (((ox + rx - x0) / f_pitch).ceil() as isize).clamp(0, (nx - 1) as isize) as usize;
+        let gy0 = (((oy - ry - y0) / f_pitch).floor() as isize).clamp(0, (ny - 1) as isize) as usize;
+        let gy1 = (((oy + ry - y0) / f_pitch).ceil() as isize).clamp(0, (ny - 1) as isize) as usize;
+        for gy in gy0..=gy1 {
+            let cy = y0 + gy as f64 * f_pitch;
+            let ddy = ((cy - oy).abs() - ohh).max(0.0);
+            for gx in gx0..=gx1 {
+                let cx = x0 + gx as f64 * f_pitch;
+                let ddx = ((cx - ox).abs() - ohw).max(0.0);
+                if ddx.hypot(ddy) >= pad_inf {
+                    continue;
+                }
+                for l in 0..nlayers {
+                    if (obs.layer_mask & (1u32 << l)) == 0 {
+                        continue;
+                    }
+                    let idx = l * n2d + gy * nx + gx;
+                    let cur = f_static[idx];
+                    f_static[idx] = if obs.net_id == 0 {
+                        f_hard[idx] = true;
                         u32::MAX
                     } else if cur == 0 || cur == obs.net_id {
                         obs.net_id
@@ -3369,15 +3398,22 @@ fn rescue_unconnected_conns(
                 }
             }
         }
-        let vrx = obs.hw as f64 + via_inf;
-        let vry = obs.hh as f64 + via_inf;
-        let vgx0 = (((obs.x as f64 - vrx - x0) / f_pitch).floor() as isize).clamp(0, (nx - 1) as isize) as usize;
-        let vgx1 = (((obs.x as f64 + vrx - x0) / f_pitch).ceil() as isize).clamp(0, (nx - 1) as isize) as usize;
-        let vgy0 = (((obs.y as f64 - vry - y0) / f_pitch).floor() as isize).clamp(0, (ny - 1) as isize) as usize;
-        let vgy1 = (((obs.y as f64 + vry - y0) / f_pitch).ceil() as isize).clamp(0, (ny - 1) as isize) as usize;
+        let vrx = ohw + via_inf;
+        let vry = ohh + via_inf;
+        let vgx0 = (((ox - vrx - x0) / f_pitch).floor() as isize).clamp(0, (nx - 1) as isize) as usize;
+        let vgx1 = (((ox + vrx - x0) / f_pitch).ceil() as isize).clamp(0, (nx - 1) as isize) as usize;
+        let vgy0 = (((oy - vry - y0) / f_pitch).floor() as isize).clamp(0, (ny - 1) as isize) as usize;
+        let vgy1 = (((oy + vry - y0) / f_pitch).ceil() as isize).clamp(0, (ny - 1) as isize) as usize;
         let is_drill = obs.net_id == 0 || obs.layer_mask == all_layers_mask;
         for gy in vgy0..=vgy1 {
+            let cy = y0 + gy as f64 * f_pitch;
+            let ddy = ((cy - oy).abs() - ohh).max(0.0);
             for gx in vgx0..=vgx1 {
+                let cx = x0 + gx as f64 * f_pitch;
+                let ddx = ((cx - ox).abs() - ohw).max(0.0);
+                if ddx.hypot(ddy) >= via_inf {
+                    continue;
+                }
                 let cur = f_via_static[gy * nx + gx];
                 f_via_static[gy * nx + gx] = if is_drill {
                     u32::MAX
@@ -3390,8 +3426,8 @@ fn rescue_unconnected_conns(
         }
     }
 
-    // Soft-shovable trace rasterization: block only 1-cell core (`0.20mm` radius) so rescued traces
-    // never cross existing copper, while letting GPU 45° Push-and-Shove open the full 0.40mm gap!
+    // Exact 0.40mm Euclidean trace clearance halo (`dx^2 + dy^2 <= 4` on 0.20mm grid) so rescued
+    // traces NEVER short against existing copper!
     for ch in chains.iter() {
         let Some(li) = sig_layers.iter().position(|l| l == &ch.layer) else {
             continue;
@@ -3403,8 +3439,11 @@ fn rescue_unconnected_conns(
             for k in 0..=steps {
                 let t = k as f64 / steps as f64;
                 let (cx, cy) = to_grid((seg.x0 + t * (seg.x1 - seg.x0), seg.y0 + t * (seg.y1 - seg.y0)));
-                for dy in -1isize..=1 {
-                    for dx in -1isize..=1 {
+                for dy in -2isize..=2 {
+                    for dx in -2isize..=2 {
+                        if dx * dx + dy * dy > 4 {
+                            continue;
+                        }
                         let gx = cx as isize + dx;
                         let gy = cy as isize + dy;
                         if gx >= 0 && gx < nx as isize && gy >= 0 && gy < ny as isize {
