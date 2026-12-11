@@ -2,6 +2,7 @@ pub mod delaunay_route;
 pub mod drc;
 pub mod dsn;
 pub mod fanout;
+pub mod octilinear;
 pub mod place;
 pub mod relax;
 pub mod route;

@@ -3,6 +3,9 @@
 
 #![cfg_attr(feature = "gpu", allow(unsafe_code))]
 
+pub mod octi_shove;
+pub use octi_shove::{GpuOctiShoveProblem, GpuOctiShoveResult, run_gpu_octi_shove};
+
 use thiserror::Error;
 
 #[derive(Debug, Error)]
