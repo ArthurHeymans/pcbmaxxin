@@ -552,6 +552,14 @@ pub fn run_ocean_routing(
         let gy0 = (((oy - ry - y0) / pitch).floor() as isize).clamp(0, (ny - 1) as isize) as usize;
         let gy1 = (((oy + ry - y0) / pitch).ceil() as isize).clamp(0, (ny - 1) as isize) as usize;
         let is_round_bga = !bga_refs.is_empty() && (ohw - ohh).abs() < 0.01 && ohw <= 0.26;
+        // On 0.80mm BGAs with 0.42mm vias + 5-mil trace/clr, the exact midpoint between two vias
+        // has 0.00mm margin, so a 0.25mm coarse grid misses the channel unless we relax round-BGA
+        // inflation slightly in Stage 2A (GPU shove + 0.0625mm micro-polish centers it afterward!).
+        let cur_inflate = if is_round_bga {
+            0.5 * knobs.route.trace_width_mm + 0.65 * knobs.route.clearance_mm
+        } else {
+            pad_inflate
+        };
         for gy in gy0..=gy1 {
             let cy = y0 + gy as f64 * pitch;
             let ddy = ((cy - oy).abs() - ohh).max(0.0);
@@ -563,7 +571,7 @@ pub fn run_ocean_routing(
                     let ddx = ((cx - ox).abs() - ohw).max(0.0);
                     ddx.hypot(ddy)
                 };
-                if dist >= pad_inflate {
+                if dist >= cur_inflate {
                     continue;
                 }
                 for l in 0..nlayers {
@@ -1504,7 +1512,7 @@ pub fn run_ocean_routing(
         // Final exact 0.0625mm (8 cells = 0.50mm pitch!) local-window micro-rescue (with 1-2 blocker rip-up!)
         // + 2-pass clearance zeroing!
         let mut micro_rescued = 0usize;
-        for _mr in 0..3 {
+        for _mr in 0..5 {
             let r = micro_rescue_unconnected(
                 &conns,
                 &port_to_raw,

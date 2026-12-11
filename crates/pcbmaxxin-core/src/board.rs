@@ -413,7 +413,11 @@ impl Board {
                     }
                     fp_idx += 1;
                 }
-                Some("segment" | "via") if self.strip_existing_routes => {
+                Some("segment" | "via" | "arc") if self.strip_existing_routes => {
+                    let s = node_span(node);
+                    edits.push((s.start, s.end, String::new()));
+                }
+                Some("zone") if self.strip_existing_routes && is_teardrop_zone(node) => {
                     let s = node_span(node);
                     edits.push((s.start, s.end, String::new()));
                 }
@@ -712,6 +716,56 @@ fn extract_keepouts_from_cst(root: Option<&Node>, footprints: &[Footprint]) -> V
     out
 }
 
+fn is_teardrop_zone(node: &Node) -> bool {
+    let Node::List { items, .. } = node else {
+        return false;
+    };
+    items.iter().any(|c| {
+        list_head(c) == Some("attr")
+            && matches!(c, Node::List { items: ai, .. } if ai.iter().any(|a| list_head(a) == Some("teardrop")))
+    })
+}
+
+fn zone_bbox_dims(z_items: &[Node]) -> Option<(f64, f64)> {
+    let mut x0 = f64::INFINITY;
+    let mut y0 = f64::INFINITY;
+    let mut x1 = f64::NEG_INFINITY;
+    let mut y1 = f64::NEG_INFINITY;
+    for c in z_items {
+        if list_head(c) != Some("polygon") {
+            continue;
+        }
+        let Node::List { items: pi, .. } = c else {
+            continue;
+        };
+        for pc in pi {
+            if list_head(pc) != Some("pts") {
+                continue;
+            }
+            let Node::List { items: pts, .. } = pc else {
+                continue;
+            };
+            for pt in pts {
+                if list_head(pt) != Some("xy") {
+                    continue;
+                }
+                if let Node::List { items: xyi, .. } = pt
+                    && let (Some(x), Some(y)) = (
+                        xyi.get(1).and_then(atom_str).and_then(|s| s.parse::<f64>().ok()),
+                        xyi.get(2).and_then(atom_str).and_then(|s| s.parse::<f64>().ok()),
+                    )
+                {
+                    x0 = x0.min(x);
+                    y0 = y0.min(y);
+                    x1 = x1.max(x);
+                    y1 = y1.max(y);
+                }
+            }
+        }
+    }
+    (x0.is_finite() && x1 >= x0 && y1 >= y0).then_some((x1 - x0, y1 - y0))
+}
+
 fn extract_zone_layers_from_cst(
     root: Option<&Node>,
     net_id_by_name: &HashMap<String, u32>,
@@ -727,8 +781,15 @@ fn extract_zone_layers_from_cst(
         let Node::List { items: z_items, .. } = node else {
             continue;
         };
-        // Skip keepout zones.
-        if z_items.iter().any(|c| list_head(c) == Some("keepout")) {
+        // Skip keepout zones and teardrop zones.
+        if z_items.iter().any(|c| list_head(c) == Some("keepout")) || is_teardrop_zone(node) {
+            continue;
+        }
+        // Skip tiny local copper islands (< 6mm x 6mm) so pad heatsinks aren't mistaken for power planes.
+        if let Some((zw, zh)) = zone_bbox_dims(z_items)
+            && zw < 6.0
+            && zh < 6.0
+        {
             continue;
         }
         // Extract net ID (KiCad 10: `(net "Name")`, KiCad 8/9: `(net 1)` + `(net_name "Name")`).
@@ -763,13 +824,17 @@ fn extract_zone_layers_from_cst(
             continue;
         }
         for c in z_items {
-            if list_head(c) == Some("layer")
+            if matches!(list_head(c), Some("layer" | "layers"))
                 && let Node::List { items: li, .. } = c
-                && let Some(lname) = li.get(1).and_then(atom_str)
             {
-                let entry = map.entry(net_id).or_default();
-                if !entry.iter().any(|l| l == lname) {
-                    entry.push(lname.to_owned());
+                for lname in li.iter().skip(1).filter_map(atom_str) {
+                    if !lname.ends_with(".Cu") {
+                        continue;
+                    }
+                    let entry = map.entry(net_id).or_default();
+                    if !entry.iter().any(|l| l == lname) {
+                        entry.push(lname.to_owned());
+                    }
                 }
             }
         }
