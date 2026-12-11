@@ -199,14 +199,26 @@ pub fn run_ocean_routing(
         });
     }
 
-    // Build MST pin-to-pin connections for all non-plane, non-ignored signal nets.
+    // Build MST pin-to-pin connections for all signal nets + unstitched plane-net SMD pads.
     let ignore_upper: HashSet<String> = knobs
         .route
         .ignore_nets
         .iter()
         .map(|s| s.to_uppercase())
         .collect();
+
+    // Collect already-connected plane-net anchor points (locked stitching vias + thru-hole pads).
+    let mut plane_anchors: HashMap<u32, Vec<(f64, f64)>> = HashMap::new();
+    for v in &locked_vias {
+        plane_anchors.entry(v.net_id).or_default().push((v.x, v.y));
+    }
+    let stitched_pad_pts: Vec<(u32, f64, f64)> = locked_segs
+        .iter()
+        .flat_map(|s| [(s.net_id, s.x0, s.y0), (s.net_id, s.x1, s.y1)])
+        .collect();
+
     let mut pads_by_net: HashMap<u32, Vec<((f64, f64), u32)>> = HashMap::new();
+    let mut unstitched_plane_pads: Vec<(u32, String, (f64, f64), u32)> = Vec::new();
     for fp in &board.footprints {
         let smd_mask = 1u32
             << if fp.side == pcbmaxxin_core::Side::Front {
@@ -215,7 +227,27 @@ pub fn run_ocean_routing(
                 nlayers - 1
             };
         for pad in &fp.pads {
-            if pad.net_id == 0 || plane_nets.contains(&pad.net_id) {
+            if pad.net_id == 0 {
+                continue;
+            }
+            let pos = fp.pad_world_pos(pad);
+            let mask = if pad.thru_hole { all_layers_mask } else { smd_mask };
+            if plane_nets.contains(&pad.net_id) {
+                if pad.thru_hole {
+                    plane_anchors.entry(pad.net_id).or_default().push(pos);
+                } else {
+                    let already = stitched_pad_pts.iter().any(|&(nid, sx, sy)| {
+                        nid == pad.net_id && (sx - pos.0).hypot(sy - pos.1) < 0.08
+                    });
+                    if !already {
+                        let name = board
+                            .net_name_by_id
+                            .get(&pad.net_id)
+                            .cloned()
+                            .unwrap_or_default();
+                        unstitched_plane_pads.push((pad.net_id, name, pos, mask));
+                    }
+                }
                 continue;
             }
             if let Some(name) = board.net_name_by_id.get(&pad.net_id) {
@@ -224,13 +256,36 @@ pub fn run_ocean_routing(
                     continue;
                 }
             }
-            let pos = fp.pad_world_pos(pad);
-            let mask = if pad.thru_hole { all_layers_mask } else { smd_mask };
             pads_by_net.entry(pad.net_id).or_default().push((pos, mask));
         }
     }
 
     let mut conns: Vec<Pin2Pin> = Vec::new();
+    // Connect each unstitched plane-net SMD pad to its nearest plane anchor (stitched via or TH pad).
+    for (net_id, net_name, pos, mask) in unstitched_plane_pads {
+        if let Some(anchors) = plane_anchors.get(&net_id)
+            && let Some(&(ax, ay)) = anchors
+                .iter()
+                .min_by(|a, b| {
+                    (a.0 - pos.0)
+                        .hypot(a.1 - pos.1)
+                        .total_cmp(&(b.0 - pos.0).hypot(b.1 - pos.1))
+                })
+        {
+            let d = (ax - pos.0).hypot(ay - pos.1);
+            if d > 0.05 {
+                conns.push(Pin2Pin {
+                    net_id,
+                    net_name,
+                    src_xy: pos,
+                    dst_xy: (ax, ay),
+                    src_layers: mask,
+                    dst_layers: all_layers_mask,
+                    hpwl: d,
+                });
+            }
+        }
+    }
     for (net_id, pins) in &pads_by_net {
         if pins.len() < 2 {
             continue;
@@ -295,9 +350,12 @@ pub fn run_ocean_routing(
         (x0 + gx as f64 * pitch, y0 + gy as f64 * pitch)
     };
 
-    // Static obstacle owner grid: 0 = open, u32::MAX = keepout/multi-net blocked, net_id = owned by that net.
+    // Static obstacle owner grid: 0 = open, u32::MAX = multi-net/keepout blocked, net_id = owned by that net.
+    // Separate `hard_blocked` tracks keepouts & board edges that even pad-exit moves cannot cross.
     let mut static_owner = vec![0u32; total_cells];
-    let pad_inflate = 0.5 * knobs.route.trace_width_mm + knobs.route.clearance_mm;
+    let mut hard_blocked = vec![false; total_cells];
+    // Use slightly tighter pad inflation during coarse Stage 2 (Stage 3 GPU shove enforces full clearance).
+    let pad_inflate = 0.5 * knobs.route.trace_width_mm + 0.45 * knobs.route.clearance_mm;
     for obs in &obstacles {
         let rx = obs.hw as f64 + pad_inflate;
         let ry = obs.hh as f64 + pad_inflate;
@@ -315,6 +373,7 @@ pub fn run_ocean_routing(
                 for gx in gx0..=gx1 {
                     let cur = static_owner[row + gx];
                     let next = if obs.net_id == 0 {
+                        hard_blocked[row + gx] = true;
                         u32::MAX
                     } else if cur == 0 || cur == obs.net_id {
                         obs.net_id
@@ -334,6 +393,7 @@ pub fn run_ocean_routing(
             for gx in 0..nx {
                 if gx < edge_cells || gx + edge_cells >= nx || gy < edge_cells || gy + edge_cells >= ny {
                     static_owner[base + gy * nx + gx] = u32::MAX;
+                    hard_blocked[base + gy * nx + gx] = true;
                 }
             }
         }
@@ -351,6 +411,7 @@ pub fn run_ocean_routing(
                 ny,
                 nlayers,
                 &static_owner,
+                &hard_blocked,
                 &conns,
                 to_grid,
                 via_cost_steps,
@@ -591,8 +652,7 @@ pub fn run_ocean_routing(
     final_vias.extend(sig_vias);
 
     let total_segments = final_segs.len();
-    board.segments = final_segs;
-    board.vias = final_vias;
+    board.append_routes(final_segs, final_vias);
 
     let routed_connections = best_universe
         .paths
@@ -625,6 +685,7 @@ fn run_single_universe<F>(
     ny: usize,
     nlayers: usize,
     static_owner: &[u32],
+    hard_blocked: &[bool],
     conns: &[Pin2Pin],
     to_grid: F,
     via_cost_steps: u32,
@@ -682,9 +743,9 @@ where
         (-1, -1, 14),
     ];
 
-    let passes = 12usize;
+    let passes = 16usize;
     for pass in 0..passes {
-        let present_pen = 35u32 + (pass as u32) * 30;
+        let present_pen = 45u32 + (pass as u32) * 35;
         let mut any_congested = false;
 
         for &ci in &order {
@@ -750,7 +811,7 @@ where
                     break;
                 }
                 expansions += 1;
-                if expansions > 40_000 {
+                if expansions > 100_000 {
                     break;
                 }
 
@@ -766,9 +827,16 @@ where
                     let v = l * n2d + ngy * nx + ngx;
 
                     let is_dst = ngx == tx && ngy == ty;
+                    let near_pad = (ngx.abs_diff(sx) <= 1 && ngy.abs_diff(sy) <= 1)
+                        || (ngx.abs_diff(tx) <= 1 && ngy.abs_diff(ty) <= 1);
                     let owner = static_owner[v];
+                    let mut pad_exit_pen = 0u32;
                     if !is_dst && owner != 0 && owner != conn.net_id {
-                        continue;
+                        if near_pad && !hard_blocked[v] {
+                            pad_exit_pen = 25;
+                        } else {
+                            continue;
+                        }
                     }
 
                     // Prevent 45° diagonal crossing over another net's orthogonal/diagonal edge!
@@ -804,7 +872,7 @@ where
                         _ => base_step,
                     };
 
-                    let mut cong = hist[v] + diag_pen;
+                    let mut cong = hist[v] + diag_pen + pad_exit_pen;
                     if occ_count[v] > 0 && occ_owner[v] != conn.net_id {
                         cong += present_pen * (occ_count[v] as u32);
                     }
