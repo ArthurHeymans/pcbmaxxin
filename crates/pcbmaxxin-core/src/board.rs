@@ -437,13 +437,36 @@ impl Board {
             // gr_rect stores opposite corners. The diagonal is not a cut.
             if g.token == "gr_rect" {
                 edge_cuts.extend([(x,y,u,y), (u,y,u,v), (u,v,x,v), (x,v,x,y)]);
-            } else {
+            } else if g.token != "gr_arc" {
                 edge_cuts.push((x,y,u,v));
             }
         }
-        let outline = extract_outline(ast)
+        // PcbGraphic exposes start/end but not the midpoint of a KiCad arc.
+        if let Some(Node::List { items, .. }) = doc.cst().nodes.first() {
+            for arc in children(items, "gr_arc") {
+                let layer = children(arc, "layer").next().and_then(|n| n.get(1)).and_then(atom_str);
+                if layer != Some("Edge.Cuts") {
+                    continue;
+                }
+                let point = |key| arc.iter().find(|c| list_head(c) == Some(key)).and_then(node_xy);
+                if let (Some(a), Some(b)) = (point("start"), point("end")) {
+                    if let Some(m) = point("mid") {
+                        append_edge_arc(&mut edge_cuts, a, m, b);
+                    } else {
+                        edge_cuts.push((a.0, a.1, b.0, b.1));
+                    }
+                }
+            }
+        }
+        let mut outline = extract_outline(ast)
             .or_else(|| extract_outline_from_cst(doc.cst().nodes.first()))
             .unwrap_or_else(|| fallback_outline(&footprints));
+        for &(x, y, _, _) in &edge_cuts {
+            outline.x0 = outline.x0.min(x);
+            outline.y0 = outline.y0.min(y);
+            outline.x1 = outline.x1.max(x);
+            outline.y1 = outline.y1.max(y);
+        }
 
         Ok(Self {
             doc,
@@ -1146,6 +1169,44 @@ fn pad_half_extents(pads: &[Pad]) -> (f64, f64) {
         )
     });
     (mx, my)
+}
+
+/// Approximate a three-point cut with a target sagitta of 1 µm.
+/// Preserve exact endpoints so closed-contour parity still works.
+fn append_edge_arc(
+    cuts: &mut Vec<(f64, f64, f64, f64)>,
+    a: (f64, f64), m: (f64, f64), b: (f64, f64),
+) {
+    use std::f64::consts::TAU;
+    let (x, y) = (m.0 - a.0, m.1 - a.1);
+    let (u, v) = (b.0 - a.0, b.1 - a.1);
+    let det = 2. * (x * v - y * u);
+    if det.abs() < 1e-12 {
+        cuts.push((a.0, a.1, b.0, b.1));
+        return;
+    }
+    let (s, t) = (x * x + y * y, u * u + v * v);
+    let cx = a.0 + (s * v - t * y) / det;
+    let cy = a.1 + (t * x - s * u) / det;
+    let radius = (a.0 - cx).hypot(a.1 - cy);
+    let start = (a.1 - cy).atan2(a.0 - cx);
+    let mut sweep = ((b.1 - cy).atan2(b.0 - cx) - start).rem_euclid(TAU);
+    if det < 0. {
+        sweep -= TAU;
+    }
+    // r * (1 - cos(theta/2)) <= r * theta² / 8.
+    let steps = ((sweep.abs() * (radius / 0.008).sqrt()).ceil() as usize).clamp(2, 8192);
+    let mut prev = a;
+    for i in 1..=steps {
+        let angle = start + sweep * i as f64 / steps as f64;
+        let next = if i == steps {
+            b
+        } else {
+            (cx + radius * angle.cos(), cy + radius * angle.sin())
+        };
+        cuts.push((prev.0, prev.1, next.0, next.1));
+        prev = next;
+    }
 }
 
 fn extract_outline(ast: &kiutils_kicad::PcbAst) -> Option<Rect> {
