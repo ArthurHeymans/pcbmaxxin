@@ -590,7 +590,7 @@ pub fn run_ocean_routing(
     };
     let via_halo_cells = (((knobs.route.via_diameter_mm + knobs.route.clearance_mm + 0.05) / pitch).ceil() as isize).max(2);
 
-    let via_cost_steps = ((knobs.route.via_cost.max(28.0) as f64 / pitch) * 10.0).round() as u32;
+    let via_cost_steps = ((knobs.route.via_cost.max(32.0) as f64 / pitch) * 10.0).round() as u32;
     let num_u = universes.max(1);
 
     let best_universe: UniverseResult = if use_gpu_wave {
@@ -1156,6 +1156,30 @@ pub fn run_ocean_routing(
                 break;
             }
         }
+
+        // Final post-rescue clearance polish on the RTX 3090!
+        ripup_clearance_violators(
+            &mut chains,
+            &mut sig_vias,
+            &obstacles,
+            board,
+            knobs,
+            &sig_layers,
+            all_layers_mask,
+        );
+        sync_via_obstacles(&mut obstacles, &sig_vias);
+        if shove_iters > 0 {
+            gpu_shove_ms += run_gpu_shove_pass(
+                &mut chains,
+                &obstacles,
+                board,
+                knobs,
+                &sig_layers,
+                140,
+            );
+        }
+        prune_hard_shorts(&mut chains, &mut sig_vias, &obstacles, &sig_layers);
+        sync_via_obstacles(&mut obstacles, &sig_vias);
     }
 
     // Emit final copper: locked power fanout + ONLY connected axial escape stubs/dogbone vias + 100%-octilinear signal chains + vias.
@@ -1948,8 +1972,14 @@ where
                     let near_d = d_src.min(d_dst);
                     let owner = static_owner[v];
                     let mut pad_exit_pen = 0u32;
-                    // On fine grids (nx > 320, pitch <= 0.25mm), allow 3-cell (0.60mm) pad escape for 0.5mm QFPs!
-                    let max_near = if nx > 320 { 3 } else { 1 };
+                    // On fine grids (nx > 500, 0.125mm), allow 4-cell (0.50mm) pad escape for 0.5mm QFPs!
+                    let max_near = if nx > 500 {
+                        4
+                    } else if nx > 320 {
+                        3
+                    } else {
+                        1
+                    };
                     if !is_dst && owner != 0 && owner != conn.net_id {
                         if near_d <= max_near && !hard_blocked[v] {
                             pad_exit_pen = 25 * (near_d as u32);
@@ -3029,8 +3059,8 @@ fn ripup_clearance_violators(
         }
     }
 
-    // 2. Rasterize all CLEAN (non-violating) chains with full 0.44mm Euclidean clearance halo.
-    let rasterize_chain = |ch: &OctiChain, cell_cost: &mut [u32], cell_owner: &mut [u32]| {
+    // 2. Rasterize all CLEAN (non-violating) chains into BOTH `cell_cost` (0.44mm) AND `via_owner` (0.62mm)!
+    let rasterize_chain = |ch: &OctiChain, cell_cost: &mut [u32], cell_owner: &mut [u32], via_owner: &mut [u32]| {
         let Some(li) = sig_layers.iter().position(|l| l == &ch.layer) else {
             return;
         };
@@ -3041,22 +3071,32 @@ fn ripup_clearance_violators(
             for k in 0..=steps {
                 let t = k as f64 / steps as f64;
                 let (cx, cy) = to_grid((seg.x0 + t * (seg.x1 - seg.x0), seg.y0 + t * (seg.y1 - seg.y0)));
-                for dy in -2isize..=2 {
-                    for dx in -2isize..=2 {
-                        if dx * dx + dy * dy > 4 {
+                for dy in -3isize..=3 {
+                    for dx in -3isize..=3 {
+                        let d2 = dx * dx + dy * dy;
+                        if d2 > 7 {
                             continue;
                         }
                         let gx = cx as isize + dx;
                         let gy = cy as isize + dy;
                         if gx >= 0 && gx < nx as isize && gy >= 0 && gy < ny as isize {
-                            let idx = base + (gy as usize) * nx + (gx as usize);
-                            cell_cost[idx] = u32::MAX;
-                            let cur = cell_owner[idx];
-                            cell_owner[idx] = if cur == 0 || cur == seg.net_id {
+                            let v2 = (gy as usize) * nx + (gx as usize);
+                            let cur_v = via_owner[v2];
+                            via_owner[v2] = if cur_v == 0 || cur_v == seg.net_id {
                                 seg.net_id
                             } else {
-                                0
+                                u32::MAX
                             };
+                            if d2 <= 4 {
+                                let idx = base + v2;
+                                cell_cost[idx] = u32::MAX;
+                                let cur = cell_owner[idx];
+                                cell_owner[idx] = if cur == 0 || cur == seg.net_id {
+                                    seg.net_id
+                                } else {
+                                    0
+                                };
+                            }
                         }
                     }
                 }
@@ -3066,7 +3106,7 @@ fn ripup_clearance_violators(
 
     for (ci, ch) in chains.iter().enumerate() {
         if !viol_set.contains(&ci) {
-            rasterize_chain(ch, &mut cell_cost, &mut cell_owner);
+            rasterize_chain(ch, &mut cell_cost, &mut cell_owner, &mut via_owner);
         }
     }
 
@@ -3181,7 +3221,7 @@ fn ripup_clearance_violators(
         }
         if !new_parts.is_empty() {
             for np in &new_parts {
-                rasterize_chain(np, &mut cell_cost, &mut cell_owner);
+                rasterize_chain(np, &mut cell_cost, &mut cell_owner, &mut via_owner);
             }
             replacements.push((ci, new_parts.remove(0)));
             extra_chains.extend(new_parts);
@@ -3336,7 +3376,9 @@ fn rescue_unconnected_conns(
         return 0;
     }
 
-    let f_pitch = 0.20f64;
+    // Ultra-fine `0.125 mm` grid for ONLY the remaining ~25-35 unconnected connections:
+    // worst-case snap error is <= 0.0625 mm, so EVERY 0.50mm QFP/QFN pad on U5 & U8 is open!
+    let f_pitch = 0.125f64;
     let x0 = board.outline.x0;
     let y0 = board.outline.y0;
     let nx = ((board.outline.width() / f_pitch).ceil() as usize).max(4);
@@ -3358,9 +3400,9 @@ fn rescue_unconnected_conns(
     let mut f_hard = vec![false; total];
     let mut f_via_static = vec![0u32; n2d];
 
-    // Exact cell-center rounded-box obstacle rasterization (`0.30 mm` clearance without floor/ceil bloat!).
-    let pad_inf = 0.5 * knobs.route.trace_width_mm + knobs.route.clearance_mm;
-    let via_inf = 0.5 * knobs.route.via_diameter_mm + knobs.route.clearance_mm + 0.02;
+    // Exact cell-center rounded-box obstacle rasterization (`0.27 mm` -> guaranteed open for 0.50mm pads!).
+    let pad_inf = 0.5 * knobs.route.trace_width_mm + 0.85 * knobs.route.clearance_mm;
+    let via_inf = 0.5 * knobs.route.via_diameter_mm + knobs.route.clearance_mm + 0.03;
     for obs in obstacles {
         let ox = obs.x as f64;
         let oy = obs.y as f64;
@@ -3426,8 +3468,18 @@ fn rescue_unconnected_conns(
         }
     }
 
-    // Exact 0.40mm Euclidean trace clearance halo (`dx^2 + dy^2 <= 4` on 0.20mm grid) so rescued
-    // traces NEVER short against existing copper!
+    // Rasterize locked chains into BOTH `f_static` (0.40mm Euclidean) AND `f_via_static` (0.62mm Euclidean)
+    // so Stage 2C NEVER drops a via on top of an existing track!
+    let seg_r_cells = ((knobs.route.trace_width_mm + knobs.route.clearance_mm) / f_pitch).ceil() as isize;
+    let seg_r2 = {
+        let r = (knobs.route.trace_width_mm + knobs.route.clearance_mm) / f_pitch;
+        (r * r).ceil() as isize
+    };
+    let via_seg_r_cells = ((0.5 * knobs.route.via_diameter_mm + 0.5 * knobs.route.trace_width_mm + knobs.route.clearance_mm + 0.02) / f_pitch).ceil() as isize;
+    let via_seg_r2 = {
+        let r = (0.5 * knobs.route.via_diameter_mm + 0.5 * knobs.route.trace_width_mm + knobs.route.clearance_mm + 0.02) / f_pitch;
+        (r * r).ceil() as isize
+    };
     for ch in chains.iter() {
         let Some(li) = sig_layers.iter().position(|l| l == &ch.layer) else {
             continue;
@@ -3439,21 +3491,31 @@ fn rescue_unconnected_conns(
             for k in 0..=steps {
                 let t = k as f64 / steps as f64;
                 let (cx, cy) = to_grid((seg.x0 + t * (seg.x1 - seg.x0), seg.y0 + t * (seg.y1 - seg.y0)));
-                for dy in -2isize..=2 {
-                    for dx in -2isize..=2 {
-                        if dx * dx + dy * dy > 4 {
+                for dy in -via_seg_r_cells..=via_seg_r_cells {
+                    for dx in -via_seg_r_cells..=via_seg_r_cells {
+                        let d2 = dx * dx + dy * dy;
+                        if d2 > via_seg_r2 {
                             continue;
                         }
                         let gx = cx as isize + dx;
                         let gy = cy as isize + dy;
                         if gx >= 0 && gx < nx as isize && gy >= 0 && gy < ny as isize {
-                            let idx = base + (gy as usize) * nx + (gx as usize);
-                            let cur = f_static[idx];
-                            f_static[idx] = if cur == 0 || cur == seg.net_id {
+                            let v2 = (gy as usize) * nx + (gx as usize);
+                            let cur_v = f_via_static[v2];
+                            f_via_static[v2] = if cur_v == 0 || cur_v == seg.net_id {
                                 seg.net_id
                             } else {
                                 u32::MAX
                             };
+                            if d2 <= seg_r2 && dx.abs() <= seg_r_cells && dy.abs() <= seg_r_cells {
+                                let idx = base + v2;
+                                let cur = f_static[idx];
+                                f_static[idx] = if cur == 0 || cur == seg.net_id {
+                                    seg.net_id
+                                } else {
+                                    u32::MAX
+                                };
+                            }
                         }
                     }
                 }
