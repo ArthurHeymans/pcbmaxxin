@@ -1564,6 +1564,70 @@ pub fn run_ocean_routing(
     let signal_vias = dedup_sig_vias.len();
     final_vias.extend(dedup_sig_vias);
 
+    // 4-layer GND return-path stitching: if the board has BOTH an outer-layer GND pour (`F.Cu`)
+    // AND an internal GND plane (`In1.Cu`/`In2.Cu`), place safe open-space GND stitching vias
+    // (>= 1.2 mm from all pads/keepouts/traces/vias and >= 1.5 mm from Edge.Cuts) so outer GND
+    // pour regions are never left as floating RF islands!
+    let mut stitch_pwr_vias = 0usize;
+    if let Some((&gnd_net, gnd_layers)) = board.zone_layers_by_net.iter().find(|(nid, layers)| {
+        let name_is_gnd = board
+            .nets
+            .iter()
+            .find(|n| n.id == **nid)
+            .is_some_and(|n| n.name.eq_ignore_ascii_case("GND"));
+        name_is_gnd
+            && layers.iter().any(|l| l == "F.Cu")
+            && layers.iter().any(|l| l != "F.Cu" && l != "B.Cu")
+    }) {
+        let _ = gnd_layers;
+        let step = 5.0f64;
+        let mut y = board.outline.y0 + 2.5;
+        while y <= board.outline.y1 - 2.5 {
+            let mut x = board.outline.x0 + 2.5;
+            while x <= board.outline.x1 - 2.5 {
+                let inside_ok = board.edge_cuts.is_empty() || {
+                    let mut crossings = 0usize;
+                    for &(ax, ay, bx, by) in &board.edge_cuts {
+                        if (ay > y) != (by > y) {
+                            let x_int = ax + (y - ay) * (bx - ax) / (by - ay);
+                            if x < x_int {
+                                crossings += 1;
+                            }
+                        }
+                    }
+                    crossings % 2 == 1
+                };
+                let edge_ok = board.edge_cuts.iter().all(|&(ax, ay, bx, by)| {
+                    seg_box_dist((ax, ay), (bx, by), x, y, x, y) >= 1.50
+                });
+                let obs_ok = obstacles.iter().all(|o| {
+                    let ddx = ((x - o.x as f64).abs() - o.hw as f64).max(0.0);
+                    let ddy = ((y - o.y as f64).abs() - o.hh as f64).max(0.0);
+                    ddx.hypot(ddy) >= 1.20
+                });
+                let seg_ok = final_segs.iter().all(|s| {
+                    seg_box_dist((s.x0, s.y0), (s.x1, s.y1), x, y, x, y) >= 1.20
+                });
+                let via_ok = final_vias
+                    .iter()
+                    .all(|v| (v.x - x).hypot(v.y - y) >= 1.50);
+                if inside_ok && edge_ok && obs_ok && seg_ok && via_ok {
+                    final_vias.push(Via {
+                        x,
+                        y,
+                        size: knobs.route.via_diameter_mm,
+                        drill: knobs.route.via_drill_mm,
+                        net_id: gnd_net,
+                    });
+                    stitch_pwr_vias += 1;
+                }
+                x += step;
+            }
+            y += step;
+        }
+    }
+    let power_vias = power_vias + stitch_pwr_vias;
+
     let total_segments = final_segs.len();
     board.append_routes(final_segs, final_vias);
 
@@ -5316,10 +5380,11 @@ fn local_micro_astar(
                 let cx = bx0 + gx as f64 * pitch;
                 let ddx = ((cx - ox).abs() - ohw).max(0.0);
                 // Relax pad inflation slightly within 0.85mm of start/end pads so 0.50mm QFP/QFN
-                // pads can exit cleanly along their centerline (axial stub ensures >=0.20mm clearance!).
+                // pads can exit cleanly along their centerline.
                 let near_term = (cx - src_xy.0).hypot(cy - src_xy.1) < 0.85
                     || (cx - dst_xy.0).hypot(cy - dst_xy.1) < 0.85;
-                let cur_pad_inf = if near_term { pad_inf.min(0.235) } else { pad_inf };
+                let near_cap = if pad_inf >= 0.28 { 0.275 } else { 0.235 };
+                let cur_pad_inf = if near_term { pad_inf.min(near_cap) } else { pad_inf };
                 if ddx.hypot(ddy) < cur_pad_inf {
                     for l in 0..nlayers {
                         if (obs.layer_mask & (1u32 << l)) != 0 {
@@ -5538,7 +5603,9 @@ fn local_micro_astar(
             for &(gx, gy, _) in &path[run_start..k] {
                 pts.push(to_world(gx, gy));
             }
-            prepend_append_axial_pad_exits(&mut pts, net_id, pad_extents);
+            if pad_inf < 0.28 {
+                prepend_append_axial_pad_exits(&mut pts, net_id, pad_extents);
+            }
             if let Some(ch) = OctiChain::from_polyline(
                 net_id,
                 sig_layers[path[run_start].2].clone(),
@@ -5567,7 +5634,9 @@ fn local_micro_astar(
         pts.push(to_world(gx, gy));
     }
     pts.push(dst_xy);
-    prepend_append_axial_pad_exits(&mut pts, net_id, pad_extents);
+    if pad_inf < 0.28 {
+        prepend_append_axial_pad_exits(&mut pts, net_id, pad_extents);
+    }
     if let Some(ch) = OctiChain::from_polyline(
         net_id,
         sig_layers[path[run_start].2].clone(),
