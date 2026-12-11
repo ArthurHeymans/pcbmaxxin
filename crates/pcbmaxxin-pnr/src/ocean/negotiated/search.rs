@@ -86,7 +86,7 @@ impl Frontier {
 pub(super) struct Search {
     cost: Vec<u32>,
     parent: Vec<u32>,
-    touched: Vec<usize>,
+    touched: Vec<u32>,
     heap: Frontier,
     // Indexed by XY only, for the current net. Through vias are reusable,
     // but no new hole may touch the drill clearance of a previous branch.
@@ -124,7 +124,7 @@ impl Search {
     fn step(&mut self, from: usize, to: usize, cost: u32, heuristic: u32) {
         if cost < self.cost[to] {
             if self.cost[to] == u32::MAX {
-                self.touched.push(to);
+                self.touched.push(to as u32);
             }
             self.cost[to] = cost;
             self.parent[to] = from as u32;
@@ -142,7 +142,7 @@ impl Search {
     ) -> Option<Path> {
         self.heap.clear();
         for i in self.touched.drain(..) {
-            self.cost[i] = u32::MAX;
+            self.cost[i as usize] = u32::MAX;
         }
         let (start, goal) = match job.goal {
             Goal::Pin(other) if reverse => (other, Goal::Pin(job.start)),
@@ -193,8 +193,15 @@ impl Search {
                 end = Some((id, false));
                 break;
             }
+            let prev = self.parent[id] as usize;
+            let base = id - xy;
+            let same_layer = prev.wrapping_sub(base) < area;
             let reuse = self.own_centers[xy];
-            let via_price = if reuse {
+            // Arrival through a via already relaxed every reachable layer
+            // at this XY directly. A second paid transition cannot improve it.
+            let via_price = if !same_layer && prev != u32::MAX as usize {
+                None
+            } else if reuse {
                 Some(0)
             } else if self.own_holes[xy] == 0 {
                 mode.price(grid.cells[grid.holes + xy], net).map(|p| p * 10)
@@ -217,22 +224,31 @@ impl Search {
                                 continue;
                             }
                             let v = other * area + xy;
-                            if let Some(extra) = mode.price(grid.cells[v], net) {
-                                self.step(id, v, g + price + via_cost + extra, estimate(x, y));
+                            let cost = g + price + via_cost;
+                            if cost < self.cost[v]
+                                && let Some(extra) = mode.price(grid.cells[v], net)
+                            {
+                                self.step(id, v, cost + extra, estimate(x, y));
                             }
                         }
                     }
                 }
             }
-            let prev = self.parent[id] as usize;
+            let layer_cost = g + grid.plane_cost[layer];
             for (dx, dy, step) in DIRS {
                 let (u, v) = ((x as isize + dx) as usize, (y as isize + dy) as usize);
                 if u >= nx || v >= grid.ny {
                     continue;
                 }
                 let pos = v * nx + u;
-                let next = layer * area + pos;
-                if grid.solid[pos] || g + step >= self.cost[next] {
+                let next = base + pos;
+                let bend = if same_layer && prev + next != 2 * id {
+                    6
+                } else {
+                    0
+                };
+                let cost = layer_cost + step + bend;
+                if cost >= self.cost[next] || grid.solid[pos] {
                     continue;
                 }
                 if step == 14 && !grid.permits_diagonal(id, next, dx, dy, net) {
@@ -241,18 +257,7 @@ impl Search {
                 let Some(price) = mode.price(grid.cells[next], net) else {
                     continue;
                 };
-                let bend =
-                    if prev != u32::MAX as usize && prev / area == layer && prev + next != 2 * id {
-                        6
-                    } else {
-                        0
-                    };
-                self.step(
-                    id,
-                    next,
-                    g + step + price + bend + grid.plane_cost[layer],
-                    estimate(u, v),
-                );
+                self.step(id, next, cost + price, estimate(u, v));
             }
         }
         let (mut id, plane) = end?;
