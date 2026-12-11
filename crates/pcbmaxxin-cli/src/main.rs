@@ -134,6 +134,9 @@ enum Cmd {
         pitch: f64,
         #[arg(long, default_value_t = 180)]
         shove_iters: u32,
+        /// Optional GPU multi-seed placement before routing (0 = keep current placement)
+        #[arg(long, default_value_t = 0)]
+        place_seeds: usize,
         #[arg(long)]
         drc: bool,
         #[arg(long)]
@@ -578,11 +581,22 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             universes,
             pitch,
             shove_iters,
+            place_seeds,
             drc,
             render,
         } => {
             let mut board = Board::load(&board_path)?;
             let knobs = load_knobs(knobs_path.as_ref())?;
+            if place_seeds > 0 {
+                let ps = run_placement(&mut board, &knobs, place_seeds, gpu_available())?;
+                println!(
+                    "GPU Place ({} seeds, backend {}): {:.1} ms (HPWL {:.1} mm)",
+                    place_seeds,
+                    ps.backend,
+                    ps.solver_ms + ps.legalize_ms,
+                    evaluate_board(&board, &knobs).0.hpwl_mm
+                );
+            }
             let summary: OceanSummary =
                 run_ocean_routing(&mut board, &knobs, universes, pitch, shove_iters);
             board.save(&output)?;

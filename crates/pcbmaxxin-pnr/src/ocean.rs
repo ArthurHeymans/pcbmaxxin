@@ -292,7 +292,8 @@ pub fn run_ocean_routing(
         .flat_map(|s| [(s.net_id, s.x0, s.y0), (s.net_id, s.x1, s.y1)])
         .collect();
 
-    let mut pads_by_net: HashMap<u32, Vec<((f64, f64), u32)>> = HashMap::new();
+    type PadEntry = ((f64, f64), u32);
+    let mut pads_by_net: HashMap<u32, Vec<PadEntry>> = HashMap::new();
     let mut unstitched_plane_pads: Vec<(u32, String, (f64, f64), u32)> = Vec::new();
     for fp in &board.footprints {
         let smd_mask = 1u32
@@ -668,7 +669,7 @@ pub fn run_ocean_routing(
     let failed_indices: Vec<usize> = (0..conns.len()).filter(|&ci| !routed_flags[ci]).collect();
     if !failed_indices.is_empty() && pitch > 0.24 {
         let f_pitch = 0.20f64;
-        let rescue_width = knobs.route.trace_width_mm.min(0.15);
+        let rescue_width = knobs.route.trace_width_mm;
         let fnx = ((board.outline.width() / f_pitch).ceil() as usize).max(4);
         let fny = ((board.outline.height() / f_pitch).ceil() as usize).max(4);
         let fn2d = fnx * fny;
@@ -1329,14 +1330,14 @@ where
                     // Preferred layer direction bias.
                     let step = match hv_mode {
                         0 => {
-                            if (l % 2 == 0 && dy == 0) || (l % 2 == 1 && dx == 0) {
+                            if (l.is_multiple_of(2) && dy == 0) || (!l.is_multiple_of(2) && dx == 0) {
                                 base_step.saturating_sub(1)
                             } else {
                                 base_step + 1
                             }
                         }
                         1 => {
-                            if (l % 2 == 0 && dx == 0) || (l % 2 == 1 && dy == 0) {
+                            if (l.is_multiple_of(2) && dx == 0) || (!l.is_multiple_of(2) && dy == 0) {
                                 base_step.saturating_sub(1)
                             } else {
                                 base_step + 1
@@ -2222,18 +2223,40 @@ fn prune_hard_shorts(
         idx += 1;
         keep
     });
-    sig_vias.retain(|v| {
-        let mut layers_seen: HashSet<&str> = HashSet::new();
-        for ch in chains.iter() {
-            if ch.net_id != v.net_id {
-                continue;
+    // Iteratively prune orphaned signal vias AND any chain left dangling at a deleted via!
+    loop {
+        let mut dead_vias: Vec<(u32, f64, f64)> = Vec::new();
+        sig_vias.retain(|v| {
+            let mut layers_seen: HashSet<&str> = HashSet::new();
+            for ch in chains.iter() {
+                if ch.net_id != v.net_id {
+                    continue;
+                }
+                if (ch.start.0 - v.x).hypot(ch.start.1 - v.y) < 0.05
+                    || (ch.end.0 - v.x).hypot(ch.end.1 - v.y) < 0.05
+                {
+                    layers_seen.insert(ch.layer.as_str());
+                }
             }
-            if (ch.start.0 - v.x).hypot(ch.start.1 - v.y) < 0.05
-                || (ch.end.0 - v.x).hypot(ch.end.1 - v.y) < 0.05
-            {
-                layers_seen.insert(ch.layer.as_str());
+            let alive = layers_seen.len() >= 2;
+            if !alive {
+                dead_vias.push((v.net_id, v.x, v.y));
             }
+            alive
+        });
+        if dead_vias.is_empty() {
+            break;
         }
-        layers_seen.len() >= 2
-    });
+        let before_chains = chains.len();
+        chains.retain(|ch| {
+            !dead_vias.iter().any(|&(nid, vx, vy)| {
+                nid == ch.net_id
+                    && ((ch.start.0 - vx).hypot(ch.start.1 - vy) < 0.05
+                        || (ch.end.0 - vx).hypot(ch.end.1 - vy) < 0.05)
+            })
+        });
+        if chains.len() == before_chains {
+            break;
+        }
+    }
 }
