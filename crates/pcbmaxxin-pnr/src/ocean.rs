@@ -1200,14 +1200,16 @@ where
                     if via_occ_count[v2] == 0 {
                         via_occ_owner[v2] = 0;
                     }
-                    for &(dx, dy) in &[(0isize, 0isize), (1, 0), (-1, 0), (0, 1), (0, -1)] {
-                        let hx = vx as isize + dx;
-                        let hy = vy as isize + dy;
-                        if hx >= 0 && hx < nx as isize && hy >= 0 && hy < ny as isize {
-                            let h2 = (hy as usize) * nx + (hx as usize);
-                            via_trace_halo[h2] = via_trace_halo[h2].saturating_sub(1);
-                            if via_trace_halo[h2] == 0 {
-                                via_trace_owner[h2] = 0;
+                    for dy in -1isize..=1 {
+                        for dx in -1isize..=1 {
+                            let hx = vx as isize + dx;
+                            let hy = vy as isize + dy;
+                            if hx >= 0 && hx < nx as isize && hy >= 0 && hy < ny as isize {
+                                let h2 = (hy as usize) * nx + (hx as usize);
+                                via_trace_halo[h2] = via_trace_halo[h2].saturating_sub(1);
+                                if via_trace_halo[h2] == 0 {
+                                    via_trace_owner[h2] = 0;
+                                }
                             }
                         }
                     }
@@ -1285,9 +1287,11 @@ where
                     let near_d = d_src.min(d_dst);
                     let owner = static_owner[v];
                     let mut pad_exit_pen = 0u32;
+                    // On fine grids (nx > 320, pitch <= 0.25mm), allow 3-cell (0.60mm) pad escape for 0.5mm QFPs!
+                    let max_near = if nx > 320 { 3 } else { 1 };
                     if !is_dst && owner != 0 && owner != conn.net_id {
-                        if near_d <= 1 && !hard_blocked[v] {
-                            pad_exit_pen = 30;
+                        if near_d <= max_near && !hard_blocked[v] {
+                            pad_exit_pen = 25 * (near_d as u32);
                         } else {
                             continue;
                         }
@@ -1387,18 +1391,20 @@ where
                             }
                         }
                     }
-                    // Also check 5-cell orthogonal cross for foreign traces on all layers!
+                    // Also check full 3x3 neighbor box for foreign traces on all layers!
                     if via_ok && hard_planar {
                         'vtrace: for nl in 0..nlayers {
                             let lbase = nl * n2d;
-                            for &(dx, dy) in &[(0isize, 0isize), (1, 0), (-1, 0), (0, 1), (0, -1)] {
-                                let hx = gx as isize + dx;
-                                let hy = gy as isize + dy;
-                                if hx >= 0 && hx < nx as isize && hy >= 0 && hy < ny as isize {
-                                    let idx = lbase + (hy as usize) * nx + (hx as usize);
-                                    if occ_count[idx] > 0 && occ_owner[idx] != conn.net_id {
-                                        via_ok = false;
-                                        break 'vtrace;
+                            for dy in -1isize..=1 {
+                                for dx in -1isize..=1 {
+                                    let hx = gx as isize + dx;
+                                    let hy = gy as isize + dy;
+                                    if hx >= 0 && hx < nx as isize && hy >= 0 && hy < ny as isize {
+                                        let idx = lbase + (hy as usize) * nx + (hx as usize);
+                                        if occ_count[idx] > 0 && occ_owner[idx] != conn.net_id {
+                                            via_ok = false;
+                                            break 'vtrace;
+                                        }
                                     }
                                 }
                             }
@@ -1458,14 +1464,16 @@ where
                         if via_occ_count[v2] == 1 {
                             via_occ_owner[v2] = conn.net_id;
                         }
-                        for &(dx, dy) in &[(0isize, 0isize), (1, 0), (-1, 0), (0, 1), (0, -1)] {
-                            let hx = vx as isize + dx;
-                            let hy = vy as isize + dy;
-                            if hx >= 0 && hx < nx as isize && hy >= 0 && hy < ny as isize {
-                                let h2 = (hy as usize) * nx + (hx as usize);
-                                via_trace_halo[h2] = via_trace_halo[h2].saturating_add(1);
-                                if via_trace_halo[h2] == 1 {
-                                    via_trace_owner[h2] = conn.net_id;
+                        for dy in -1isize..=1 {
+                            for dx in -1isize..=1 {
+                                let hx = vx as isize + dx;
+                                let hy = vy as isize + dy;
+                                if hx >= 0 && hx < nx as isize && hy >= 0 && hy < ny as isize {
+                                    let h2 = (hy as usize) * nx + (hx as usize);
+                                    via_trace_halo[h2] = via_trace_halo[h2].saturating_add(1);
+                                    if via_trace_halo[h2] == 1 {
+                                        via_trace_owner[h2] = conn.net_id;
+                                    }
                                 }
                             }
                         }
