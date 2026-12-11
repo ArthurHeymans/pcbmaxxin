@@ -35,11 +35,59 @@ impl Mode {
     }
 }
 
+// Many frontier cells share an integer f-score. Keep the primary heap
+// small and preserve the original (f, g, cell) tie order within each bin.
+// Weighted A* can move backwards in f, so this is not a monotone queue.
+#[derive(Default)]
+struct Frontier {
+    scores: BinaryHeap<Reverse<u32>>,
+    bins: Vec<BinaryHeap<Reverse<(u32, u32)>>>,
+    // Never allocate an array proportional to a high congestion penalty.
+    overflow: BinaryHeap<Reverse<(u32, u32, u32)>>,
+}
+
+impl Frontier {
+    fn clear(&mut self) {
+        self.overflow.clear();
+        for Reverse(score) in self.scores.drain() {
+            self.bins[score as usize].clear();
+        }
+    }
+
+    fn push(&mut self, f: u32, g: u32, id: usize) {
+        if f >= 32_768 {
+            self.overflow.push(Reverse((f, g, id as u32)));
+            return;
+        }
+        if f as usize >= self.bins.len() {
+            self.bins.resize_with(f as usize + 512, BinaryHeap::new);
+        }
+        let bin = &mut self.bins[f as usize];
+        if bin.is_empty() {
+            self.scores.push(Reverse(f));
+        }
+        bin.push(Reverse((g, id as u32)));
+    }
+
+    fn pop(&mut self) -> Option<(u32, u32, usize)> {
+        let Some(&Reverse(f)) = self.scores.peek() else {
+            let Reverse((f, g, id)) = self.overflow.pop()?;
+            return Some((f, g, id as usize));
+        };
+        let bin = &mut self.bins[f as usize];
+        let Reverse((g, id)) = bin.pop()?;
+        if bin.is_empty() {
+            self.scores.pop();
+        }
+        Some((f, g, id as usize))
+    }
+}
+
 pub(super) struct Search {
     cost: Vec<u32>,
     parent: Vec<u32>,
     touched: Vec<usize>,
-    heap: BinaryHeap<Reverse<(u32, u32, usize)>>,
+    heap: Frontier,
     // Indexed by XY only, for the current net. Through vias are reusable,
     // but no new hole may touch the drill clearance of a previous branch.
     own_holes: Vec<u16>,
@@ -52,7 +100,7 @@ impl Search {
             cost: vec![u32::MAX; grid.holes],
             parent: vec![u32::MAX; grid.holes],
             touched: vec![],
-            heap: BinaryHeap::new(),
+            heap: Frontier::default(),
             own_holes: vec![0; grid.area],
             own_centers: vec![false; grid.area],
         }
@@ -80,7 +128,7 @@ impl Search {
             }
             self.cost[to] = cost;
             self.parent[to] = from as u32;
-            self.heap.push(Reverse((cost + heuristic, cost, to)));
+            self.heap.push(cost + heuristic, cost, to);
         }
     }
     pub fn route(
@@ -124,7 +172,7 @@ impl Search {
         let mut end = None;
         let mut best = u32::MAX;
         let mut expanded = 0;
-        while let Some(Reverse((f, g, id))) = self.heap.pop() {
+        while let Some((f, g, id)) = self.heap.pop() {
             if f >= best {
                 break;
             }
