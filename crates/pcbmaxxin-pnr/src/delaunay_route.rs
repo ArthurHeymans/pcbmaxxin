@@ -177,8 +177,8 @@ pub fn run_delaunay_routing(board: &mut Board, knobs: &Knobs) -> Result<RouteSum
         })
         .collect();
 
-    // Add a ~1.5 mm background Steiner grid in open space for smooth routing & via sites.
-    let steiner_step = 1.6f64;
+    // Add a ~1.15 mm background Steiner grid in open space for denser planar escape & via sites.
+    let steiner_step = 1.15f64;
     let margin = 0.6f64;
     let mut y = board.outline.y0 + margin;
     while y <= board.outline.y1 - margin {
@@ -186,7 +186,7 @@ pub fn run_delaunay_routing(board: &mut Board, knobs: &Knobs) -> Result<RouteSum
         while x <= board.outline.x1 - margin {
             let too_close = pads
                 .iter()
-                .any(|p| (p.x - x).hypot(p.y - y) < p.radius + 0.65);
+                .any(|p| (p.x - x).hypot(p.y - y) < p.radius + 0.55);
             if !too_close {
                 tri_verts.push(TriVertex {
                     pos: Point2::new(x, y),
@@ -438,6 +438,39 @@ pub fn run_delaunay_routing(board: &mut Board, knobs: &Knobs) -> Result<RouteSum
         da.total_cmp(&db)
     });
 
+    // Precompute spatial via-conflict neighborhoods (faces whose centroids are within via spacing).
+    let via_spacing = knobs.route.via_diameter_mm + knobs.route.clearance_mm + 0.12;
+    let bucket_sz = via_spacing.max(0.5);
+    let mut via_buckets: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
+    for (f, &ok) in face_via_ok.iter().enumerate() {
+        if !ok {
+            continue;
+        }
+        let bx = (face_xy[f].0 / bucket_sz).floor() as i32;
+        let by = (face_xy[f].1 / bucket_sz).floor() as i32;
+        via_buckets.entry((bx, by)).or_default().push(f);
+    }
+    let mut face_via_conflicts: Vec<Vec<usize>> = vec![Vec::new(); nfaces];
+    for (f, &ok) in face_via_ok.iter().enumerate() {
+        if !ok {
+            continue;
+        }
+        let (fx, fy) = face_xy[f];
+        let bx = (fx / bucket_sz).floor() as i32;
+        let by = (fy / bucket_sz).floor() as i32;
+        for dy in -1..=1 {
+            for dx in -1..=1 {
+                if let Some(cands) = via_buckets.get(&(bx + dx, by + dy)) {
+                    for &f2 in cands {
+                        if (fx - face_xy[f2].0).hypot(fy - face_xy[f2].1) < via_spacing {
+                            face_via_conflicts[f].push(f2);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // 5. Planar crossing-aware negotiated-congestion PathFinder on the Delaunay gate graph.
     let mut occ = vec![0u16; total_nodes];
     let mut hist = vec![0u32; total_nodes];
@@ -503,9 +536,11 @@ pub fn run_delaunay_routing(board: &mut Board, knobs: &Knobs) -> Result<RouteSum
                 if w[0] / per_layer != w[1] / per_layer {
                     let f = (w[0] % per_layer).saturating_sub(npads);
                     if f < nfaces {
-                        face_via_occ[f] = face_via_occ[f].saturating_sub(1);
-                        if face_via_occ[f] == 0 {
-                            face_via_net[f] = 0;
+                        for &fc in &face_via_conflicts[f] {
+                            face_via_occ[fc] = face_via_occ[fc].saturating_sub(1);
+                            if face_via_occ[fc] == 0 {
+                                face_via_net[fc] = 0;
+                            }
                         }
                     }
                 }
@@ -549,8 +584,10 @@ pub fn run_delaunay_routing(board: &mut Board, knobs: &Knobs) -> Result<RouteSum
                     if w[0] / per_layer != w[1] / per_layer {
                         let f = (w[0] % per_layer).saturating_sub(npads);
                         if f < nfaces {
-                            face_via_occ[f] = face_via_occ[f].saturating_add(1);
-                            face_via_net[f] = conn.net_id;
+                            for &fc in &face_via_conflicts[f] {
+                                face_via_occ[fc] = face_via_occ[fc].saturating_add(1);
+                                face_via_net[fc] = conn.net_id;
+                            }
                         }
                     }
                 }

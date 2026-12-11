@@ -795,17 +795,17 @@ extern "C" __global__ void relax_seg_push_shove(
         float d = sqrtf(rx * rx + ry * ry);
         if (d >= seg_req) continue;
 
-        float pen = (seg_req - d) * 0.45f;
+        float pen = fminf((seg_req - d) * 0.40f, 0.035f);
         float nx, ny;
         if (d > 1e-4f) {
             nx = rx / d;
             ny = ry / d;
         } else {
-            // Crossing/overlapping segments: push perpendicular to segment 1.
-            float d1x = q1x - p1x, d1y = q1y - p1y;
-            float len = sqrtf(d1x * d1x + d1y * d1y + 1e-6f);
+            // Crossing/overlapping segments: push gently perpendicular to segment 1.
+            float len = sqrtf(seg_len2);
             nx = -d1y / len;
             ny = d1x / len;
+            pen = 0.015f;
         }
 
         float fx = nx * pen;
@@ -1160,11 +1160,11 @@ extern "C" __global__ void relax_apply_step(
         let ns_u32 = num_segs as u32;
         let no_u32 = num_obs as u32;
 
-        let trace_req = 0.5 * problem.trace_width + problem.clearance;
-        let via_req = 0.5 * problem.via_diameter + problem.clearance + 0.05;
-        let via_via_req = problem.via_diameter + problem.clearance + 0.15;
-        let via_seg_req = 0.5 * problem.via_diameter + 0.5 * problem.trace_width + problem.clearance + 0.04;
-        let seg_req = problem.trace_width + problem.clearance + 0.02;
+        let trace_req = 0.5 * problem.trace_width + problem.clearance + 0.03;
+        let via_req = 0.5 * problem.via_diameter + problem.clearance + 0.06;
+        let via_via_req = problem.via_diameter + problem.clearance + 0.16;
+        let via_seg_req = 0.5 * problem.via_diameter + 0.5 * problem.trace_width + problem.clearance + 0.05;
+        let seg_req = problem.trace_width + problem.clearance + 0.04;
 
         let vert_cfg = LaunchConfig {
             grid_dim: (nv_u32.div_ceil(256), 1, 1),
@@ -1178,11 +1178,11 @@ extern "C" __global__ void relax_apply_step(
         };
 
         let iters = problem.iterations.max(1);
-        let safe_max_step = (0.30 * problem.clearance).clamp(0.02, 0.05);
+        let safe_max_step = (0.16 * problem.clearance).clamp(0.012, 0.025);
         let t0 = Instant::now();
         for iter in 0..iters {
             let progress = iter as f32 / (iters.saturating_sub(1).max(1) as f32);
-            let smooth_w = 0.08 * (1.0 - 0.70 * progress);
+            let smooth_w = 0.06 * (1.0 - 0.75 * progress);
             let max_step = safe_max_step * (1.0 - 0.65 * progress);
 
             {
