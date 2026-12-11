@@ -956,6 +956,7 @@ pub fn run_ocean_routing(
     }
 
     // Add escape stubs + signal vias to static obstacle list so GPU shove clears them too.
+    let pad_obs_len = obstacles.len();
     obstacles.extend(escape_obs);
     let base_obs_len = obstacles.len();
     let sync_via_obstacles =
@@ -1120,6 +1121,8 @@ pub fn run_ocean_routing(
                 &mut chains,
                 &mut sig_vias,
                 &obstacles,
+                pad_obs_len,
+                base_obs_len,
                 board,
                 knobs,
                 &sig_layers,
@@ -1204,7 +1207,7 @@ pub fn run_ocean_routing(
     let octi_ok = all_octilinear(&sig_segs, 0.05);
     final_segs.extend(sig_segs);
 
-    // Deduplicate vias (within 0.15 mm) so no duplicate drills ever trigger `hole_to_hole`.
+    // Deduplicate vias (within 0.26 mm) so no duplicate/overlapping drills ever trigger `hole_to_hole`.
     let mut final_vias: Vec<Via> = locked_vias;
     let mut dedup_sig_vias: Vec<Via> = Vec::with_capacity(sig_vias.len());
     for v in sig_vias.into_iter().chain(fanout_sig_vias.into_iter().filter(|fv| {
@@ -1215,7 +1218,7 @@ pub fn run_ocean_routing(
         let dup = final_vias
             .iter()
             .chain(dedup_sig_vias.iter())
-            .any(|e| (e.x - v.x).hypot(e.y - v.y) < 0.15);
+            .any(|e| (e.x - v.x).hypot(e.y - v.y) < 0.26);
         if !dup {
             dedup_sig_vias.push(v);
         }
@@ -1951,7 +1954,8 @@ where
                     break;
                 }
                 expansions += 1;
-                if expansions > 100_000 {
+                let max_exp = if nx > 500 { 260_000 } else { 100_000 };
+                if expansions > max_exp {
                     break;
                 }
 
@@ -3246,6 +3250,8 @@ fn rescue_unconnected_conns(
     chains: &mut Vec<OctiChain>,
     sig_vias: &mut Vec<Via>,
     obstacles: &[StaticObs],
+    pad_obs_len: usize,
+    base_obs_len: usize,
     board: &Board,
     knobs: &Knobs,
     sig_layers: &[String],
@@ -3400,16 +3406,20 @@ fn rescue_unconnected_conns(
     let mut f_hard = vec![false; total];
     let mut f_via_static = vec![0u32; n2d];
 
-    // Exact cell-center rounded-box obstacle rasterization (`0.27 mm` -> guaranteed open for 0.50mm pads!).
+    // Exact cell-center rounded-box obstacle rasterization:
+    // Use `0.27 mm` for pads/vias/keepouts, and wire-only `0.04 mm` for Stage-1 `escape_obs`
+    // (`pad_obs_len..base_obs_len`) so adjacent 0.50mm U5/U8 escape ports never swallow each other!
     let pad_inf = 0.5 * knobs.route.trace_width_mm + 0.85 * knobs.route.clearance_mm;
     let via_inf = 0.5 * knobs.route.via_diameter_mm + knobs.route.clearance_mm + 0.03;
-    for obs in obstacles {
+    for (o_idx, obs) in obstacles.iter().enumerate() {
+        let is_escape = o_idx >= pad_obs_len && o_idx < base_obs_len;
+        let cur_inf = if is_escape { 0.04 } else { pad_inf };
         let ox = obs.x as f64;
         let oy = obs.y as f64;
         let ohw = obs.hw as f64;
         let ohh = obs.hh as f64;
-        let rx = ohw + pad_inf;
-        let ry = ohh + pad_inf;
+        let rx = ohw + cur_inf;
+        let ry = ohh + cur_inf;
         let gx0 = (((ox - rx - x0) / f_pitch).floor() as isize).clamp(0, (nx - 1) as isize) as usize;
         let gx1 = (((ox + rx - x0) / f_pitch).ceil() as isize).clamp(0, (nx - 1) as isize) as usize;
         let gy0 = (((oy - ry - y0) / f_pitch).floor() as isize).clamp(0, (ny - 1) as isize) as usize;
@@ -3420,7 +3430,7 @@ fn rescue_unconnected_conns(
             for gx in gx0..=gx1 {
                 let cx = x0 + gx as f64 * f_pitch;
                 let ddx = ((cx - ox).abs() - ohw).max(0.0);
-                if ddx.hypot(ddy) >= pad_inf {
+                if ddx.hypot(ddy) >= cur_inf {
                     continue;
                 }
                 for l in 0..nlayers {

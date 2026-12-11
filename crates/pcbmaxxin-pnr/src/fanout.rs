@@ -164,7 +164,7 @@ pub fn run_template_fanout(board: &Board, knobs: &Knobs) -> FanoutResult {
         (px - (ax + u * vx)).hypot(py - (ay + u * vy))
     };
 
-    let via_clear = |x: f64, y: f64, net_id: u32, placed_vias: &[Via]| -> bool {
+    let via_clear = |x: f64, y: f64, net_id: u32, placed_vias: &[Via], placed_segs: &[TrackSegment]| -> bool {
         if !in_board(x, y, 0.55 + via_r) {
             return false;
         }
@@ -178,6 +178,12 @@ pub fn run_template_fanout(board: &Board, knobs: &Knobs) -> FanoutResult {
         if placed_vias
             .iter()
             .any(|v| (v.x - x).hypot(v.y - y) < via_via_clr)
+        {
+            return false;
+        }
+        if placed_segs
+            .iter()
+            .any(|s| s.net_id != net_id && pt_seg_dist(x, y, s.x0, s.y0, s.x1, s.y1) < via_r + seg_clr + 0.02)
         {
             return false;
         }
@@ -258,7 +264,7 @@ pub fn run_template_fanout(board: &Board, knobs: &Knobs) -> FanoutResult {
                 for dist in [0.65, 0.90, 1.15, 1.45, 1.80] {
                     let vx = wx + dx * dist;
                     let vy = wy + dy * dist;
-                    if via_clear(vx, vy, pad.net_id, &vias)
+                    if via_clear(vx, vy, pad.net_id, &vias, &segments)
                         && seg_clear_with_vias(wx, wy, vx, vy, pad.net_id, lbit, &vias)
                     {
                         segments.push(TrackSegment {
@@ -368,7 +374,7 @@ pub fn run_template_fanout(board: &Board, knobs: &Knobs) -> FanoutResult {
                     for dist in [0.95, 1.25, 1.55, 1.85] {
                         let vx = wx + dx * dist;
                         let vy = wy + dy * dist;
-                        if via_clear(vx, vy, pad.net_id, &all_placed_vias)
+                        if via_clear(vx, vy, pad.net_id, &all_placed_vias, &segments)
                             && seg_clear_with_vias(wx, wy, vx, vy, pad.net_id, lbit, &all_placed_vias)
                         {
                             let v = Via {
