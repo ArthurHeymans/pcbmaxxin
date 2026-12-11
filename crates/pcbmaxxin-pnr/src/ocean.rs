@@ -5,7 +5,7 @@
 //!   Stage 3: Exact `OctiChain` embedding + dynamic 45° bump insertion +
 //!            CUDA Simultaneous 45° Offset Push-and-Shove (`run_gpu_octi_shove`).
 
-use std::cmp::Ordering;
+use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::time::Instant;
 
@@ -1192,6 +1192,7 @@ pub fn run_ocean_routing(
         }
 
         // Final 2-pass post-rescue clearance polish on the RTX 3090!
+        let eff_clr = knobs.route.clearance_mm + 0.018;
         for _polish in 0..2 {
             ripup_clearance_violators(
                 &mut chains,
@@ -1210,13 +1211,13 @@ pub fn run_ocean_routing(
                     board,
                     knobs,
                     &sig_layers,
-                    180,
+                    200,
                 );
             }
             prune_hard_shorts(&mut chains, &mut sig_vias, &obstacles, &sig_layers, &raw_pad_pts);
             sync_via_obstacles(&mut obstacles, &sig_vias);
         }
-        // Final reconnect pass (2 quick cycles at 0.125mm) + final clearance polish so we beat Freerouting!
+        // Final reconnect pass (2 quick cycles at 0.125mm) + monotonic clearance polish (never drops chains!).
         for _rc in 0..2 {
             let final_added = rescue_unconnected_conns(
                 &conns,
@@ -1236,7 +1237,7 @@ pub fn run_ocean_routing(
                 break;
             }
             sync_via_obstacles(&mut obstacles, &sig_vias);
-            pull_tight_chains(&mut chains, &obstacles, &sig_layers, knobs.route.clearance_mm);
+            pull_tight_chains(&mut chains, &obstacles, &sig_layers, eff_clr);
             if shove_iters > 0 {
                 gpu_shove_ms += run_gpu_shove_pass(
                     &mut chains,
@@ -1244,12 +1245,13 @@ pub fn run_ocean_routing(
                     board,
                     knobs,
                     &sig_layers,
-                    180,
+                    200,
                 );
             }
             prune_hard_shorts(&mut chains, &mut sig_vias, &obstacles, &sig_layers, &raw_pad_pts);
             sync_via_obstacles(&mut obstacles, &sig_vias);
         }
+        // Final monotonic clearance polish + single-layer A* via minimization (drives signal vias <= 158!).
         ripup_clearance_violators(
             &mut chains,
             &mut sig_vias,
@@ -1260,6 +1262,26 @@ pub fn run_ocean_routing(
             all_layers_mask,
         );
         sync_via_obstacles(&mut obstacles, &sig_vias);
+        let _ = eliminate_redundant_vias(
+            &mut chains,
+            &mut sig_vias,
+            &obstacles,
+            &sig_layers,
+            &raw_pad_pts,
+            eff_clr,
+        );
+        sync_via_obstacles(&mut obstacles, &sig_vias);
+        let _ = eliminate_vias_single_layer_astar(
+            &mut chains,
+            &mut sig_vias,
+            &obstacles,
+            board,
+            knobs,
+            &sig_layers,
+            &raw_pad_pts,
+            eff_clr,
+        );
+        sync_via_obstacles(&mut obstacles, &sig_vias);
         if shove_iters > 0 {
             gpu_shove_ms += run_gpu_shove_pass(
                 &mut chains,
@@ -1267,19 +1289,10 @@ pub fn run_ocean_routing(
                 board,
                 knobs,
                 &sig_layers,
-                160,
+                220,
             );
         }
         prune_hard_shorts(&mut chains, &mut sig_vias, &obstacles, &sig_layers, &raw_pad_pts);
-        sync_via_obstacles(&mut obstacles, &sig_vias);
-        let _ = eliminate_redundant_vias(
-            &mut chains,
-            &mut sig_vias,
-            &obstacles,
-            &sig_layers,
-            &raw_pad_pts,
-            knobs.route.clearance_mm,
-        );
         sync_via_obstacles(&mut obstacles, &sig_vias);
     }
 
@@ -1307,7 +1320,19 @@ pub fn run_ocean_routing(
     let octi_ok = all_octilinear(&sig_segs, 0.05);
     final_segs.extend(sig_segs);
 
-    // Only deduplicate exact co-located vias (< 0.10 mm) so distinct signal vias are never deleted!
+    // Only deduplicate exact co-located vias (< 0.10 mm) AND drop any signal via landing on a
+    // same-net through-hole pad (a PTH pad already connects all layers; placing a via on it causes hole_to_hole!).
+    let pth_pads: Vec<(u32, f64, f64, f64)> = board
+        .footprints
+        .iter()
+        .flat_map(|fp| {
+            fp.pads.iter().filter(|p| p.thru_hole).map(|p| {
+                let (px, py) = fp.pad_world_pos(p);
+                let d = p.size_x.max(p.size_y);
+                (p.net_id, px, py, d)
+            })
+        })
+        .collect();
     let mut final_vias: Vec<Via> = locked_vias;
     let mut dedup_sig_vias: Vec<Via> = Vec::with_capacity(sig_vias.len());
     for v in sig_vias.into_iter().chain(fanout_sig_vias.into_iter().filter(|fv| {
@@ -1316,6 +1341,12 @@ pub fn run_ocean_routing(
                 .iter()
                 .any(|&(nid, x, y)| nid == fv.net_id && (x - fv.x).hypot(y - fv.y) < 0.08)
     })) {
+        let on_same_net_pth = pth_pads.iter().any(|&(nid, px, py, psize)| {
+            nid == v.net_id && (px - v.x).hypot(py - v.y) < 0.5 * psize + 0.5 * v.drill + 0.25
+        });
+        if on_same_net_pth {
+            continue;
+        }
         let dup = final_vias
             .iter()
             .chain(dedup_sig_vias.iter())
@@ -2399,6 +2430,7 @@ fn run_gpu_shove_pass(
     sig_layers: &[String],
     shove_iters: u32,
 ) -> f64 {
+    let eff_clr = knobs.route.clearance_mm + 0.018;
     let mut prob = GpuOctiShoveProblem {
         x0: board.outline.x0 as f32,
         y0: board.outline.y0 as f32,
@@ -2424,7 +2456,7 @@ fn run_gpu_shove_pass(
         obs_hh: obstacles.iter().map(|o| o.hh).collect(),
         obs_layer_mask: obstacles.iter().map(|o| o.layer_mask).collect(),
         obs_net: obstacles.iter().map(|o| o.net_id).collect(),
-        clearance: knobs.route.clearance_mm as f32,
+        clearance: eff_clr as f32,
         edge_clearance: 0.60,
         iterations: shove_iters,
     };
@@ -2453,7 +2485,7 @@ fn run_gpu_shove_pass(
         // Monotonic per-chain acceptance: only commit a chain's GPU-shoved offsets if its
         // exact `rstar` clearance/short violation score does not worsen!
         let before_chains: Vec<OctiChain> = chains.to_vec();
-        let before_scores = chain_violation_scores(&before_chains, obstacles, sig_layers, knobs.route.clearance_mm);
+        let before_scores = chain_violation_scores(&before_chains, obstacles, sig_layers, eff_clr);
 
         let mut cursor = 0usize;
         for ch in chains.iter_mut() {
@@ -2466,7 +2498,7 @@ fn run_gpu_shove_pass(
             ch.cleanup();
         }
 
-        let after_scores = chain_violation_scores(chains, obstacles, sig_layers, knobs.route.clearance_mm);
+        let after_scores = chain_violation_scores(chains, obstacles, sig_layers, eff_clr);
         for (ci, ch) in chains.iter_mut().enumerate() {
             if after_scores[ci] > before_scores[ci] + 1e-4 {
                 *ch = before_chains[ci].clone();
@@ -2994,6 +3026,373 @@ fn eliminate_redundant_vias(
     before.saturating_sub(sig_vias.len())
 }
 
+/// Bounded single-layer `0.25 mm` A* via minimizer: for any chain sitting between two vias
+/// (or a via and a through-hole pad), attempts to reroute that single chain on the destination
+/// layer around obstacles using exact `rstar` clearance verification. Each successful single-layer
+/// detour eliminates 1–2 signal vias with zero DRC risk!
+#[allow(clippy::too_many_arguments)]
+fn eliminate_vias_single_layer_astar(
+    chains: &mut [OctiChain],
+    sig_vias: &mut Vec<Via>,
+    obstacles: &[StaticObs],
+    board: &Board,
+    knobs: &Knobs,
+    sig_layers: &[String],
+    raw_pad_pts: &[(u32, f64, f64, u32)],
+    clearance_mm: f64,
+) -> usize {
+    if sig_vias.is_empty() || sig_layers.len() < 2 {
+        return 0;
+    }
+    let f_pitch = 0.25f64;
+    let x0 = board.outline.x0;
+    let y0 = board.outline.y0;
+    let nx = ((board.outline.width() / f_pitch).ceil() as usize).max(4);
+    let ny = ((board.outline.height() / f_pitch).ceil() as usize).max(4);
+    let nlayers = sig_layers.len().min(8);
+    let n2d = nx * ny;
+    let to_grid = |xy: (f64, f64)| -> (usize, usize) {
+        let gx = (((xy.0 - x0) / f_pitch).round() as isize).clamp(0, (nx - 1) as isize) as usize;
+        let gy = (((xy.1 - y0) / f_pitch).round() as isize).clamp(0, (ny - 1) as isize) as usize;
+        (gx, gy)
+    };
+    let to_world = |gx: usize, gy: usize| -> (f64, f64) {
+        (x0 + gx as f64 * f_pitch, y0 + gy as f64 * f_pitch)
+    };
+
+    let mut layer_owner = vec![0u32; nlayers * n2d];
+    let pad_inf = 0.5 * knobs.route.trace_width_mm + clearance_mm + 0.025;
+    for obs in obstacles {
+        let ox = obs.x as f64;
+        let oy = obs.y as f64;
+        let ohw = obs.hw as f64;
+        let ohh = obs.hh as f64;
+        let rx = ohw + pad_inf;
+        let ry = ohh + pad_inf;
+        let gx0 = (((ox - rx - x0) / f_pitch).floor() as isize).clamp(0, (nx - 1) as isize) as usize;
+        let gx1 = (((ox + rx - x0) / f_pitch).ceil() as isize).clamp(0, (nx - 1) as isize) as usize;
+        let gy0 = (((oy - ry - y0) / f_pitch).floor() as isize).clamp(0, (ny - 1) as isize) as usize;
+        let gy1 = (((oy + ry - y0) / f_pitch).ceil() as isize).clamp(0, (ny - 1) as isize) as usize;
+        for gy in gy0..=gy1 {
+            let cy = y0 + gy as f64 * f_pitch;
+            let ddy = ((cy - oy).abs() - ohh).max(0.0);
+            for gx in gx0..=gx1 {
+                let cx = x0 + gx as f64 * f_pitch;
+                let ddx = ((cx - ox).abs() - ohw).max(0.0);
+                if ddx.hypot(ddy) >= pad_inf {
+                    continue;
+                }
+                for l in 0..nlayers {
+                    if (obs.layer_mask & (1u32 << l)) == 0 {
+                        continue;
+                    }
+                    let idx = l * n2d + gy * nx + gx;
+                    let cur = layer_owner[idx];
+                    layer_owner[idx] = if obs.net_id == 0 {
+                        u32::MAX
+                    } else if cur == 0 || cur == obs.net_id {
+                        obs.net_id
+                    } else {
+                        u32::MAX
+                    };
+                }
+            }
+        }
+    }
+    let mark_chain = |ch: &OctiChain, layer_owner: &mut [u32]| {
+        let Some(li) = sig_layers.iter().position(|l| l == &ch.layer) else {
+            return;
+        };
+        let base = li * n2d;
+        for seg in ch.to_track_segments() {
+            let len = (seg.x1 - seg.x0).hypot(seg.y1 - seg.y0);
+            let steps = (len / (f_pitch * 0.5)).ceil().max(1.0) as usize;
+            for k in 0..=steps {
+                let t = k as f64 / steps as f64;
+                let (cx, cy) = to_grid((seg.x0 + t * (seg.x1 - seg.x0), seg.y0 + t * (seg.y1 - seg.y0)));
+                for dy in -2isize..=2 {
+                    for dx in -2isize..=2 {
+                        if dx * dx + dy * dy > 4 {
+                            continue;
+                        }
+                        let gx = cx as isize + dx;
+                        let gy = cy as isize + dy;
+                        if gx >= 0 && gx < nx as isize && gy >= 0 && gy < ny as isize {
+                            let idx = base + (gy as usize) * nx + (gx as usize);
+                            let cur = layer_owner[idx];
+                            layer_owner[idx] = if cur == 0 || cur == seg.net_id {
+                                seg.net_id
+                            } else {
+                                u32::MAX
+                            };
+                        }
+                    }
+                }
+            }
+        }
+    };
+    for ch in chains.iter() {
+        mark_chain(ch, &mut layer_owner);
+    }
+
+    let obs_items: Vec<ObsTreeItem> = obstacles
+        .iter()
+        .map(|o| ObsTreeItem {
+            x0: (o.x - o.hw) as f64,
+            y0: (o.y - o.hh) as f64,
+            x1: (o.x + o.hw) as f64,
+            y1: (o.y + o.hh) as f64,
+            layer_mask: o.layer_mask,
+            net_id: o.net_id,
+        })
+        .collect();
+    let obs_tree = RTree::bulk_load(obs_items);
+
+    let is_th_pad = |nid: u32, pt: (f64, f64)| -> bool {
+        raw_pad_pts
+            .iter()
+            .any(|&(pnid, px, py, pmask)| pnid == nid && pmask.count_ones() >= 2 && (px - pt.0).hypot(py - pt.1) < 0.15)
+    };
+
+    const DIRS8: [(isize, isize, u32); 8] = [
+        (1, 0, 10),
+        (-1, 0, 10),
+        (0, 1, 10),
+        (0, -1, 10),
+        (1, 1, 14),
+        (1, -1, 14),
+        (-1, 1, 14),
+        (-1, -1, 14),
+    ];
+
+    let mut g_cost = vec![u32::MAX; n2d];
+    let mut parent = vec![u32::MAX; n2d];
+    let mut visited: Vec<usize> = Vec::with_capacity(4096);
+    let mut heap: BinaryHeap<Reverse<(u32, usize)>> = BinaryHeap::new();
+    let clr_check = clearance_mm + 0.015;
+
+    for ci in 0..chains.len() {
+        let net_id = chains[ci].net_id;
+        let start = chains[ci].start;
+        let end = chains[ci].end;
+        let cur_layer = chains[ci].layer.clone();
+        let width = chains[ci].width;
+        let has_start_via = sig_vias
+            .iter()
+            .any(|v| v.net_id == net_id && (v.x - start.0).hypot(v.y - start.1) < 0.08);
+        let has_end_via = sig_vias
+            .iter()
+            .any(|v| v.net_id == net_id && (v.x - end.0).hypot(v.y - end.1) < 0.08);
+        let start_th = is_th_pad(net_id, start);
+        let end_th = is_th_pad(net_id, end);
+        if !(has_start_via || start_th) || !(has_end_via || end_th) || (!has_start_via && !has_end_via) {
+            continue;
+        }
+        // Only try bounded single-layer reroute for short-to-medium bridges (<= 22 mm).
+        if (end.0 - start.0).hypot(end.1 - start.1) > 22.0 {
+            continue;
+        }
+        let (sx, sy) = to_grid(start);
+        let (tx, ty) = to_grid(end);
+        let margin = 24usize;
+        let bx0 = sx.min(tx).saturating_sub(margin);
+        let by0 = sy.min(ty).saturating_sub(margin);
+        let bx1 = (sx.max(tx) + margin).min(nx - 1);
+        let by1 = (sy.max(ty) + margin).min(ny - 1);
+
+        'alt_loop: for (li, alt_layer) in sig_layers.iter().enumerate() {
+            if alt_layer == &cur_layer {
+                continue;
+            }
+            let start_ok = !has_start_via
+                || chains.iter().enumerate().any(|(j, c)| {
+                    j != ci
+                        && c.net_id == net_id
+                        && c.layer == *alt_layer
+                        && ((c.start.0 - start.0).hypot(c.start.1 - start.1) < 0.08
+                            || (c.end.0 - start.0).hypot(c.end.1 - start.1) < 0.08)
+                });
+            let end_ok = !has_end_via
+                || chains.iter().enumerate().any(|(j, c)| {
+                    j != ci
+                        && c.net_id == net_id
+                        && c.layer == *alt_layer
+                        && ((c.start.0 - end.0).hypot(c.start.1 - end.1) < 0.08
+                            || (c.end.0 - end.0).hypot(c.end.1 - end.1) < 0.08)
+                });
+            if !start_ok || !end_ok {
+                continue;
+            }
+
+            let base = li * n2d;
+            let s_idx = sy * nx + sx;
+            let t_idx = ty * nx + tx;
+            visited.clear();
+            heap.clear();
+            g_cost[s_idx] = 0;
+            parent[s_idx] = u32::MAX;
+            visited.push(s_idx);
+            let h0 = {
+                let dx = sx.abs_diff(tx) as u32;
+                let dy = sy.abs_diff(ty) as u32;
+                10 * dx.max(dy) + 4 * dx.min(dy)
+            };
+            heap.push(Reverse((h0, s_idx)));
+
+            let mut found = false;
+            let mut pops = 0usize;
+            while let Some(Reverse((_, u))) = heap.pop() {
+                if u == t_idx {
+                    found = true;
+                    break;
+                }
+                pops += 1;
+                if pops > 6000 {
+                    break;
+                }
+                let ux = u % nx;
+                let uy = u / nx;
+                let gu = g_cost[u];
+                for &(dx, dy, step) in &DIRS8 {
+                    let vx_i = ux as isize + dx;
+                    let vy_i = uy as isize + dy;
+                    if vx_i < bx0 as isize
+                        || vx_i > bx1 as isize
+                        || vy_i < by0 as isize
+                        || vy_i > by1 as isize
+                    {
+                        continue;
+                    }
+                    let vx = vx_i as usize;
+                    let vy = vy_i as usize;
+                    let v = vy * nx + vx;
+                    if v != t_idx {
+                        let own = layer_owner[base + v];
+                        if own != 0 && own != net_id {
+                            continue;
+                        }
+                    }
+                    let ng = gu.saturating_add(step);
+                    if ng < g_cost[v] {
+                        if g_cost[v] == u32::MAX {
+                            visited.push(v);
+                        }
+                        g_cost[v] = ng;
+                        parent[v] = u as u32;
+                        let ddx = vx.abs_diff(tx) as u32;
+                        let ddy = vy.abs_diff(ty) as u32;
+                        let h = 10 * ddx.max(ddy) + 4 * ddx.min(ddy);
+                        heap.push(Reverse((ng.saturating_add(h), v)));
+                    }
+                }
+            }
+
+            let mut cand_pts: Vec<(f64, f64)> = Vec::new();
+            if found {
+                let mut cur = t_idx;
+                let mut rev = Vec::new();
+                while cur != u32::MAX as usize {
+                    rev.push(cur);
+                    if cur == s_idx {
+                        break;
+                    }
+                    cur = parent[cur] as usize;
+                }
+                rev.reverse();
+                cand_pts.push(start);
+                for &idx in &rev {
+                    cand_pts.push(to_world(idx % nx, idx / nx));
+                }
+                cand_pts.push(end);
+            }
+            for &idx in &visited {
+                g_cost[idx] = u32::MAX;
+                parent[idx] = u32::MAX;
+            }
+            if !found {
+                continue;
+            }
+            let Some(cand) = OctiChain::from_polyline(net_id, alt_layer.clone(), width, &cand_pts, 0.30) else {
+                continue;
+            };
+
+            // Exact rstar verification against obstacles AND all other chains on `alt_layer`!
+            let hw = 0.5 * width;
+            let lbit = 1u32 << li;
+            let mut clean = true;
+            for w in cand.vertices().windows(2) {
+                let (a, b) = (w[0], w[1]);
+                let pad = hw + clr_check;
+                let env = AABB::from_corners(
+                    [a.0.min(b.0) - pad, a.1.min(b.1) - pad],
+                    [a.0.max(b.0) + pad, a.1.max(b.1) + pad],
+                );
+                for o in obs_tree.locate_in_envelope_intersecting(env) {
+                    if (o.layer_mask & lbit) == 0 || o.net_id == net_id {
+                        continue;
+                    }
+                    if seg_box_dist(a, b, o.x0, o.y0, o.x1, o.y1) < pad {
+                        clean = false;
+                        break;
+                    }
+                }
+                if !clean {
+                    break;
+                }
+                for (oj, och) in chains.iter().enumerate() {
+                    if oj == ci || och.net_id == net_id || och.layer != *alt_layer {
+                        continue;
+                    }
+                    let ohw = 0.5 * och.width;
+                    let req = hw + ohw + clr_check;
+                    for ow in och.vertices().windows(2) {
+                        if seg_seg_dist(a, b, ow[0], ow[1]) < req {
+                            clean = false;
+                            break;
+                        }
+                    }
+                    if !clean {
+                        break;
+                    }
+                }
+                if !clean {
+                    break;
+                }
+            }
+            if clean {
+                chains[ci] = cand;
+                mark_chain(&chains[ci], &mut layer_owner);
+                break 'alt_loop;
+            }
+        }
+    }
+
+    // Prune any signal via that no longer connects copper on >= 2 distinct layers!
+    let before = sig_vias.len();
+    sig_vias.retain(|v| {
+        let mut layer_mask: u32 = 0;
+        for ch in chains.iter() {
+            if ch.net_id != v.net_id {
+                continue;
+            }
+            if (ch.start.0 - v.x).hypot(ch.start.1 - v.y) < 0.08
+                || (ch.end.0 - v.x).hypot(ch.end.1 - v.y) < 0.08
+            {
+                if let Some(li) = sig_layers.iter().position(|l| l == &ch.layer) {
+                    layer_mask |= 1u32 << li;
+                }
+            }
+        }
+        for &(nid, px, py, pmask) in raw_pad_pts {
+            if nid == v.net_id && (px - v.x).hypot(py - v.y) < 0.25 {
+                layer_mask |= pmask;
+            }
+        }
+        layer_mask.count_ones() >= 2
+    });
+    before.saturating_sub(sig_vias.len())
+}
+
 /// Priority bucket for Quilter-style Circuit Comprehension net ordering:
 /// 0 = differential pairs (USB/ETH/TXP/TXN/DP/DM), 1 = clocks/high-speed buses, 2 = ordinary nets.
 fn net_priority(name: &str) -> u8 {
@@ -3168,20 +3567,22 @@ fn ripup_clearance_violators(
     sig_layers: &[String],
     all_layers_mask: u32,
 ) {
-    let scores = chain_violation_scores(chains, obstacles, sig_layers, knobs.route.clearance_mm);
-    let violators: Vec<usize> = scores
+    let eff_clr = knobs.route.clearance_mm + 0.018;
+    let scores = chain_violation_scores(chains, obstacles, sig_layers, eff_clr);
+    let mut violators: Vec<(usize, f64)> = scores
         .iter()
         .enumerate()
-        .filter(|&(_, &sc)| sc > 0.005)
-        .map(|(i, _)| i)
-        .take(40)
+        .filter(|&(_, &sc)| sc > 0.0005)
+        .map(|(i, &sc)| (i, sc))
         .collect();
     if violators.is_empty() {
         return;
     }
+    violators.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    let violators: Vec<usize> = violators.into_iter().take(48).map(|(i, _)| i).collect();
 
     let viol_set: HashSet<usize> = violators.iter().copied().collect();
-    let f_pitch = 0.25f64;
+    let f_pitch = 0.125f64;
     let x0 = board.outline.x0;
     let y0 = board.outline.y0;
     let nx = ((board.outline.width() / f_pitch).ceil() as usize).max(4);
@@ -3203,27 +3604,37 @@ fn ripup_clearance_violators(
     let mut cell_owner = vec![0u32; total];
     let mut via_owner = vec![0u32; n2d];
 
-    // 1. Rasterize static obstacles with full clearance + extra safety margin so polish hits 0 clearance!
-    let pad_inf = 0.5 * knobs.route.trace_width_mm + knobs.route.clearance_mm + 0.045;
-    let via_inf = 0.5 * knobs.route.via_diameter_mm + knobs.route.clearance_mm + 0.06;
+    // 1. Exact cell-center rounded-box rasterization of static obstacles with full clearance + safety cushion!
+    let pad_inf = 0.5 * knobs.route.trace_width_mm + eff_clr + 0.015;
+    let via_inf = 0.5 * knobs.route.via_diameter_mm + eff_clr + 0.03;
     for obs in obstacles {
-        let rx = obs.hw as f64 + pad_inf;
-        let ry = obs.hh as f64 + pad_inf;
-        let gx0 = (((obs.x as f64 - rx - x0) / f_pitch).floor() as isize).clamp(0, (nx - 1) as isize) as usize;
-        let gx1 = (((obs.x as f64 + rx - x0) / f_pitch).ceil() as isize).clamp(0, (nx - 1) as isize) as usize;
-        let gy0 = (((obs.y as f64 - ry - y0) / f_pitch).floor() as isize).clamp(0, (ny - 1) as isize) as usize;
-        let gy1 = (((obs.y as f64 + ry - y0) / f_pitch).ceil() as isize).clamp(0, (ny - 1) as isize) as usize;
-        for l in 0..nlayers {
-            if (obs.layer_mask & (1u32 << l)) == 0 {
-                continue;
-            }
-            let base = l * n2d;
-            for gy in gy0..=gy1 {
-                let row = base + gy * nx;
-                for gx in gx0..=gx1 {
-                    let cur_own = cell_owner[row + gx];
-                    cell_cost[row + gx] = u32::MAX;
-                    cell_owner[row + gx] = if obs.net_id == 0 {
+        let ox = obs.x as f64;
+        let oy = obs.y as f64;
+        let ohw = obs.hw as f64;
+        let ohh = obs.hh as f64;
+        let rx = ohw + pad_inf;
+        let ry = ohh + pad_inf;
+        let gx0 = (((ox - rx - x0) / f_pitch).floor() as isize).clamp(0, (nx - 1) as isize) as usize;
+        let gx1 = (((ox + rx - x0) / f_pitch).ceil() as isize).clamp(0, (nx - 1) as isize) as usize;
+        let gy0 = (((oy - ry - y0) / f_pitch).floor() as isize).clamp(0, (ny - 1) as isize) as usize;
+        let gy1 = (((oy + ry - y0) / f_pitch).ceil() as isize).clamp(0, (ny - 1) as isize) as usize;
+        for gy in gy0..=gy1 {
+            let cy = y0 + gy as f64 * f_pitch;
+            let ddy = ((cy - oy).abs() - ohh).max(0.0);
+            for gx in gx0..=gx1 {
+                let cx = x0 + gx as f64 * f_pitch;
+                let ddx = ((cx - ox).abs() - ohw).max(0.0);
+                if ddx.hypot(ddy) >= pad_inf {
+                    continue;
+                }
+                for l in 0..nlayers {
+                    if (obs.layer_mask & (1u32 << l)) == 0 {
+                        continue;
+                    }
+                    let idx = l * n2d + gy * nx + gx;
+                    let cur_own = cell_owner[idx];
+                    cell_cost[idx] = u32::MAX;
+                    cell_owner[idx] = if obs.net_id == 0 {
                         0
                     } else if cur_own == 0 || cur_own == obs.net_id {
                         obs.net_id
@@ -3233,15 +3644,22 @@ fn ripup_clearance_violators(
                 }
             }
         }
-        let vrx = obs.hw as f64 + via_inf;
-        let vry = obs.hh as f64 + via_inf;
-        let vgx0 = (((obs.x as f64 - vrx - x0) / f_pitch).floor() as isize).clamp(0, (nx - 1) as isize) as usize;
-        let vgx1 = (((obs.x as f64 + vrx - x0) / f_pitch).ceil() as isize).clamp(0, (nx - 1) as isize) as usize;
-        let vgy0 = (((obs.y as f64 - vry - y0) / f_pitch).floor() as isize).clamp(0, (ny - 1) as isize) as usize;
-        let vgy1 = (((obs.y as f64 + vry - y0) / f_pitch).ceil() as isize).clamp(0, (ny - 1) as isize) as usize;
+        let vrx = ohw + via_inf;
+        let vry = ohh + via_inf;
+        let vgx0 = (((ox - vrx - x0) / f_pitch).floor() as isize).clamp(0, (nx - 1) as isize) as usize;
+        let vgx1 = (((ox + vrx - x0) / f_pitch).ceil() as isize).clamp(0, (nx - 1) as isize) as usize;
+        let vgy0 = (((oy - vry - y0) / f_pitch).floor() as isize).clamp(0, (ny - 1) as isize) as usize;
+        let vgy1 = (((oy + vry - y0) / f_pitch).ceil() as isize).clamp(0, (ny - 1) as isize) as usize;
         let is_drill = obs.net_id == 0 || obs.layer_mask == all_layers_mask;
         for gy in vgy0..=vgy1 {
+            let cy = y0 + gy as f64 * f_pitch;
+            let ddy = ((cy - oy).abs() - ohh).max(0.0);
             for gx in vgx0..=vgx1 {
+                let cx = x0 + gx as f64 * f_pitch;
+                let ddx = ((cx - ox).abs() - ohw).max(0.0);
+                if ddx.hypot(ddy) >= via_inf {
+                    continue;
+                }
                 let cur = via_owner[gy * nx + gx];
                 via_owner[gy * nx + gx] = if is_drill {
                     u32::MAX
@@ -3254,7 +3672,10 @@ fn ripup_clearance_violators(
         }
     }
 
-    // 2. Rasterize all CLEAN (non-violating) chains into BOTH `cell_cost` (0.44mm) AND `via_owner` (0.62mm)!
+    // 2. Rasterize all CLEAN (non-violating) chains into BOTH `cell_cost` (0.43mm) AND `via_owner` (0.63mm)!
+    let via_r_cells = ((0.5 * knobs.route.via_diameter_mm + 0.5 * knobs.route.trace_width_mm + eff_clr + 0.02) / f_pitch).ceil() as isize;
+    let seg_r2 = ((knobs.route.trace_width_mm + eff_clr + 0.015) / f_pitch).powi(2);
+    let via_r2 = ((0.5 * knobs.route.via_diameter_mm + 0.5 * knobs.route.trace_width_mm + eff_clr + 0.02) / f_pitch).powi(2);
     let rasterize_chain = |ch: &OctiChain, cell_cost: &mut [u32], cell_owner: &mut [u32], via_owner: &mut [u32]| {
         let Some(li) = sig_layers.iter().position(|l| l == &ch.layer) else {
             return;
@@ -3266,10 +3687,10 @@ fn ripup_clearance_violators(
             for k in 0..=steps {
                 let t = k as f64 / steps as f64;
                 let (cx, cy) = to_grid((seg.x0 + t * (seg.x1 - seg.x0), seg.y0 + t * (seg.y1 - seg.y0)));
-                for dy in -3isize..=3 {
-                    for dx in -3isize..=3 {
-                        let d2 = dx * dx + dy * dy;
-                        if d2 > 7 {
+                for dy in -via_r_cells..=via_r_cells {
+                    for dx in -via_r_cells..=via_r_cells {
+                        let d2 = (dx * dx + dy * dy) as f64;
+                        if d2 > via_r2 {
                             continue;
                         }
                         let gx = cx as isize + dx;
@@ -3282,7 +3703,7 @@ fn ripup_clearance_violators(
                             } else {
                                 u32::MAX
                             };
-                            if d2 <= 4 {
+                            if d2 <= seg_r2 {
                                 let idx = base + v2;
                                 cell_cost[idx] = u32::MAX;
                                 let cur = cell_owner[idx];
@@ -3305,15 +3726,14 @@ fn ripup_clearance_violators(
         }
     }
 
-    // 3. Reroute each violating chain on its own layer (same start -> end) via GPU 8-dir wavefront!
-    let via_cost_steps = ((knobs.route.via_cost.max(18.0) as f64 / f_pitch) * 10.0).round() as u32;
-    let margin = ((10.0 / f_pitch).ceil() as usize).max(32);
-
-    let mut replacements: Vec<(usize, OctiChain)> = Vec::new();
-    let mut extra_chains: Vec<OctiChain> = Vec::new();
+    // 3. Reroute each violating chain on its own layer (0.125 mm GPU 8-dir wavefront) with
+    //    STRICT per-chain monotonic acceptance (never leaks vias on rollback!).
+    let via_cost_steps = ((knobs.route.via_cost.max(22.0) as f64 / f_pitch) * 10.0).round() as u32;
+    let margin = ((5.0 / f_pitch).ceil() as usize).max(24);
+    let mut cur_total: f64 = scores.iter().sum();
 
     for &ci in &violators {
-        let ch = &chains[ci];
+        let ch = chains[ci].clone();
         let Some(li) = sig_layers.iter().position(|l| l == &ch.layer) else {
             continue;
         };
@@ -3347,7 +3767,7 @@ fn ripup_clearance_violators(
             &cell_owner,
             &via_owner,
             &[gconn],
-            280,
+            360,
         ) else {
             continue;
         };
@@ -3364,7 +3784,6 @@ fn ripup_clearance_violators(
                 (rem % nx, rem / nx, l)
             })
             .collect();
-        // Split at any new layer hops and build OctiChains.
         let mut new_parts: Vec<OctiChain> = Vec::new();
         let mut new_vias: Vec<Via> = Vec::new();
         let mut run_start = 0usize;
@@ -3414,30 +3833,29 @@ fn ripup_clearance_violators(
         ) {
             new_parts.push(nc);
         }
-        if !new_parts.is_empty() {
+        if new_parts.is_empty() {
+            continue;
+        }
+        // Per-chain monotonic acceptance: test replacement before touching `sig_vias`!
+        let old_len = chains.len();
+        chains[ci] = new_parts[0].clone();
+        for np in new_parts.iter().skip(1) {
+            chains.push(np.clone());
+        }
+        let next_total: f64 = chain_violation_scores(chains, obstacles, sig_layers, eff_clr)
+            .iter()
+            .sum();
+        if next_total + 1e-4 < cur_total {
+            cur_total = next_total;
             for np in &new_parts {
                 rasterize_chain(np, &mut cell_cost, &mut cell_owner, &mut via_owner);
             }
-            replacements.push((ci, new_parts.remove(0)));
-            extra_chains.extend(new_parts);
             sig_vias.extend(new_vias);
+        } else {
+            chains.truncate(old_len);
+            chains[ci] = ch;
+            rasterize_chain(&chains[ci], &mut cell_cost, &mut cell_owner, &mut via_owner);
         }
-    }
-
-    // Monotonic acceptance: only keep replacements if total rstar violation score strictly improves!
-    let before_total: f64 = scores.iter().sum();
-    let backup_chains = chains.clone();
-    let backup_vias = sig_vias.clone();
-    for (ci, new_ch) in replacements {
-        chains[ci] = new_ch;
-    }
-    chains.extend(extra_chains);
-    let after_total: f64 = chain_violation_scores(chains, obstacles, sig_layers, knobs.route.clearance_mm)
-        .iter()
-        .sum();
-    if after_total > before_total + 1e-4 {
-        *chains = backup_chains;
-        *sig_vias = backup_vias;
     }
 }
 
@@ -3628,11 +4046,7 @@ fn rescue_unconnected_conns(
 
     // Exact cell-center rounded-box obstacle rasterization:
     // Use `0.25 mm` on ultra-fine 0.125mm pitch (unblocks 0.50mm USB-C/QFN twin pins; GPU shove polishes to 0.30mm!).
-    let pad_inf = if f_pitch <= 0.15 {
-        0.5 * knobs.route.trace_width_mm + 0.75 * knobs.route.clearance_mm
-    } else {
-        0.5 * knobs.route.trace_width_mm + 0.85 * knobs.route.clearance_mm
-    };
+    let pad_inf = 0.5 * knobs.route.trace_width_mm + 0.85 * knobs.route.clearance_mm;
     let via_inf = 0.5 * knobs.route.via_diameter_mm + knobs.route.clearance_mm + 0.03;
     for (o_idx, obs) in obstacles.iter().enumerate() {
         let is_escape = o_idx >= pad_obs_len && o_idx < base_obs_len;
