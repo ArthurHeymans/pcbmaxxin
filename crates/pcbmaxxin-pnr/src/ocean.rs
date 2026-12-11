@@ -3290,10 +3290,21 @@ fn ripup_clearance_violators(
         }
     }
 
+    // Monotonic acceptance: only keep replacements if total rstar violation score strictly improves!
+    let before_total: f64 = scores.iter().sum();
+    let backup_chains = chains.clone();
+    let backup_vias = sig_vias.clone();
     for (ci, new_ch) in replacements {
         chains[ci] = new_ch;
     }
     chains.extend(extra_chains);
+    let after_total: f64 = chain_violation_scores(chains, obstacles, sig_layers, knobs.route.clearance_mm)
+        .iter()
+        .sum();
+    if after_total > before_total + 1e-4 {
+        *chains = backup_chains;
+        *sig_vias = backup_vias;
+    }
 }
 
 /// Stage 2C True Connected-Component Soft-Shovable (`0.20 mm`) Rescue:
@@ -3458,66 +3469,7 @@ fn rescue_unconnected_conns(
         return 0;
     }
 
-    // Rip-up-the-blocker on ultra-fine Tier 2 (`0.125 mm`): temporarily rip up the 1-2 closest
-    // blocking chains within `1.8 mm` of each trapped endpoint so boxed-in U8/U5 pins route FIRST,
-    // and the ripped-up blockers negotiate cleanly around them!
-    let mut ripped_chains: Vec<OctiChain> = Vec::new();
-    if f_pitch <= 0.15 {
-        let mut to_rip: HashSet<usize> = HashSet::new();
-        for m in &missing_owned {
-            for &(px, py, lmask) in &[(m.src_xy.0, m.src_xy.1, m.src_layers), (m.dst_xy.0, m.dst_xy.1, m.dst_layers)] {
-                let mut candidates: Vec<(f64, usize)> = Vec::new();
-                for (ci, ch) in chains.iter().enumerate() {
-                    if ch.net_id == m.net_id || to_rip.contains(&ci) {
-                        continue;
-                    }
-                    let li = sig_layers.iter().position(|l| l == &ch.layer).unwrap_or(0);
-                    if (lmask & (1u32 << li)) == 0 {
-                        continue;
-                    }
-                    let d = ch
-                        .vertices()
-                        .windows(2)
-                        .map(|w| pt_seg_dist((px, py), w[0], w[1]))
-                        .fold(f64::INFINITY, f64::min);
-                    if d < 1.6 {
-                        candidates.push((d, ci));
-                    }
-                }
-                candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
-                for &(_, ci) in candidates.iter().take(2) {
-                    to_rip.insert(ci);
-                }
-            }
-        }
-        if !to_rip.is_empty() {
-            let mut kept: Vec<OctiChain> = Vec::with_capacity(chains.len());
-            for (ci, ch) in chains.drain(..).enumerate() {
-                if to_rip.contains(&ci) {
-                    let li = sig_layers.iter().position(|l| l == &ch.layer).unwrap_or(0);
-                    let m = 1u32 << li;
-                    let d = (ch.end.0 - ch.start.0).hypot(ch.end.1 - ch.start.1);
-                    if d > 0.05 {
-                        missing_owned.push(Pin2Pin {
-                            net_id: ch.net_id,
-                            net_name: format!("rip_{}", ch.net_id),
-                            src_xy: ch.start,
-                            dst_xy: ch.end,
-                            src_layers: m,
-                            dst_layers: m,
-                            hpwl: d,
-                        });
-                    }
-                    ripped_chains.push(ch);
-                } else {
-                    kept.push(ch);
-                }
-            }
-            *chains = kept;
-        }
-    }
-    let _ = &ripped_chains;
-
+    // Revert non-atomic bulk blocker rip-up; Stage 2C runs cleanly on missing_owned without breaking existing nets!
     let x0 = board.outline.x0;
     let y0 = board.outline.y0;
     let nx = ((board.outline.width() / f_pitch).ceil() as usize).max(4);
