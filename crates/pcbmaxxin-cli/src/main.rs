@@ -121,6 +121,14 @@ enum Cmd {
         #[arg(long)]
         render: Option<PathBuf>,
     },
+    /// Bridge disconnected inner pours on an Ocean output using KiCad zone refill
+    RepairPlanes {
+        board: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(long)]
+        knobs: Option<PathBuf>,
+    },
     /// Run Ocean GPU octilinear router (parallel-universe coarse PathFinder + CUDA 45-deg push-and-shove)
     Ocean {
         board: PathBuf,
@@ -599,6 +607,22 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
+        Cmd::RepairPlanes { board: path, output, knobs: knobs_path } => {
+            let mut board = Board::load(&path)?;
+            let mut knobs = load_knobs(knobs_path.as_ref())?;
+            if knobs_path.is_none() {
+                knobs.infer_from_board(&board, &path);
+            }
+            stage_rules(&path, &output)?;
+            let added = pcbmaxxin_pnr::ocean::repair_planes(&mut board, &output, &knobs)?;
+            board.save(&output)?;
+            let report = run_kicad_drc(&output)?;
+            if cli.json {
+                println!("{}", serde_json::json!({"added_segments":added,"drc":report}));
+            } else {
+                println!("Added {added} plane bridge segments. KiCad: {} violations, {} unconnected", report.violation_count, report.unconnected_count);
+            }
+        }
         Cmd::Ocean {
             board: board_path,
             output,

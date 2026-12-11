@@ -418,6 +418,29 @@ impl Board {
         })
     }
 
+    /// Read individual copper islands, not the zone outline. These polygons are
+    /// valid only for the board as last refilled and saved by KiCad.
+    pub fn saved_fills(&self) -> Vec<(String, Pour)> {
+        let Some(Node::List {items, ..}) = self.doc.cst().nodes.first() else { return vec![]; };
+        let mut fills = vec![];
+        for zone in children(items, "zone") {
+            let Some(name) = children(zone, "net_name").chain(children(zone, "net"))
+                .find_map(|args| args.get(1).and_then(atom_str)) else { continue; };
+            for polygon in children(zone, "filled_polygon") {
+                let layer = children(polygon, "layer").chain(children(zone, "layer"))
+                    .find_map(|args| args.get(1).and_then(atom_str));
+                let Some(layer) = layer else { continue; };
+                let contours: Vec<_> = children(polygon, "pts").map(|nodes| {
+                    nodes.iter().filter(|n| list_head(n) == Some("xy")).filter_map(node_xy).collect::<Vec<_>>()
+                }).filter(|ring| ring.len() >= 3).collect();
+                if !contours.is_empty() {
+                    fills.push((name.to_owned(), Pour {layer: layer.to_owned(), contours}));
+                }
+            }
+        }
+        fills
+    }
+
     /// Mark existing `(segment ...)` and `(via ...)` nodes for removal on save.
     pub fn strip_routes(&mut self) {
         self.segments.clear();

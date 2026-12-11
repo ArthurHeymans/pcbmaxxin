@@ -9,6 +9,20 @@ GPU-accelerated, knob-steerable PCB place-and-route engine for KiCad (`.kicad_pc
 - **`pcbmaxxin-pnr`**: CPU/GPU placement engine + deterministic overlap legalizer, RUDY congestion estimator, 3D grid PathFinder router, and `kicad-cli pcb drc` integration.
 - **`pcbmaxxin-cli`**: Command-line interface (`inspect`, `place`, `route`, `render`, `drc`).
 
+## Ocean routing
+
+```bash
+cargo build --release --features pcbmaxxin-cli/gpu
+./target/release/pcbmaxxin ocean input.kicad_pcb -o routed.kicad_pcb \
+  --pitch 0.25 --universes 16 --shove-iters 360 --drc --json
+```
+
+Ocean strips existing tracks and vias. Use a separate output path. By default Rayon searches coarse routes and CUDA handles shove when available. `--gpu-wave` selects the optional GPU coarse search. The CPU checks candidate edits against layer-specific copper contacts before accepting them. Hard-short removal can still disconnect a net.
+
+`summary.routed_connections` counts explicit routing goals met by emitted copper. It is not a KiCad ratsnest count. This graph models through vias, pads and straight tracks, not filled zone islands or all KiCad rules. Always check `drc.unconnected_count` and `drc.by_type` after zone refill. Neither percentage routed nor zero clearance errors alone establishes a complete board.
+
+See [the routing checks](benchmarks/README.md) for pinned inputs and the pass criteria.
+
 ## Quick Start
 
 ```bash

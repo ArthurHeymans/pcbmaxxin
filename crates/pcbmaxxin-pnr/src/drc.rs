@@ -26,10 +26,42 @@ struct RawDrc {
 struct RawItem {
     #[serde(rename = "type", default)]
     kind: String,
+    #[serde(default)]
+    items: Vec<DrcItem>,
+}
+
+#[derive(Deserialize)]
+struct DrcItem {
+    description: String,
+}
+
+pub(crate) struct Checked {
+    pub report: DrcReport,
+    pub open_items: Vec<String>,
+    violations: BTreeMap<(String, Vec<String>), usize>,
+}
+
+impl Checked {
+    pub fn improves(&self, before: &Self) -> bool {
+        self.report.unconnected_count < before.report.unconnected_count
+            && self
+                .violations
+                .iter()
+                .all(|(item, n)| before.violations.get(item).is_some_and(|prior| n <= prior))
+    }
 }
 
 /// Run `kicad-cli pcb drc --format json` and parse violation counts.
 pub fn run_kicad_drc(board_path: &Path) -> Result<DrcReport, PnrError> {
+    Ok(check(board_path, false)?.report)
+}
+
+/// The caller must pass a scratch copy. KiCad rewrites the document on refill.
+pub(crate) fn refill_copy(path: &Path) -> Result<Checked, PnrError> {
+    check(path, true)
+}
+
+fn check(board_path: &Path, save: bool) -> Result<Checked, PnrError> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let tmp = std::env::temp_dir().join(format!(
@@ -47,8 +79,9 @@ pub fn run_kicad_drc(board_path: &Path) -> Result<DrcReport, PnrError> {
             "json",
             "--severity-all",
             "--refill-zones",
-            "-o",
         ])
+        .args(save.then_some("--save-board"))
+        .arg("-o")
         .arg(&tmp)
         .arg(board_path)
         .output();
@@ -68,14 +101,28 @@ pub fn run_kicad_drc(board_path: &Path) -> Result<DrcReport, PnrError> {
         serde_json::from_str(&text).map_err(|e| PnrError::Drc(format!("invalid DRC json: {e}")))?;
 
     let mut by_type = BTreeMap::new();
+    let mut violations = BTreeMap::new();
     for item in &raw.violations {
         *by_type.entry(item.kind.clone()).or_insert(0) += 1;
+        let mut objects: Vec<_> = item.items.iter().map(|x| x.description.clone()).collect();
+        objects.sort();
+        *violations.entry((item.kind.clone(), objects)).or_insert(0) += 1;
     }
 
-    Ok(DrcReport {
+    let report = DrcReport {
         violation_count: raw.violations.len(),
         unconnected_count: raw.unconnected_items.len(),
         schematic_parity_count: raw.schematic_parity.len(),
         by_type,
+    };
+    let open_items = raw
+        .unconnected_items
+        .into_iter()
+        .flat_map(|x| x.items.into_iter().map(|i| i.description))
+        .collect();
+    Ok(Checked {
+        report,
+        open_items,
+        violations,
     })
 }

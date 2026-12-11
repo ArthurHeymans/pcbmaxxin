@@ -84,10 +84,19 @@ def run(args, name):
         elapsed = time.monotonic() - start
         report, _ = drc(out, baseline)
         result[engine] = dict(report, seconds=round(elapsed, 2))
+        if engine == 'ocean' and args.repair_planes and report['unconnected']:
+            repaired = folder / 'repaired.kicad_pcb'
+            with (folder/'repair.log').open('w') as log:
+                subprocess.run([args.binary.resolve(), 'repair-planes', out, '-o', repaired],
+                               check=True, stdout=log, stderr=subprocess.STDOUT, cwd=folder,
+                               env=dict(os.environ, TMPDIR=str(folder)), timeout=args.timeout)
+            final, _ = drc(repaired, baseline)
+            result['repaired'] = dict(final, seconds=round(time.monotonic() - start, 2))
     print(json.dumps(result, sort_keys=True), flush=True)
     (folder/'results.json').write_text(json.dumps(result, indent=2, sort_keys=True)+'\n')
     if 'ocean' in result:
-        return result['ocean']['unconnected'] or result['ocean']['new_errors']
+        final = result.get('repaired', result['ocean'])
+        return final['unconnected'] or final['new_errors']
     return False
 
 
@@ -98,6 +107,7 @@ if __name__ == '__main__':
     p.add_argument('--binary', type=Path, default=HERE.parent/'target/release/pcbmaxxin')
     p.add_argument('--output', type=Path, default=None)
     p.add_argument('--engines', default='ocean', help='original, ocean, freeroute or comma-separated list')
+    p.add_argument('--repair-planes', action='store_true')
     p.add_argument('--timeout', type=int, default=1200)
     args = p.parse_args()
     args.output = args.output or Path(tempfile.mkdtemp(prefix='ocean-'))

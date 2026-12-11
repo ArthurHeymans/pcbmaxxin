@@ -19,6 +19,8 @@ use serde::Serialize;
 
 mod copper;
 mod detail;
+mod planes;
+pub use planes::repair_planes;
 use copper::{Circuit, Terminal};
 use crate::fanout::run_template_fanout;
 use crate::octilinear::{OctiChain, all_octilinear};
