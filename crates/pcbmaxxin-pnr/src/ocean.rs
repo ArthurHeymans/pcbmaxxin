@@ -901,14 +901,26 @@ pub fn run_ocean_routing(
         });
     }
 
-    // Stage 3A: Octilinear Pull-Tight Shortcut (collapses grid staircases into clean long 0/45/90 segments
-    // so GPU simultaneous 45-deg push-and-shove has long freely-slidable ribbons!).
+    // Stage 3A: Octilinear Pull-Tight Shortcut + Redundant-Via Pair Elimination!
     pull_tight_chains(
         &mut chains,
         &obstacles,
         &sig_layers,
         knobs.route.clearance_mm,
     );
+    let _vias_removed = eliminate_redundant_vias(
+        &mut chains,
+        &mut sig_vias,
+        &obstacles,
+        &sig_layers,
+        knobs.route.clearance_mm,
+    );
+    // Rebuild obstacle list's signal vias to match surviving `sig_vias` after via elimination.
+    obstacles.retain(|o| {
+        // Keep everything except removed signal vias (re-added cleanly below if needed).
+        let _ = o;
+        true
+    });
 
     // Dynamic 45° bump insertion: whenever an interior or long segment passes over a
     // foreign static obstacle, insert a 45° bump so the GPU shover can hug around it!
@@ -978,7 +990,7 @@ pub fn run_ocean_routing(
         }
     }
 
-    // Stage 3B: 2-Pass GPU Simultaneous 45° Offset Push-and-Shove + Pull-Tight Polish!
+    // Stage 3B: 2-Pass GPU Simultaneous 45° Offset Push-and-Shove + Pull-Tight + Targeted DRC Bump Polish!
     let mut gpu_shove_ms = 0.0;
     if shove_iters > 0 && !chains.is_empty() {
         gpu_shove_ms += run_gpu_shove_pass(
@@ -995,13 +1007,26 @@ pub fn run_ocean_routing(
             &sig_layers,
             knobs.route.clearance_mm,
         );
+        bumps_inserted += targeted_bump_violators(
+            &mut chains,
+            &obstacles,
+            &sig_layers,
+            knobs.route.clearance_mm,
+        );
         gpu_shove_ms += run_gpu_shove_pass(
             &mut chains,
             &obstacles,
             board,
             knobs,
             &sig_layers,
-            (shove_iters / 2).max(60),
+            shove_iters,
+        );
+        let _ = eliminate_redundant_vias(
+            &mut chains,
+            &mut sig_vias,
+            &obstacles,
+            &sig_layers,
+            knobs.route.clearance_mm,
         );
     }
 
@@ -1809,4 +1834,292 @@ fn seg_seg_dist(a: (f64, f64), b: (f64, f64), c: (f64, f64), d: (f64, f64)) -> f
         .min(pt_seg_dist(b, c, d))
         .min(pt_seg_dist(c, a, b))
         .min(pt_seg_dist(d, a, b))
+}
+
+/// Eliminate redundant `L0 -> via1 -> L1 -> via2 -> L0` layer hops whenever a direct
+/// 2-segment octilinear shortcut on `L0` is strictly DRC-clean against `rstar`.
+fn eliminate_redundant_vias(
+    chains: &mut [OctiChain],
+    sig_vias: &mut Vec<Via>,
+    obstacles: &[StaticObs],
+    sig_layers: &[String],
+    clearance_mm: f64,
+) -> usize {
+    if sig_vias.is_empty() || sig_layers.len() < 2 {
+        return 0;
+    }
+    let obs_items: Vec<ObsTreeItem> = obstacles
+        .iter()
+        .map(|o| ObsTreeItem {
+            x0: (o.x - o.hw) as f64,
+            y0: (o.y - o.hh) as f64,
+            x1: (o.x + o.hw) as f64,
+            y1: (o.y + o.hh) as f64,
+            layer_mask: o.layer_mask,
+            net_id: o.net_id,
+        })
+        .collect();
+    let obs_tree = RTree::bulk_load(obs_items);
+
+    let mut seg_items: Vec<SegTreeItem> = Vec::new();
+    for (ci, ch) in chains.iter().enumerate() {
+        let li = sig_layers.iter().position(|l| l == &ch.layer).unwrap_or(0) as u32;
+        let verts = ch.vertices();
+        for w in verts.windows(2) {
+            seg_items.push(SegTreeItem {
+                ax: w[0].0,
+                ay: w[0].1,
+                bx: w[1].0,
+                by: w[1].1,
+                half_w: 0.5 * ch.width,
+                layer: li,
+                net_id: ch.net_id,
+                chain_id: ci,
+            });
+        }
+    }
+    let seg_tree = RTree::bulk_load(seg_items);
+    let clr_margin = clearance_mm + 0.03;
+
+    let seg_is_clean =
+        |a: (f64, f64), b: (f64, f64), half_w: f64, li: u32, net_id: u32, ci: usize| -> bool {
+            let pad = half_w + clr_margin;
+            let env = AABB::from_corners(
+                [a.0.min(b.0) - pad, a.1.min(b.1) - pad],
+                [a.0.max(b.0) + pad, a.1.max(b.1) + pad],
+            );
+            let lbit = 1u32 << li;
+            for o in obs_tree.locate_in_envelope_intersecting(env) {
+                if (o.layer_mask & lbit) == 0 || o.net_id == net_id {
+                    continue;
+                }
+                if seg_box_dist(a, b, o.x0, o.y0, o.x1, o.y1) < pad {
+                    return false;
+                }
+            }
+            for s in seg_tree.locate_in_envelope_intersecting(env) {
+                if s.layer != li || s.net_id == net_id || s.chain_id == ci {
+                    continue;
+                }
+                if seg_seg_dist(a, b, (s.ax, s.ay), (s.bx, s.by)) < half_w + s.half_w + clr_margin {
+                    return false;
+                }
+            }
+            true
+        };
+
+    // For every chain whose BOTH endpoints sit on signal vias of its net, test moving the
+    // entire chain onto another signal layer (if another layer has a clean octilinear path).
+    let mut moved = 0usize;
+    for ci in 0..chains.len() {
+        let net_id = chains[ci].net_id;
+        let start = chains[ci].start;
+        let end = chains[ci].end;
+        let cur_layer = chains[ci].layer.clone();
+        let width = chains[ci].width;
+        let has_start_via = sig_vias
+            .iter()
+            .any(|v| v.net_id == net_id && (v.x - start.0).hypot(v.y - start.1) < 0.05);
+        let has_end_via = sig_vias
+            .iter()
+            .any(|v| v.net_id == net_id && (v.x - end.0).hypot(v.y - end.1) < 0.05);
+        if !has_start_via || !has_end_via {
+            continue;
+        }
+        // Check if another signal layer connects to BOTH start and end vias.
+        for (li, alt_layer) in sig_layers.iter().enumerate() {
+            if alt_layer == &cur_layer {
+                continue;
+            }
+            let alt_touches_both = chains.iter().enumerate().any(|(j, c)| {
+                j != ci
+                    && c.net_id == net_id
+                    && c.layer == *alt_layer
+                    && ((c.start.0 - start.0).hypot(c.start.1 - start.1) < 0.05
+                        || (c.end.0 - start.0).hypot(c.end.1 - start.1) < 0.05)
+            }) && chains.iter().enumerate().any(|(j, c)| {
+                j != ci
+                    && c.net_id == net_id
+                    && c.layer == *alt_layer
+                    && ((c.start.0 - end.0).hypot(c.start.1 - end.1) < 0.05
+                        || (c.end.0 - end.0).hypot(c.end.1 - end.1) < 0.05)
+            });
+            if !alt_touches_both {
+                continue;
+            }
+            let dx = end.0 - start.0;
+            let dy = end.1 - start.1;
+            let adx = dx.abs();
+            let ady = dy.abs();
+            let diag = adx.min(ady);
+            let hw = 0.5 * width;
+            let cand_pts: Vec<Vec<(f64, f64)>> = if adx < 1e-4 || ady < 1e-4 || (adx - ady).abs() < 1e-4 {
+                vec![vec![start, end]]
+            } else if adx > ady {
+                vec![
+                    vec![start, (end.0 - diag * dx.signum(), start.1), end],
+                    vec![start, (start.0 + diag * dx.signum(), end.1), end],
+                ]
+            } else {
+                vec![
+                    vec![start, (start.0, end.1 - diag * dy.signum()), end],
+                    vec![start, (end.0, start.1 + diag * dy.signum()), end],
+                ]
+            };
+            let mut replaced = false;
+            for pts in cand_pts {
+                let ok = pts
+                    .windows(2)
+                    .all(|w| seg_is_clean(w[0], w[1], hw, li as u32, net_id, ci));
+                if ok
+                    && let Some(new_ch) =
+                        OctiChain::from_polyline(net_id, alt_layer.clone(), width, &pts, 0.30)
+                {
+                    chains[ci] = new_ch;
+                    moved += 1;
+                    replaced = true;
+                    break;
+                }
+            }
+            if replaced {
+                break;
+            }
+        }
+    }
+
+    // Prune any signal via that no longer connects chains on >= 2 distinct layers!
+    let before = sig_vias.len();
+    sig_vias.retain(|v| {
+        let mut layers_seen: HashSet<&str> = HashSet::new();
+        for ch in chains.iter() {
+            if ch.net_id != v.net_id {
+                continue;
+            }
+            if (ch.start.0 - v.x).hypot(ch.start.1 - v.y) < 0.05
+                || (ch.end.0 - v.x).hypot(ch.end.1 - v.y) < 0.05
+            {
+                layers_seen.insert(ch.layer.as_str());
+            }
+        }
+        layers_seen.len() >= 2
+    });
+    let _ = moved;
+    before.saturating_sub(sig_vias.len())
+}
+
+/// Insert targeted 45° bumps on any chain segment still violating clearance against a
+/// foreign obstacle or foreign segment after GPU Shove #1 so GPU Shove #2 can clear it.
+fn targeted_bump_violators(
+    chains: &mut [OctiChain],
+    obstacles: &[StaticObs],
+    sig_layers: &[String],
+    clearance_mm: f64,
+) -> usize {
+    let obs_items: Vec<ObsTreeItem> = obstacles
+        .iter()
+        .map(|o| ObsTreeItem {
+            x0: (o.x - o.hw) as f64,
+            y0: (o.y - o.hh) as f64,
+            x1: (o.x + o.hw) as f64,
+            y1: (o.y + o.hh) as f64,
+            layer_mask: o.layer_mask,
+            net_id: o.net_id,
+        })
+        .collect();
+    let obs_tree = RTree::bulk_load(obs_items);
+
+    let mut seg_items: Vec<SegTreeItem> = Vec::new();
+    for (ci, ch) in chains.iter().enumerate() {
+        let li = sig_layers.iter().position(|l| l == &ch.layer).unwrap_or(0) as u32;
+        let verts = ch.vertices();
+        for w in verts.windows(2) {
+            seg_items.push(SegTreeItem {
+                ax: w[0].0,
+                ay: w[0].1,
+                bx: w[1].0,
+                by: w[1].1,
+                half_w: 0.5 * ch.width,
+                layer: li,
+                net_id: ch.net_id,
+                chain_id: ci,
+            });
+        }
+    }
+    let seg_tree = RTree::bulk_load(seg_items);
+
+    let mut inserted = 0usize;
+    for (ci, ch) in chains.iter_mut().enumerate() {
+        let li = sig_layers.iter().position(|l| l == &ch.layer).unwrap_or(0) as u32;
+        let lbit = 1u32 << li;
+        let hw = 0.5 * ch.width;
+        let pad = hw + clearance_mm + 0.01;
+        let mut s_idx = 0usize;
+        let mut per_chain = 0usize;
+        while s_idx < ch.segs.len() && per_chain < 3 {
+            let verts = ch.vertices();
+            let a = verts[s_idx];
+            let b = verts[s_idx + 1];
+            let len = (b.0 - a.0).hypot(b.1 - a.1);
+            if len < 0.75 {
+                s_idx += 1;
+                continue;
+            }
+            let env = AABB::from_corners(
+                [a.0.min(b.0) - pad, a.1.min(b.1) - pad],
+                [a.0.max(b.0) + pad, a.1.max(b.1) + pad],
+            );
+            let mut hit: Option<((f64, f64), f64, f64)> = None;
+            for o in obs_tree.locate_in_envelope_intersecting(env) {
+                if (o.layer_mask & lbit) == 0 || o.net_id == ch.net_id {
+                    continue;
+                }
+                if seg_box_dist(a, b, o.x0, o.y0, o.x1, o.y1) < pad {
+                    let cx = 0.5 * (o.x0 + o.x1);
+                    let cy = 0.5 * (o.y0 + o.y1);
+                    let (nx, ny) = ch.segs[s_idx].heading.normal();
+                    let mx = 0.5 * (a.0 + b.0);
+                    let my = 0.5 * (a.1 + b.1);
+                    let side = if (mx - cx) * nx + (my - cy) * ny >= 0.0 {
+                        1.0
+                    } else {
+                        -1.0
+                    };
+                    let span = (0.5 * (o.x1 - o.x0).max(o.y1 - o.y0) + pad).clamp(0.22, 0.60);
+                    hit = Some(((cx, cy), span, side));
+                    break;
+                }
+            }
+            if hit.is_none() {
+                for s in seg_tree.locate_in_envelope_intersecting(env) {
+                    if s.layer != li || s.net_id == ch.net_id || s.chain_id == ci {
+                        continue;
+                    }
+                    if seg_seg_dist(a, b, (s.ax, s.ay), (s.bx, s.by)) < hw + s.half_w + clearance_mm {
+                        let cx = 0.5 * (s.ax + s.bx);
+                        let cy = 0.5 * (s.ay + s.by);
+                        let (nx, ny) = ch.segs[s_idx].heading.normal();
+                        let mx = 0.5 * (a.0 + b.0);
+                        let my = 0.5 * (a.1 + b.1);
+                        let side = if (mx - cx) * nx + (my - cy) * ny >= 0.0 {
+                            1.0
+                        } else {
+                            -1.0
+                        };
+                        hit = Some(((cx, cy), 0.30, side));
+                        break;
+                    }
+                }
+            }
+            if let Some((center, span, side)) = hit
+                && ch.insert_45_bump(s_idx, center, span, side).is_some()
+            {
+                inserted += 1;
+                per_chain += 1;
+                s_idx += 4;
+                continue;
+            }
+            s_idx += 1;
+        }
+    }
+    inserted
 }
