@@ -25,7 +25,7 @@ struct Cli {
 
 #[derive(Clone, Copy, clap::ValueEnum, PartialEq, Eq)]
 enum Solver {
-    /// Choose negotiated routing for stacks with internal signal layers.
+    /// Prefer negotiated routing on multilayer boards, including power planes.
     Auto,
     /// Negotiate trace and drill clearance across the entire board.
     Negotiated,
@@ -672,8 +672,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     evaluate_board(&board, &knobs).0.hpwl_mm
                 );
             }
-            let negotiated = match solver {
-                Solver::Auto => !gpu_wave && board.copper_layers.iter().any(|l| l.name.starts_with("In") && l.kind == "signal"),
+            let mut negotiated = match solver {
+                Solver::Auto => !gpu_wave && board.copper_layers.iter().any(|l| {
+                    l.name.starts_with("In") && matches!(l.kind.as_str(), "signal" | "power")
+                }),
                 Solver::Classic => false,
                 Solver::Negotiated if gpu_wave => return Err("--gpu-wave requires the classic engine".into()),
                 Solver::Negotiated => true,
@@ -685,7 +687,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 if let Some(distance) = escape_shift_mm {
                     pcbmaxxin_pnr::ocean::negotiated::shift_passives(&mut board, &rules, &knobs, distance)?;
                 }
-                route(&mut board,&rules,rounds).ok_or("unsupported layer stack or grid too large")?
+                match route(&mut board, &rules, rounds) {
+                    Some(summary) => summary,
+                    None if solver == Solver::Auto && escape_shift_mm.is_none() => {
+                        eprintln!("[ocean] no negotiated solution available, using classic");
+                        negotiated = false;
+                        run_ocean_routing(&mut board, &knobs, universes, pitch, shove_iters, gpu_wave)
+                    }
+                    None => return Err("unsupported layer stack or grid too large".into()),
+                }
             } else {
                 if escape_shift_mm.is_some() {return Err("--escape-shift-mm requires negotiated routing".into());}
                 run_ocean_routing(&mut board, &knobs, universes, pitch, shove_iters, gpu_wave)

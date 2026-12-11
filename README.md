@@ -19,8 +19,8 @@ cargo build --release --features pcbmaxxin-cli/gpu
 
 Ocean strips existing tracks and vias. Use a separate output path. The default `--solver auto` selects one of two engines:
 
-- `negotiated` for boards with internal signal layers. CPU search reserves wires on their own layers and through drills across the stack. Nets compete for space during search. Each round charges more for cells with repeated conflicts. The final pass only accepts uncontested paths. `--rounds` sets the search limit, default 160. `--pitch` is an upper bound on the fine grid, not a promise of that exact spacing.
-- `classic` otherwise, or with `--gpu-wave`. Rayon evaluates coarse routes, and CUDA handles shove when available. `--universes` and `--shove-iters` apply here. This engine can remove a route to eliminate a short.
+- `negotiated` for boards with internal signal or power layers. CPU search reserves wires on their own layers and through drills across the stack. Nets compete for space during search. Each round charges more for cells with repeated conflicts. The final pass only accepts uncontested paths. `--rounds` sets the search limit, default 160. `--pitch` is an upper bound on the fine grid, not a promise of that exact spacing.
+- `classic` otherwise, or with `--gpu-wave`. In auto mode, Ocean also falls back to classic when the negotiated grid cannot produce a solution and no placement shift was requested. An incomplete route is still a solution, not a reason to switch engines. Rayon evaluates coarse routes, and CUDA handles shove when available. `--universes` and `--shove-iters` apply here. This engine can remove a route to eliminate a short.
 
 The negotiated engine selects a single width and through-via geometry for the board. It can reuse the smallest dimensions seen on input, bounded by project fabrication limits. It does not copy input routes. Supply `--knobs` to choose dimensions explicitly. Review net classes, current capacity, via construction, return paths, timing and differential pairs separately. A passing DRC is not a fabrication or signal integrity review.
 
