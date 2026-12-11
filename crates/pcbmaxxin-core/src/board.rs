@@ -68,6 +68,8 @@ pub struct Pad {
     pub heatsink: bool,
     #[serde(default)]
     pub mask_margin: f64,
+    #[serde(default)]
+    pub clearance: f64,
     /// Conservative local obstacle extents, separate from a custom pad's
     /// conductive anchor. Never infer contact from a polygon bounding box.
     #[serde(default)]
@@ -304,6 +306,7 @@ impl Board {
                             },
                             heatsink: p.property.as_deref() == Some("pad_prop_heatsink"),
                             mask_margin: p.solder_mask_margin.unwrap_or_default(),
+                            clearance: p.clearance.unwrap_or_default(),
                             polygon_half_size: custom.get(&(index, pad_idx)).copied().unwrap_or_default(),
                             rot_deg: pad_rot,
                             net_id,
@@ -425,6 +428,33 @@ impl Board {
             appended_segments: Vec::new(),
             appended_vias: Vec::new(),
         })
+    }
+
+    /// Unnetted copper artwork, in the current placement. These polygons
+    /// must repel tracks and vias but can never connect terminals.
+    pub fn copper_graphics(&self) -> Vec<(String, Rect)> {
+        let Some(Node::List {items, ..}) = self.doc.cst().nodes.first() else { return vec![]; };
+        let mut result = Vec::new();
+        for (fp, nodes) in self.footprints.iter().zip(children(items, "footprint")) {
+            let (sin,cos) = fp.rot_deg.to_radians().sin_cos();
+            for poly in children(nodes, "fp_poly") {
+                let Some(layer) = children(poly, "layer").next().and_then(|n| n.get(1)).and_then(atom_str)
+                    .filter(|l| l.ends_with(".Cu")) else { continue };
+                let half = children(poly, "stroke").flat_map(|s| children(s,"width"))
+                    .chain(children(poly,"width")).next().and_then(|w| w.get(1))
+                    .and_then(atom_str).and_then(|s| s.parse::<f64>().ok()).unwrap_or_default()*0.5;
+                let mut bounds=Rect{x0:f64::INFINITY, y0:f64::INFINITY, x1:f64::NEG_INFINITY, y1:f64::NEG_INFINITY};
+                for (u,v) in children(poly,"pts").flatten().filter_map(node_xy) {
+                    let (x,y)=(fp.x+u*cos+v*sin,fp.y-u*sin+v*cos);
+                    bounds.x0=bounds.x0.min(x-half);
+                    bounds.x1=bounds.x1.max(x+half);
+                    bounds.y0=bounds.y0.min(y-half);
+                    bounds.y1=bounds.y1.max(y+half);
+                }
+                if bounds.x0.is_finite() {result.push((layer.to_owned(),bounds));}
+            }
+        }
+        result
     }
 
     /// Read individual copper islands, not the zone outline. These polygons are

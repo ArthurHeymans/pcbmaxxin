@@ -130,8 +130,13 @@ impl Grid {
                 let w = 2. * (cos.abs() * half_x + sin.abs() * half_y);
                 let h = 2. * (sin.abs() * half_x + cos.abs() * half_y);
                 let r = pad.corner_radius;
-                let margin = via.max(radius + pitch * std::f64::consts::SQRT_2)
-                    + clr.max(rules.hole_clearance);
+                let gap = if pad.thru_hole && pad.net_id == 0 {
+                    clr.max(rules.hole_clearance)
+                } else {
+                    clr
+                }
+                .max(pad.clearance);
+                let margin = via.max(radius + pitch * std::f64::consts::SQRT_2) + gap;
                 let layers = if pad.thru_hole {
                     bit_all
                 } else if fp.side == Side::Front {
@@ -148,11 +153,6 @@ impl Grid {
                         let a = ((cos * dx - sin * dy).abs() - half_x + r).max(0.);
                         let b = ((sin * dx + cos * dy).abs() - half_y + r).max(0.);
                         let dist = a.hypot(b) - r;
-                        let gap = if pad.thru_hole && pad.net_id == 0 {
-                            clr.max(rules.hole_clearance)
-                        } else {
-                            clr
-                        };
                         if dist < radius + gap - 1e-7 {
                             for layer in 0..grid.layers.len() {
                                 if layers & (1 << layer) != 0 {
@@ -202,6 +202,27 @@ impl Grid {
                     },
                 );
             }
+        }
+        for (layer, rect) in board.copper_graphics() {
+            let index = grid.layers.iter().position(|l| *l == layer);
+            let margin = via + clr;
+            grid.visit(
+                rect.center(),
+                (rect.width() * 0.5 + margin, rect.height() * 0.5 + margin),
+                |id, (x, y)| {
+                    let dx = (rect.x0 - x).max(x - rect.x1).max(0.);
+                    let dy = (rect.y0 - y).max(y - rect.y1).max(0.);
+                    let d = dx.hypot(dy);
+                    if d < margin {
+                        cells[id + holes].block(0);
+                    }
+                    if let Some(li) = index
+                        && d < (radius + clr).hypot(pitch * std::f64::consts::FRAC_1_SQRT_2)
+                    {
+                        cells[id + area * li].block(0);
+                    }
+                },
+            );
         }
         for ko in &board.keepouts {
             let rect = ko.rect;

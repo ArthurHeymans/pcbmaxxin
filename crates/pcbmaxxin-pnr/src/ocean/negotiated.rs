@@ -3,11 +3,11 @@
 //! Temporary overlap is allowed during search, never during legalization.
 mod grid;
 mod search;
-use super::{Board, Knobs, OceanSummary, TrackSegment, Via};
+use super::{Board, Circuit, Knobs, OceanSummary, Pin2Pin, TrackSegment, Via};
 use grid::Grid;
 use pcbmaxxin_core::Side;
 use search::{Mode, Search};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::time::Instant;
 
 type Point = (f64, f64);
@@ -162,6 +162,7 @@ impl Rules {
 
 #[derive(Clone, Copy)]
 struct Pin {
+    center: Point,
     cell: usize,
     mask: u32,
 }
@@ -178,6 +179,7 @@ struct Job {
 }
 #[derive(Default, Clone)]
 struct Path {
+    task: usize,
     nodes: Vec<usize>,
     drills: Vec<usize>,
 }
@@ -192,7 +194,14 @@ impl Path {
         rules: &Rules,
         tracks: &mut Vec<TrackSegment>,
         vias: &mut Vec<Via>,
+        edges: &mut HashSet<(usize, usize)>,
     ) {
+        // Multiple branches may converge on a via. Emit each piece of
+        // copper only once, including partial overlap in reverse direction.
+        let mut fresh = |i: usize| {
+            let (a, b) = (self.nodes[i], self.nodes[i + 1]);
+            edges.insert((a.min(b), a.max(b)))
+        };
         for &id in &self.drills {
             let (x, y) = grid.xy(id);
             vias.push(Via {
@@ -206,7 +215,7 @@ impl Path {
         let mut i = 0;
         while i + 1 < self.nodes.len() {
             let layer = self.nodes[i] / grid.area;
-            if self.nodes[i + 1] / grid.area != layer {
+            if self.nodes[i + 1] / grid.area != layer || !fresh(i) {
                 i += 1;
                 continue;
             }
@@ -214,6 +223,7 @@ impl Path {
             let mut j = i + 1;
             while j + 1 < self.nodes.len()
                 && self.nodes[j + 1] as isize - self.nodes[j] as isize == delta
+                && fresh(j)
             {
                 j += 1;
             }
@@ -311,8 +321,11 @@ fn requests(grid: &Grid, board: &Board, rules: &Rules) -> Vec<Net> {
                 }
             }
             let pins = groups.entry(pad.net_id).or_default();
-            if !pins.iter().any(|p| p.cell == cell && p.mask & mask != 0) {
-                pins.push(Pin { cell, mask });
+            if !pins
+                .iter()
+                .any(|p| p.center == center && p.mask & mask != 0)
+            {
+                pins.push(Pin { center, cell, mask });
             }
         }
     }
@@ -393,11 +406,12 @@ struct Solver<'a> {
 impl Solver<'_> {
     fn propose(&mut self, net: &Net, mode: Mode, reverse: bool) -> NetRoute {
         let mut paths = Vec::new();
-        for task in &net.tasks {
-            if let Some(path) = self
+        for (index, task) in net.tasks.iter().enumerate() {
+            if let Some(mut path) = self
                 .search
                 .route(&self.grid, self.board, self.rules, task, mode, reverse)
             {
+                path.task = index;
                 self.search.reserve(&self.grid, &path, true);
                 paths.push(path);
             }
@@ -512,11 +526,11 @@ pub fn route(board: &mut Board, rules: &Rules, rounds: usize) -> Option<OceanSum
     let mut tracks = vec![];
     let mut vias = vec![];
     let mut total = 0;
-    let mut routed = 0;
+    let mut goals = Vec::new();
     let mut power_vias = 0;
     for net in &nets {
         total += net.tasks.len();
-        routed += net.route.paths.len();
+        let mut edges = HashSet::new();
         if net.tasks.len() != net.route.paths.len() {
             eprintln!(
                 "[negotiate] incomplete {}: {}/{}",
@@ -529,9 +543,61 @@ pub fn route(board: &mut Board, rules: &Rules, rounds: usize) -> Option<OceanSum
             if matches!(net.tasks[0].goal, Goal::Plane) {
                 power_vias += path.drills.len();
             }
-            path.emit(net.id, &solver.grid, rules, &mut tracks, &mut vias);
+            path.emit(
+                net.id,
+                &solver.grid,
+                rules,
+                &mut tracks,
+                &mut vias,
+                &mut edges,
+            );
+        }
+        for (i, job) in net.tasks.iter().enumerate() {
+            let (dst_xy, dst_layers) = match job.goal {
+                Goal::Pin(other) => (other.center, other.mask),
+                Goal::Plane => {
+                    let Some(end) = net
+                        .route
+                        .paths
+                        .iter()
+                        .find(|p| p.task == i)
+                        .and_then(|p| p.nodes.last())
+                    else {
+                        continue;
+                    };
+                    // A planned anchor must actually have a via. Query the
+                    // opposite face so a same-side track alone cannot pass.
+                    let last = 1 << (solver.grid.layers.len() - 1);
+                    (
+                        solver.grid.xy(*end),
+                        if *end / solver.grid.area == 0 {
+                            last
+                        } else {
+                            1
+                        },
+                    )
+                }
+            };
+            goals.push(Pin2Pin {
+                net_id: net.id,
+                net_name: String::new(),
+                src_xy: job.start.center,
+                src_layers: job.start.mask,
+                dst_xy,
+                dst_layers,
+                hpwl: 0.,
+            });
         }
     }
+    let circuit = Circuit::new(
+        board,
+        &solver.grid.layers,
+        &goals,
+        &Default::default(),
+        &[],
+        &[],
+    );
+    let routed = goals.len() - circuit.measure(&tracks, &vias).failed;
     let total_segments = tracks.len();
     let signal_vias = vias.len() - power_vias;
     board.strip_routes();
