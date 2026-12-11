@@ -804,10 +804,20 @@ extern "C" __global__ void relax_seg_push_shove(
             push_out_aabb(sx, sy, obs_x[o], obs_y[o], obs_hw[o], obs_hh[o], obs_req, sdx, sdy);
         }
         if (sdx != 0.0f || sdy != 0.0f) {
-            float wa = (1.0f - t) * 0.5f;
-            float wb = t * 0.5f;
-            if (v_pinned[a1] == 0u) { atomicAdd(&acc_dx[a1], sdx * wa); atomicAdd(&acc_dy[a1], sdy * wa); }
-            if (v_pinned[b1] == 0u) { atomicAdd(&acc_dx[b1], sdx * wb); atomicAdd(&acc_dy[b1], sdy * wb); }
+            bool pa = (v_pinned[a1] != 0u);
+            bool pb = (v_pinned[b1] != 0u);
+            if (!pa && !pb) {
+                atomicAdd(&acc_dx[a1], sdx * (1.0f - t) * 0.6f);
+                atomicAdd(&acc_dy[a1], sdy * (1.0f - t) * 0.6f);
+                atomicAdd(&acc_dx[b1], sdx * t * 0.6f);
+                atomicAdd(&acc_dy[b1], sdy * t * 0.6f);
+            } else if (!pa && pb) {
+                atomicAdd(&acc_dx[a1], sdx * 0.9f);
+                atomicAdd(&acc_dy[a1], sdy * 0.9f);
+            } else if (pa && !pb) {
+                atomicAdd(&acc_dx[b1], sdx * 0.9f);
+                atomicAdd(&acc_dy[b1], sdy * 0.9f);
+            }
         }
     }
 
@@ -1261,11 +1271,11 @@ extern "C" __global__ void relax_apply_step(
         let ns_u32 = num_segs as u32;
         let no_u32 = num_obs as u32;
 
-        let trace_req = 0.5 * problem.trace_width + problem.clearance + 0.03;
+        let trace_req = 0.5 * problem.trace_width + problem.clearance + 0.045;
         let via_req = 0.5 * problem.via_diameter + problem.clearance + 0.06;
         let via_via_req = problem.via_diameter + problem.clearance + 0.16;
-        let via_seg_req = 0.5 * problem.via_diameter + 0.5 * problem.trace_width + problem.clearance + 0.05;
-        let seg_req = problem.trace_width + problem.clearance + 0.04;
+        let via_seg_req = 0.5 * problem.via_diameter + 0.5 * problem.trace_width + problem.clearance + 0.06;
+        let seg_req = problem.trace_width + problem.clearance + 0.045;
         let grid_pad = seg_req + 0.25;
 
         let vert_cfg = LaunchConfig {

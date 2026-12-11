@@ -253,6 +253,8 @@ fn run_trace_relaxation_inner(
             v_via_pair[b as usize] = a;
             via_vert_idx.push(Some(a));
         } else if let Some(&a) = matching.first() {
+            // Single-endpoint stitching via: self-pair so GPU treats it as a full through-hole via.
+            v_via_pair[a as usize] = a;
             via_vert_idx.push(Some(a));
         } else {
             via_vert_idx.push(None);
