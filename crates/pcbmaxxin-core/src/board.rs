@@ -322,6 +322,21 @@ impl Board {
             })
             .collect();
 
+        // The AST exposes only numeric segment and via nets. KiCad 10 stores
+        // quoted names (including names that look like numbers) instead.
+        let mut route_nets = |kind: &str| {
+            let Some(Node::List { items, .. }) = doc.cst().nodes.first() else {
+                return Vec::new();
+            };
+            children(items, kind).map(|object| {
+                match children(object, "net").next().and_then(|n| n.get(1)) {
+                    Some(Node::Atom { atom: Atom::Quoted(name), .. }) => Some(intern_net(name)),
+                    _ => None,
+                }
+            }).collect::<Vec<_>>()
+        };
+        let segment_nets = route_nets("segment");
+        let via_nets = route_nets("via");
         let net_name_by_id: HashMap<u32, String> =
             nets.iter().map(|n| (n.id, n.name.clone())).collect();
         let (zone_layers_by_net, pours) =
@@ -331,7 +346,8 @@ impl Board {
         let segments: Vec<TrackSegment> = ast
             .segments
             .iter()
-            .filter_map(|s| {
+            .enumerate()
+            .filter_map(|(i, s)| {
                 let [x0, y0] = s.start?;
                 let [x1, y1] = s.end?;
                 Some(TrackSegment {
@@ -341,7 +357,7 @@ impl Board {
                     y1,
                     width: s.width.unwrap_or(0.15),
                     layer: s.layer.clone().unwrap_or_else(|| "F.Cu".into()),
-                    net_id: s.net.unwrap_or(0) as u32,
+                    net_id: segment_nets.get(i).copied().flatten().unwrap_or(s.net.unwrap_or(0) as u32),
                 })
             })
             .collect();
@@ -349,14 +365,15 @@ impl Board {
         let vias: Vec<Via> = ast
             .vias
             .iter()
-            .filter_map(|v| {
+            .enumerate()
+            .filter_map(|(i, v)| {
                 let [x, y] = v.at?;
                 Some(Via {
                     x,
                     y,
                     size: v.size.unwrap_or(0.5),
                     drill: v.drill.unwrap_or(0.25),
-                    net_id: v.net.unwrap_or(0) as u32,
+                    net_id: via_nets.get(i).copied().flatten().unwrap_or(v.net.unwrap_or(0) as u32),
                 })
             })
             .collect();
@@ -533,7 +550,7 @@ impl Board {
 }
 
 fn format_mm(v: f64) -> String {
-    let rounded = (v * 10_000.0).round() / 10_000.0;
+    let rounded = (v * 1_000_000.0).round() / 1_000_000.0;
     if rounded.abs() < 1e-9 {
         "0".into()
     } else {
