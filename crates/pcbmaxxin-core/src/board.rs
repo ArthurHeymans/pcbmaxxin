@@ -641,12 +641,20 @@ impl Board {
             edits.push((insert_pos, insert_pos, inserted));
         }
 
-        // Apply edits in descending byte order so offsets remain valid.
-        edits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-        let mut out = raw.to_owned();
+        // All spans refer to the original document. Copy each untouched
+        // range once instead of moving the board tail for every old trace.
+        edits.sort_by_key(|&(start, end, _)| (start, end));
+        let mut out = String::with_capacity(raw.len());
+        let mut cursor = 0;
         for (start, end, repl) in edits {
-            out.replace_range(start..end, &repl);
+            if start < cursor {
+                return Err(CoreError::Board("overlapping KiCad edits".into()));
+            }
+            out.push_str(&raw[cursor..start]);
+            out.push_str(&repl);
+            cursor = end;
         }
+        out.push_str(&raw[cursor..]);
 
         std::fs::write(path, out)?;
         Ok(())
