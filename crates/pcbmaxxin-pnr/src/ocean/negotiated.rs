@@ -302,6 +302,7 @@ impl NetRoute {
 struct Net {
     id: u32,
     tasks: Vec<Job>,
+    trapped: Vec<bool>,
     route: NetRoute,
     contested: usize,
 }
@@ -421,8 +422,27 @@ fn requests(grid: &Grid, board: &Board, rules: &Rules) -> Vec<Net> {
             }
         }
         if !tasks.is_empty() {
+            let isolated = |pin: Pin, other: Pin| {
+                pin.mask.is_power_of_two()
+                    && escape::trapped(
+                        grid,
+                        net,
+                        pin.mask.trailing_zeros() as usize,
+                        pin.cell,
+                        (pin.mask & other.mask != 0).then_some(other.cell),
+                        512,
+                    )
+            };
+            let trapped = tasks
+                .iter()
+                .map(|job| match job.goal {
+                    Goal::Pin(other) => isolated(job.start, other) || isolated(other, job.start),
+                    Goal::Plane => false,
+                })
+                .collect();
             nets.push(Net {
                 id: net,
+                trapped,
                 tasks,
                 route: NetRoute::default(),
                 contested: usize::MAX,
@@ -444,6 +464,9 @@ impl Solver<'_> {
     fn propose(&mut self, net: &Net, mode: Mode, reverse: bool) -> NetRoute {
         let mut paths = Vec::new();
         for (index, task) in net.tasks.iter().enumerate() {
+            if net.trapped[index] {
+                continue;
+            }
             if let Some(mut path) = self
                 .search
                 .route(&self.grid, self.board, self.rules, task, mode, reverse)

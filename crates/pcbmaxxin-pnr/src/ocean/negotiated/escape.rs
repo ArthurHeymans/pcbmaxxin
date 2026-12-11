@@ -4,7 +4,17 @@ use super::{Grid, Rules};
 use pcbmaxxin_core::{Board, Knobs, Side};
 use std::collections::{BTreeMap, BTreeSet};
 
-fn trapped(grid: &Grid, net: u32, layer: usize, start: usize) -> bool {
+// A closed pocket without a drill site can only connect to a pin in
+// the same pocket. Ignore all dynamic demand: a negative result must
+// hold after arbitrary rip-up. A budget exit proves nothing.
+pub(super) fn trapped(
+    grid: &Grid,
+    net: u32,
+    layer: usize,
+    start: usize,
+    target: Option<usize>,
+    budget: usize,
+) -> bool {
     let mut seen = BTreeSet::new();
     let mut work = vec![start];
     let access = |owner: u32| owner == 0 || owner == net;
@@ -12,7 +22,8 @@ fn trapped(grid: &Grid, net: u32, layer: usize, start: usize) -> bool {
         if !seen.insert(pos) {
             continue;
         }
-        if seen.len() > 20_000 || access(grid.cells[grid.holes + pos].owner) {
+        if seen.len() > budget || Some(pos) == target || access(grid.cells[grid.holes + pos].owner)
+        {
             return false;
         }
         let id = pos + layer * grid.area;
@@ -68,7 +79,7 @@ fn blocked(board: &Board, grid: &Grid) -> BTreeMap<(usize, usize), (i8, i8)> {
             } else {
                 continue;
             };
-            if trapped(grid, pad.net_id, layer, grid.at((x, y))) {
+            if trapped(grid, pad.net_id, layer, grid.at((x, y)), None, 20_000) {
                 result.insert((fp.index, pi), dir);
             }
         }
