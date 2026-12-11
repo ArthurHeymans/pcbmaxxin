@@ -1171,28 +1171,39 @@ pub fn run_ocean_routing(
             let _ = added;
         }
 
-        // Final post-rescue clearance polish on the RTX 3090!
-        ripup_clearance_violators(
-            &mut chains,
-            &mut sig_vias,
-            &obstacles,
-            board,
-            knobs,
-            &sig_layers,
-            all_layers_mask,
-        );
-        sync_via_obstacles(&mut obstacles, &sig_vias);
-        if shove_iters > 0 {
-            gpu_shove_ms += run_gpu_shove_pass(
+        // Final 2-pass post-rescue clearance polish on the RTX 3090!
+        for _polish in 0..2 {
+            ripup_clearance_violators(
                 &mut chains,
+                &mut sig_vias,
                 &obstacles,
                 board,
                 knobs,
                 &sig_layers,
-                140,
+                all_layers_mask,
             );
+            sync_via_obstacles(&mut obstacles, &sig_vias);
+            if shove_iters > 0 {
+                gpu_shove_ms += run_gpu_shove_pass(
+                    &mut chains,
+                    &obstacles,
+                    board,
+                    knobs,
+                    &sig_layers,
+                    160,
+                );
+            }
+            prune_hard_shorts(&mut chains, &mut sig_vias, &obstacles, &sig_layers, &raw_pad_pts);
+            sync_via_obstacles(&mut obstacles, &sig_vias);
         }
-        prune_hard_shorts(&mut chains, &mut sig_vias, &obstacles, &sig_layers, &raw_pad_pts);
+        let _ = eliminate_redundant_vias(
+            &mut chains,
+            &mut sig_vias,
+            &obstacles,
+            &sig_layers,
+            &raw_pad_pts,
+            knobs.route.clearance_mm,
+        );
         sync_via_obstacles(&mut obstacles, &sig_vias);
     }
 
@@ -2733,9 +2744,14 @@ fn eliminate_redundant_vias(
             true
         };
 
-    // For every chain whose BOTH endpoints sit on signal vias of its net, test moving the
-    // entire chain onto another signal layer (if another layer has a clean octilinear path).
+    // For every chain whose BOTH endpoints can switch layers (either signal via OR thru-hole pad!),
+    // test moving the entire chain onto another signal layer to eliminate redundant vias!
     let mut moved = 0usize;
+    let is_th_pad = |nid: u32, pt: (f64, f64)| -> bool {
+        raw_pad_pts
+            .iter()
+            .any(|&(pnid, px, py, pmask)| pnid == nid && pmask.count_ones() >= 2 && (px - pt.0).hypot(py - pt.1) < 0.15)
+    };
     for ci in 0..chains.len() {
         let net_id = chains[ci].net_id;
         let start = chains[ci].start;
@@ -2744,32 +2760,37 @@ fn eliminate_redundant_vias(
         let width = chains[ci].width;
         let has_start_via = sig_vias
             .iter()
-            .any(|v| v.net_id == net_id && (v.x - start.0).hypot(v.y - start.1) < 0.05);
+            .any(|v| v.net_id == net_id && (v.x - start.0).hypot(v.y - start.1) < 0.08);
         let has_end_via = sig_vias
             .iter()
-            .any(|v| v.net_id == net_id && (v.x - end.0).hypot(v.y - end.1) < 0.05);
-        if !has_start_via || !has_end_via {
+            .any(|v| v.net_id == net_id && (v.x - end.0).hypot(v.y - end.1) < 0.08);
+        let start_th = is_th_pad(net_id, start);
+        let end_th = is_th_pad(net_id, end);
+        if !(has_start_via || start_th) || !(has_end_via || end_th) || (!has_start_via && !has_end_via) {
             continue;
         }
-        // Check if another signal layer connects to BOTH start and end vias.
+        // Check if another signal layer connects to every via endpoint of this chain.
         for (li, alt_layer) in sig_layers.iter().enumerate() {
             if alt_layer == &cur_layer {
                 continue;
             }
-            let alt_touches_both = chains.iter().enumerate().any(|(j, c)| {
-                j != ci
-                    && c.net_id == net_id
-                    && c.layer == *alt_layer
-                    && ((c.start.0 - start.0).hypot(c.start.1 - start.1) < 0.05
-                        || (c.end.0 - start.0).hypot(c.end.1 - start.1) < 0.05)
-            }) && chains.iter().enumerate().any(|(j, c)| {
-                j != ci
-                    && c.net_id == net_id
-                    && c.layer == *alt_layer
-                    && ((c.start.0 - end.0).hypot(c.start.1 - end.1) < 0.05
-                        || (c.end.0 - end.0).hypot(c.end.1 - end.1) < 0.05)
-            });
-            if !alt_touches_both {
+            let start_ok = !has_start_via
+                || chains.iter().enumerate().any(|(j, c)| {
+                    j != ci
+                        && c.net_id == net_id
+                        && c.layer == *alt_layer
+                        && ((c.start.0 - start.0).hypot(c.start.1 - start.1) < 0.08
+                            || (c.end.0 - start.0).hypot(c.end.1 - start.1) < 0.08)
+                });
+            let end_ok = !has_end_via
+                || chains.iter().enumerate().any(|(j, c)| {
+                    j != ci
+                        && c.net_id == net_id
+                        && c.layer == *alt_layer
+                        && ((c.start.0 - end.0).hypot(c.start.1 - end.1) < 0.08
+                            || (c.end.0 - end.0).hypot(c.end.1 - end.1) < 0.08)
+                });
+            if !start_ok || !end_ok {
                 continue;
             }
             let dx = end.0 - start.0;
@@ -3436,6 +3457,66 @@ fn rescue_unconnected_conns(
     if missing_owned.is_empty() {
         return 0;
     }
+
+    // Rip-up-the-blocker on ultra-fine Tier 2 (`0.125 mm`): temporarily rip up the 1-2 closest
+    // blocking chains within `1.8 mm` of each trapped endpoint so boxed-in U8/U5 pins route FIRST,
+    // and the ripped-up blockers negotiate cleanly around them!
+    let mut ripped_chains: Vec<OctiChain> = Vec::new();
+    if f_pitch <= 0.15 {
+        let mut to_rip: HashSet<usize> = HashSet::new();
+        for m in &missing_owned {
+            for &(px, py, lmask) in &[(m.src_xy.0, m.src_xy.1, m.src_layers), (m.dst_xy.0, m.dst_xy.1, m.dst_layers)] {
+                let mut candidates: Vec<(f64, usize)> = Vec::new();
+                for (ci, ch) in chains.iter().enumerate() {
+                    if ch.net_id == m.net_id || to_rip.contains(&ci) {
+                        continue;
+                    }
+                    let li = sig_layers.iter().position(|l| l == &ch.layer).unwrap_or(0);
+                    if (lmask & (1u32 << li)) == 0 {
+                        continue;
+                    }
+                    let d = ch
+                        .vertices()
+                        .windows(2)
+                        .map(|w| pt_seg_dist((px, py), w[0], w[1]))
+                        .fold(f64::INFINITY, f64::min);
+                    if d < 1.6 {
+                        candidates.push((d, ci));
+                    }
+                }
+                candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+                for &(_, ci) in candidates.iter().take(2) {
+                    to_rip.insert(ci);
+                }
+            }
+        }
+        if !to_rip.is_empty() {
+            let mut kept: Vec<OctiChain> = Vec::with_capacity(chains.len());
+            for (ci, ch) in chains.drain(..).enumerate() {
+                if to_rip.contains(&ci) {
+                    let li = sig_layers.iter().position(|l| l == &ch.layer).unwrap_or(0);
+                    let m = 1u32 << li;
+                    let d = (ch.end.0 - ch.start.0).hypot(ch.end.1 - ch.start.1);
+                    if d > 0.05 {
+                        missing_owned.push(Pin2Pin {
+                            net_id: ch.net_id,
+                            net_name: format!("rip_{}", ch.net_id),
+                            src_xy: ch.start,
+                            dst_xy: ch.end,
+                            src_layers: m,
+                            dst_layers: m,
+                            hpwl: d,
+                        });
+                    }
+                    ripped_chains.push(ch);
+                } else {
+                    kept.push(ch);
+                }
+            }
+            *chains = kept;
+        }
+    }
+    let _ = &ripped_chains;
 
     let x0 = board.outline.x0;
     let y0 = board.outline.y0;
