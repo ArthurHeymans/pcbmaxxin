@@ -1639,14 +1639,15 @@ pub fn run_ocean_routing(
         .collect();
     let mut final_vias: Vec<Via> = locked_vias;
     let mut dedup_sig_vias: Vec<Via> = Vec::with_capacity(sig_vias.len());
-    // Pre-collect per-net copper touchpoints with their layer mask so we never emit a dangling signal via!
-    let mut seg_pts_by_net: HashMap<u32, Vec<(f64, f64, u32)>> = HashMap::new();
+    // Pre-collect per-net copper segments with their layer mask (checks full segment interior for T-junctions!)
+    // so we never drop a valid T-junction via AND never emit a dangling signal via.
+    let mut segs_by_net: HashMap<u32, Vec<(f64, f64, f64, f64, u32)>> = HashMap::new();
     for s in &final_segs {
         if let Some(li) = layer_idx_of(&s.layer) {
-            let m = 1u32 << li;
-            let entry = seg_pts_by_net.entry(s.net_id).or_default();
-            entry.push((s.x0, s.y0, m));
-            entry.push((s.x1, s.y1, m));
+            segs_by_net
+                .entry(s.net_id)
+                .or_default()
+                .push((s.x0, s.y0, s.x1, s.y1, 1u32 << li));
         }
     }
     for v in sig_vias.into_iter().chain(fanout_sig_vias.into_iter().filter(|fv| {
@@ -1656,9 +1657,10 @@ pub fn run_ocean_routing(
                 .any(|&(nid, x, y)| nid == fv.net_id && (x - fv.x).hypot(y - fv.y) < 0.08)
     })) {
         let mut lmask = 0u32;
-        if let Some(pts) = seg_pts_by_net.get(&v.net_id) {
-            for &(px, py, m) in pts {
-                if (px - v.x).hypot(py - v.y) < 0.5 * v.size + 0.08 {
+        if let Some(segs) = segs_by_net.get(&v.net_id) {
+            let touch_r = 0.5 * v.size + 0.08;
+            for &(x0, y0, x1, y1, m) in segs {
+                if seg_box_dist((x0, y0), (x1, y1), v.x, v.y, v.x, v.y) < touch_r {
                     lmask |= m;
                 }
             }
@@ -3413,28 +3415,9 @@ fn eliminate_redundant_vias(
         }
     }
 
-    // Prune any signal via that no longer connects copper (chains OR same-net pads) on >= 2 distinct layers!
+    // Prune any signal via that no longer connects copper (chains, T-junctions, OR same-net pads) on >= 2 distinct layers!
     let before = sig_vias.len();
-    sig_vias.retain(|v| {
-        let mut layer_mask: u32 = 0;
-        for ch in chains.iter() {
-            if ch.net_id != v.net_id {
-                continue;
-            }
-            if ((ch.start.0 - v.x).hypot(ch.start.1 - v.y) < 0.08
-                || (ch.end.0 - v.x).hypot(ch.end.1 - v.y) < 0.08)
-                && let Some(li) = sig_layers.iter().position(|l| l == &ch.layer)
-            {
-                layer_mask |= 1u32 << li;
-            }
-        }
-        for &(nid, px, py, pmask) in raw_pad_pts {
-            if nid == v.net_id && (px - v.x).hypot(py - v.y) < 0.25 {
-                layer_mask |= pmask;
-            }
-        }
-        layer_mask.count_ones() >= 2
-    });
+    sig_vias.retain(|v| via_connected_layer_mask(v, chains, sig_layers, raw_pad_pts).count_ones() >= 2);
     let _ = moved;
     before.saturating_sub(sig_vias.len())
 }
@@ -3444,6 +3427,38 @@ fn eliminate_redundant_vias(
 /// layer around obstacles using exact `rstar` clearance verification. Each successful single-layer
 /// detour eliminates 1–2 signal vias with zero DRC risk!
 #[allow(clippy::too_many_arguments)]
+fn via_connected_layer_mask(
+    v: &Via,
+    chains: &[OctiChain],
+    sig_layers: &[String],
+    raw_pad_pts: &[(u32, f64, f64, u32)],
+) -> u32 {
+    let mut layer_mask: u32 = 0;
+    let touch_r = 0.5 * v.size + 0.05;
+    for ch in chains.iter() {
+        if ch.net_id != v.net_id {
+            continue;
+        }
+        let touches = (ch.start.0 - v.x).hypot(ch.start.1 - v.y) < 0.08
+            || (ch.end.0 - v.x).hypot(ch.end.1 - v.y) < 0.08
+            || ch
+                .vertices()
+                .windows(2)
+                .any(|w| seg_box_dist(w[0], w[1], v.x, v.y, v.x, v.y) < touch_r);
+        if touches
+            && let Some(li) = sig_layers.iter().position(|l| l == &ch.layer)
+        {
+            layer_mask |= 1u32 << li;
+        }
+    }
+    for &(nid, px, py, pmask) in raw_pad_pts {
+        if nid == v.net_id && (px - v.x).hypot(py - v.y) < 0.25 {
+            layer_mask |= pmask;
+        }
+    }
+    layer_mask
+}
+
 fn eliminate_vias_single_layer_astar(
     chains: &mut [OctiChain],
     sig_vias: &mut Vec<Via>,
@@ -3782,26 +3797,7 @@ fn eliminate_vias_single_layer_astar(
 
     // Prune any signal via that no longer connects copper on >= 2 distinct layers!
     let before = sig_vias.len();
-    sig_vias.retain(|v| {
-        let mut layer_mask: u32 = 0;
-        for ch in chains.iter() {
-            if ch.net_id != v.net_id {
-                continue;
-            }
-            if ((ch.start.0 - v.x).hypot(ch.start.1 - v.y) < 0.08
-                || (ch.end.0 - v.x).hypot(ch.end.1 - v.y) < 0.08)
-                && let Some(li) = sig_layers.iter().position(|l| l == &ch.layer)
-            {
-                layer_mask |= 1u32 << li;
-            }
-        }
-        for &(nid, px, py, pmask) in raw_pad_pts {
-            if nid == v.net_id && (px - v.x).hypot(py - v.y) < 0.25 {
-                layer_mask |= pmask;
-            }
-        }
-        layer_mask.count_ones() >= 2
-    });
+    sig_vias.retain(|v| via_connected_layer_mask(v, chains, sig_layers, raw_pad_pts).count_ones() >= 2);
     before.saturating_sub(sig_vias.len())
 }
 
@@ -3925,24 +3921,7 @@ fn prune_hard_shorts(
     loop {
         let mut dead_vias: Vec<(u32, f64, f64)> = Vec::new();
         sig_vias.retain(|v| {
-            let mut layer_mask: u32 = 0;
-            for ch in chains.iter() {
-                if ch.net_id != v.net_id {
-                    continue;
-                }
-                if ((ch.start.0 - v.x).hypot(ch.start.1 - v.y) < 0.08
-                    || (ch.end.0 - v.x).hypot(ch.end.1 - v.y) < 0.08)
-                    && let Some(li) = sig_layers.iter().position(|l| l == &ch.layer)
-                {
-                    layer_mask |= 1u32 << li;
-                }
-            }
-            for &(nid, px, py, pmask) in raw_pad_pts {
-                if nid == v.net_id && (px - v.x).hypot(py - v.y) < 0.25 {
-                    layer_mask |= pmask;
-                }
-            }
-            let alive = layer_mask.count_ones() >= 2;
+            let alive = via_connected_layer_mask(v, chains, sig_layers, raw_pad_pts).count_ones() >= 2;
             if !alive {
                 dead_vias.push((v.net_id, v.x, v.y));
             }
