@@ -87,13 +87,19 @@ def run(args, name):
             cmd += ['--passes', '12']
         else:
             raise ValueError(engine)
+        # Only the router runs in this interval. In particular, do not
+        # charge the independent KiCad refill to the routing CPU time.
+        cpu = os.times()
         start = time.monotonic()
         with (folder/(engine+'.log')).open('w') as log:
             subprocess.run(cmd, check=True, stdout=log, stderr=subprocess.STDOUT, cwd=folder,
                            env=dict(os.environ, TMPDIR=str(folder)), timeout=args.timeout)
         elapsed = time.monotonic() - start
+        end = os.times()
+        cpu_seconds = end.children_user + end.children_system - cpu.children_user - cpu.children_system
         report, _ = drc(out, baseline)
-        result[engine] = dict(report, seconds=round(elapsed, 2))
+        result[engine] = dict(report, seconds=round(elapsed, 2), cpu_seconds=round(cpu_seconds, 2),
+                              sha256=hashlib.sha256(out.read_bytes()).hexdigest())
         if engine == 'ocean' and args.repair_planes and (
             report['unconnected'] or report['new_errors']['starved_thermal']
         ):
@@ -103,7 +109,8 @@ def run(args, name):
                                check=True, stdout=log, stderr=subprocess.STDOUT, cwd=folder,
                                env=dict(os.environ, TMPDIR=str(folder)), timeout=args.timeout)
             final, _ = drc(repaired, baseline)
-            result['repaired'] = dict(final, seconds=round(time.monotonic() - start, 2))
+            result['repaired'] = dict(final, seconds=round(time.monotonic() - start, 2),
+                                      sha256=hashlib.sha256(repaired.read_bytes()).hexdigest())
     print(json.dumps(result, sort_keys=True), flush=True)
     (folder/'results.json').write_text(json.dumps(result, indent=2, sort_keys=True)+'\n')
     if 'ocean' in result:
