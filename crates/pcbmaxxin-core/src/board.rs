@@ -128,6 +128,14 @@ pub struct Via {
     pub net_id: u32,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KeepoutZone {
+    pub rect: Rect,
+    pub layers: Vec<String>,
+    pub no_tracks: bool,
+    pub no_vias: bool,
+}
+
 /// Extracted PCB IR backed by a lossless `kiutils_kicad::PcbDocument`.
 #[derive(Debug, Clone)]
 pub struct Board {
@@ -138,6 +146,8 @@ pub struct Board {
     pub net_name_by_id: HashMap<u32, String>,
     /// Copper zone pour layers per net ID (non-keepout zones).
     pub zone_layers_by_net: HashMap<u32, Vec<String>>,
+    /// Board-level and footprint-level keepout zones (world coordinates).
+    pub keepouts: Vec<KeepoutZone>,
     pub footprints: Vec<Footprint>,
     pub segments: Vec<TrackSegment>,
     pub vias: Vec<Via>,
@@ -282,6 +292,7 @@ impl Board {
             nets.iter().map(|n| (n.id, n.name.clone())).collect();
         let zone_layers_by_net =
             extract_zone_layers_from_cst(doc.cst().nodes.first(), &net_id_by_name);
+        let keepouts = extract_keepouts_from_cst(doc.cst().nodes.first(), &footprints);
 
         let segments: Vec<TrackSegment> = ast
             .segments
@@ -327,6 +338,7 @@ impl Board {
             nets,
             net_name_by_id,
             zone_layers_by_net,
+            keepouts,
             footprints,
             segments,
             vias,
@@ -560,6 +572,131 @@ fn extract_courtyards_from_cst(root: Option<&Node>) -> Vec<Option<(f64, f64)>> {
             (max_x > 1e-3 && max_y > 1e-3).then_some((max_x, max_y))
         })
         .collect()
+}
+
+fn parse_keepout_zone(node: &Node, fp: Option<&Footprint>) -> Option<KeepoutZone> {
+    let Node::List { items: z_items, .. } = node else {
+        return None;
+    };
+    let ko_node = z_items.iter().find(|c| list_head(c) == Some("keepout"))?;
+    let Node::List { items: ko_items, .. } = ko_node else {
+        return None;
+    };
+    let mut no_tracks = false;
+    let mut no_vias = false;
+    for item in ko_items {
+        if let Node::List { items: sub, .. } = item {
+            let val = sub.get(1).and_then(atom_str);
+            match list_head(item) {
+                Some("tracks") if val == Some("not_allowed") => no_tracks = true,
+                Some("vias") if val == Some("not_allowed") => no_vias = true,
+                _ => {}
+            }
+        }
+    }
+    if !no_tracks && !no_vias {
+        return None;
+    }
+
+    let mut layers = Vec::new();
+    for c in z_items {
+        match list_head(c) {
+            Some("layer") => {
+                if let Node::List { items: li, .. } = c
+                    && let Some(l) = li.get(1).and_then(atom_str)
+                {
+                    layers.push(l.to_owned());
+                }
+            }
+            Some("layers") => {
+                if let Node::List { items: li, .. } = c {
+                    for l in li.iter().skip(1).filter_map(atom_str) {
+                        layers.push(l.to_owned());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut x0 = f64::INFINITY;
+    let mut y0 = f64::INFINITY;
+    let mut x1 = f64::NEG_INFINITY;
+    let mut y1 = f64::NEG_INFINITY;
+    for c in z_items {
+        if list_head(c) != Some("polygon") {
+            continue;
+        }
+        let Node::List { items: p_items, .. } = c else {
+            continue;
+        };
+        for sub in p_items {
+            if list_head(sub) != Some("pts") {
+                continue;
+            }
+            let Node::List { items: pts, .. } = sub else {
+                continue;
+            };
+            for pt in pts {
+                if list_head(pt) == Some("xy")
+                    && let Some((lx, ly)) = node_xy(pt)
+                {
+                    let (wx, wy) = if let Some(f) = fp {
+                        let rad = f.rot_deg.to_radians();
+                        let c_r = rad.cos();
+                        let s_r = rad.sin();
+                        (f.x + lx * c_r + ly * s_r, f.y - lx * s_r + ly * c_r)
+                    } else {
+                        (lx, ly)
+                    };
+                    x0 = x0.min(wx);
+                    y0 = y0.min(wy);
+                    x1 = x1.max(wx);
+                    y1 = y1.max(wy);
+                }
+            }
+        }
+    }
+
+    (x0.is_finite() && x1 > x0 && y1 > y0).then_some(KeepoutZone {
+        rect: Rect { x0, y0, x1, y1 },
+        layers,
+        no_tracks,
+        no_vias,
+    })
+}
+
+fn extract_keepouts_from_cst(root: Option<&Node>, footprints: &[Footprint]) -> Vec<KeepoutZone> {
+    let mut out = Vec::new();
+    let Some(Node::List { items, .. }) = root else {
+        return out;
+    };
+    let mut fp_idx = 0usize;
+    for node in items {
+        match list_head(node) {
+            Some("zone") => {
+                if let Some(ko) = parse_keepout_zone(node, None) {
+                    out.push(ko);
+                }
+            }
+            Some("footprint") => {
+                if let Some(fp) = footprints.get(fp_idx)
+                    && let Node::List { items: children, .. } = node
+                {
+                    for child in children {
+                        if list_head(child) == Some("zone")
+                            && let Some(ko) = parse_keepout_zone(child, Some(fp))
+                        {
+                            out.push(ko);
+                        }
+                    }
+                }
+                fp_idx += 1;
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 fn extract_zone_layers_from_cst(

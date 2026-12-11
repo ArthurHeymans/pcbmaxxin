@@ -109,6 +109,33 @@ fn run_trace_relaxation_inner(
         }
     }
 
+    // Also treat board/footprint track/via keepout zones as static SDF obstacles.
+    for ko in &board.keepouts {
+        if !ko.no_tracks && !ko.no_vias {
+            continue;
+        }
+        let mut mask = 0u32;
+        if ko.layers.is_empty() || ko.layers.iter().any(|l| l == "*.Cu") {
+            mask = all_layers_mask;
+        } else {
+            for l in &ko.layers {
+                if let Some(&li) = layer_idx_by_name.get(l.as_str()) {
+                    mask |= 1u32 << (li & 31);
+                }
+            }
+        }
+        if mask == 0 {
+            continue;
+        }
+        let (cx, cy) = ko.rect.center();
+        obs_x.push(cx as f32);
+        obs_y.push(cy as f32);
+        obs_hw.push((0.5 * ko.rect.width()) as f32);
+        obs_hh.push((0.5 * ko.rect.height()) as f32);
+        obs_layer_mask.push(mask);
+        obs_net.push(u32::MAX);
+    }
+
     // Subdivide long segments (~0.8 mm max length) so traces can flex around obstacles.
     let max_sub_len = 0.85f64;
     let mut sub_segs: Vec<TrackSegment> = Vec::with_capacity(segments_in * 2);
@@ -410,6 +437,14 @@ fn run_trace_relaxation_inner(
         0
     };
     let crossings_after = count_crossings(&new_segs);
+
+    // Deduplicate vias within 0.05 mm before saving.
+    let mut seen_vias: std::collections::HashSet<(i32, i32)> = std::collections::HashSet::new();
+    new_vias.retain(|v| {
+        let qx = (v.x * 20.0).round() as i32;
+        let qy = (v.y * 20.0).round() as i32;
+        seen_vias.insert((qx, qy))
+    });
 
     let segments_out = new_segs.len();
     let vias_count = new_vias.len();
