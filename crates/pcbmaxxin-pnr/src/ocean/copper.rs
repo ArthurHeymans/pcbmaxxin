@@ -142,15 +142,96 @@ pub(super) struct Circuit<'a> {
     names: &'a HashMap<u32, String>,
     escapes: &'a [TrackSegment],
     dogbones: &'a [Via],
+    clearance: f64,
 }
 
 pub(super) struct State {
     roots: Vec<usize>,
     sites: BTreeMap<usize, Vec<Terminal>>,
     pub(super) failed: usize,
+    conflicts: BTreeMap<(u32, u32), f64>,
+}
+
+/// Snapshot across a batch of edits. If even one old terminal group splits,
+/// restore the tracks and the vias together. Temporary shorts are resolved
+/// separately, before the next checkpoint.
+pub(super) struct Checkpoint {
+    state: State,
+    chains: Vec<OctiChain>,
+    vias: Vec<Via>,
+}
+
+impl Checkpoint {
+    pub(super) fn finish(
+        self,
+        circuit: &Circuit<'_>,
+        chains: &mut Vec<OctiChain>,
+        vias: &mut Vec<Via>,
+    ) -> bool {
+        // Roll back affected nets, then recheck: restoring old geometry can
+        // collide with an otherwise valid edit on a neighbouring net.
+        let mut restored = std::collections::BTreeSet::new();
+        loop {
+            let next = circuit.snapshot(chains, vias);
+            let mut reject = std::collections::BTreeSet::new();
+            let mut roots = HashMap::new();
+            for ((&before, &after), pin) in
+                self.state.roots.iter().zip(&next.roots).zip(&circuit.pins)
+            {
+                if *roots.entry(before).or_insert(after) != after {
+                    reject.insert(pin.net);
+                }
+            }
+            for (&pair, &gap) in &next.conflicts {
+                if self
+                    .state
+                    .conflicts
+                    .get(&pair)
+                    .is_none_or(|&prior| gap < prior - 0.000001)
+                {
+                    reject.extend([pair.0, pair.1]);
+                }
+            }
+            if reject.is_empty() {
+                return true;
+            }
+            reject.retain(|net| restored.insert(*net));
+            if reject.is_empty() || restored.len() >= circuit.pins.len() {
+                *chains = self.chains;
+                *vias = self.vias;
+                return false;
+            }
+            chains.retain(|ch| !reject.contains(&ch.net_id));
+            vias.retain(|v| !reject.contains(&v.net_id));
+            chains.extend(
+                self.chains
+                    .iter()
+                    .filter(|ch| reject.contains(&ch.net_id))
+                    .cloned(),
+            );
+            vias.extend(
+                self.vias
+                    .iter()
+                    .filter(|v| reject.contains(&v.net_id))
+                    .cloned(),
+            );
+        }
+    }
 }
 
 impl State {
+    pub(super) fn conflicting_nets(&self) -> std::collections::BTreeSet<u32> {
+        self.conflicts.keys().flat_map(|&(a, b)| [a, b]).collect()
+    }
+
+    pub(super) fn no_new_conflicts(&self, old: &Self) -> bool {
+        self.conflicts.iter().all(|(pair, gap)| {
+            old.conflicts
+                .get(pair)
+                .is_some_and(|prior| *gap >= *prior - 0.000001)
+        })
+    }
+
     /// A net-count comparison alone misses exchanging one open for another.
     pub(super) fn preserves(&self, old: &Self) -> bool {
         let mut map = HashMap::new();
@@ -198,6 +279,7 @@ impl<'a> Circuit<'a> {
             names: &board.net_name_by_id,
             escapes,
             dogbones,
+            clearance: 0.0,
         };
         for fp in &board.footprints {
             let mask = this.mask(if fp.side == Side::Front {
@@ -206,9 +288,6 @@ impl<'a> Circuit<'a> {
                 "B.Cu"
             });
             for pad in &fp.pads {
-                if pad.net_id == 0 {
-                    continue;
-                }
                 let a = fp.pad_world_pos(pad);
                 let (sin, cos) = pad.rot_deg.to_radians().sin_cos();
                 let r = pad.corner_radius;
@@ -228,6 +307,16 @@ impl<'a> Circuit<'a> {
             }
         }
         this
+    }
+    pub(super) fn set_clearance(&mut self, clearance: f64) {
+        self.clearance = clearance;
+    }
+    pub(super) fn checkpoint(&self, chains: &[OctiChain], vias: &[Via]) -> Checkpoint {
+        Checkpoint {
+            state: self.snapshot(chains, vias),
+            chains: chains.to_vec(),
+            vias: vias.to_vec(),
+        }
     }
     fn mask(&self, layer: &str) -> u32 {
         self.layers
@@ -298,10 +387,62 @@ impl<'a> Circuit<'a> {
                 .cloned(),
         );
     }
+    /// Do not infer a via contact from coincident endpoints. An interior
+    /// T-junction counts, as does overlap with the actual pad edge.
+    pub(super) fn via_layers(&self, via: &Via, tracks: &[TrackSegment]) -> u32 {
+        let disk = self.via(via);
+        self.fixed
+            .iter()
+            .copied()
+            .chain(
+                tracks
+                    .iter()
+                    .filter(|s| s.net_id == via.net_id)
+                    .map(|s| self.segment(s)),
+            )
+            .filter(|b| b.net == disk.net && disk.gap(*b) <= 0.0000005)
+            .fold(0, |mask, b| mask | b.layers)
+    }
+
+    pub(super) fn clashes(&self, s: &TrackSegment, vias: &[Via]) -> bool {
+        let track = self.segment(s);
+        self.fixed
+            .iter()
+            .copied()
+            .chain(vias.iter().map(|v| self.via(v)))
+            .any(|b| {
+                b.net != track.net
+                    && b.layers & track.layers != 0
+                    && b.gap(track) < self.clearance - 0.000001
+            })
+    }
+
+    pub(super) fn clean_vias(&self, tracks: &[TrackSegment], vias: &mut Vec<Via>) {
+        let old = self.measure(tracks, vias);
+        let mut kept = Vec::<Via>::new();
+        for v in vias.iter() {
+            let disk = self.via(v);
+            let redundant = self.fixed.iter().any(|b| {
+                b.net == disk.net
+                    && b.layers == self.all()
+                    && b.distance(disk.a, disk.a) <= b.radius
+            }) || kept.iter().any(|other| {
+                other.net_id == v.net_id && (other.x - v.x).hypot(other.y - v.y) < 0.08
+            });
+            if !redundant && self.via_layers(v, tracks).count_ones() >= 2 {
+                kept.push(v.clone());
+            }
+        }
+        if kept.len() != vias.len() && self.measure(tracks, &kept).preserves(&old) {
+            *vias = kept;
+        }
+    }
+
     pub(super) fn measure(&self, tracks: &[TrackSegment], vias: &[Via]) -> State {
         let mut groups = Components::default();
         let mut tree = RTree::<Entry>::new();
         let mut sites = Vec::new();
+        let mut conflicts = BTreeMap::new();
         for body in self
             .fixed
             .iter()
@@ -310,12 +451,23 @@ impl<'a> Circuit<'a> {
             .chain(vias.iter().map(|v| self.via(v)))
         {
             let i = groups.add();
-            for &Entry(j, other) in tree.locate_in_envelope_intersecting(body.bounds(0.0000005)) {
-                if body.net == other.net
-                    && body.layers & other.layers != 0
-                    && body.gap(other) <= 0.0000005
-                {
-                    groups.join(i, j);
+            for &Entry(j, other) in
+                tree.locate_in_envelope_intersecting(body.bounds(self.clearance + 0.0000005))
+            {
+                if body.layers & other.layers == 0 {
+                    continue;
+                }
+                if body.net == other.net {
+                    if body.net != 0 && body.gap(other) <= 0.0000005 {
+                        groups.join(i, j);
+                    }
+                } else if i >= self.fixed.len() {
+                    let gap = body.gap(other);
+                    if gap < self.clearance - 0.000001 {
+                        let key = (body.net.min(other.net), body.net.max(other.net));
+                        let prior = conflicts.entry(key).or_insert(gap);
+                        *prior = prior.min(gap);
+                    }
                 }
             }
             for p in [body.a, body.b] {
@@ -356,6 +508,7 @@ impl<'a> Circuit<'a> {
         State {
             roots,
             failed,
+            conflicts,
             sites: by_root,
         }
     }
@@ -438,9 +591,47 @@ mod tests {
         assert_eq!(first.failed, 1);
         assert_eq!(second.failed, 1);
         assert!(!second.preserves(&first));
-        let closed = circuit.measure(&board.segments, &[a, b]);
+        let mut vias = vec![a, b];
+        let closed = circuit.measure(&board.segments, &vias);
         assert_eq!(closed.failed, 0);
         assert!(closed.preserves(&first));
         assert!(!open.preserves(&closed));
+
+        let mut tracks: Vec<_> = board
+            .segments
+            .iter()
+            .map(|s| {
+                OctiChain::from_polyline(
+                    net,
+                    s.layer.clone(),
+                    s.width,
+                    &[(s.x0, s.y0), (s.x1, s.y1)],
+                    0.,
+                )
+                .unwrap()
+            })
+            .collect();
+        let checkpoint = circuit.checkpoint(&tracks, &vias);
+        vias.clear();
+        checkpoint.finish(&circuit, &mut tracks, &mut vias);
+        assert_eq!(circuit.snapshot(&tracks, &vias).failed, 0);
+        assert_eq!(vias.len(), 2);
+
+        // The real R58 repair connects to the middle of the diagonal B.Cu
+        // segment rather than drilling the SMD pad.
+        let mut repaired = board.segments.clone();
+        repaired.push(TrackSegment {
+            x0: 44.25,
+            y0: 22.5,
+            x1: 44.95,
+            y1: 23.2,
+            width: 0.15,
+            layer: "F.Cu".into(),
+            net_id: net,
+        });
+        vias[0] = via(44.25, 22.5);
+        circuit.clean_vias(&repaired, &mut vias);
+        assert_eq!(circuit.measure(&repaired, &vias).failed, 0);
+        assert_eq!(vias.len(), 2);
     }
 }

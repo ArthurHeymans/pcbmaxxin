@@ -18,6 +18,7 @@ use rstar::{AABB, RTree, RTreeObject};
 use serde::Serialize;
 
 mod copper;
+mod detail;
 use copper::{Circuit, Terminal};
 use crate::fanout::run_template_fanout;
 use crate::octilinear::{OctiChain, all_octilinear};
@@ -54,6 +55,14 @@ impl StaticObs {
     fn via(v: &Via, layer_mask: u32) -> Self {
         let radius = (0.5 * v.size) as f32;
         Self { x: v.x as f32, y: v.y as f32, hw: radius, hh: radius, radius, layer_mask, net_id: v.net_id }
+    }
+
+    // A conservative coarse cell leaves room to move an off-grid trace during
+    // embedding. The detailed search uses the rounded outline instead.
+    fn coarse_distance(self, x: f64, y: f64) -> f64 {
+        let dx = ((x - f64::from(self.x)).abs() - f64::from(self.hw)).max(0.0);
+        let dy = ((y - f64::from(self.y)).abs() - f64::from(self.hh)).max(0.0);
+        dx.hypot(dy)
     }
 
     fn distance(self, x: f64, y: f64) -> f64 {
@@ -449,8 +458,14 @@ pub fn run_ocean_routing(
     let mut conns: Vec<Pin2Pin> = Vec::new();
     // Connect each unstitched plane-net SMD pad to its nearest plane anchor (stitched via or TH pad).
     for (net_id, net_name, pos, mask) in unstitched_plane_pads {
-        if let Some(anchors) = plane_anchors.get(&net_id)
-            && let Some(&(ax, ay)) = anchors
+        raw_pad_pts.push((net_id, pos.0, pos.1, mask));
+        let Some(anchors) = plane_anchors.get(&net_id) else {
+            // No via fit inside this split plane. Route all its pads as one
+            // ordinary net instead of silently dropping every terminal.
+            pads_by_net.entry(net_id).or_default().push((pos, mask));
+            continue;
+        };
+        if let Some(&(ax, ay)) = anchors
                 .iter()
                 .min_by(|a, b| {
                     (a.0 - pos.0)
@@ -523,6 +538,7 @@ pub fn run_ocean_routing(
         if use_escape_ports { &fanout_sig_vias } else { &[] },
     );
     circuit.lock(&power_segs, &locked_vias);
+    circuit.set_clearance(knobs.route.clearance_mm);
 
     // Stage 2: Parallel-Universe Coarse 8-Direction Planar PathFinder.
     let t_s2 = Instant::now();
@@ -565,7 +581,7 @@ pub fn run_ocean_routing(
             let cy = y0 + gy as f64 * pitch;
             for gx in gx0..=gx1 {
                 let cx = x0 + gx as f64 * pitch;
-                if obs.distance(cx, cy) >= pad_inflate {
+                if obs.coarse_distance(cx, cy) >= pad_inflate {
                     continue;
                 }
                 for l in 0..nlayers {
@@ -648,7 +664,7 @@ pub fn run_ocean_routing(
             let row = gy * nx;
             for gx in gx0..=gx1 {
                 let cx = x0 + gx as f64 * pitch;
-                if obs.distance(cx, cy) >= via_inflate {
+                if obs.coarse_distance(cx, cy) >= via_inflate {
                     continue;
                 }
                 let cur = via_static_owner[row + gx];
@@ -828,14 +844,14 @@ pub fn run_ocean_routing(
     let mut chains: Vec<OctiChain> = Vec::new();
     let mut sig_vias: Vec<Via> = Vec::new();
     let mut seen_vias: HashSet<(u32, i32, i32)> = HashSet::new();
-    let mut routed_flags = vec![false; conns.len()];
+    let mut coarse_paths = vec![false; conns.len()];
 
     for (ci, path) in best_universe.paths.iter().enumerate() {
         if path.is_empty() {
             continue;
         }
         let conn = &conns[ci];
-        routed_flags[ci] = true;
+        coarse_paths[ci] = true;
         if path.len() == 1 {
             // Same-cell short hop (e.g. QFP escape port to adjacent crystal pad): direct octilinear link.
             let layer_name = sig_layers[path[0].2].clone();
@@ -911,7 +927,7 @@ pub fn run_ocean_routing(
     }
 
     // Stage 2B: Fast fine-pitch (0.20 mm, 0.15 mm neck-down) rescue for dense QFP/QFN connections!
-    let failed_indices: Vec<usize> = (0..conns.len()).filter(|&ci| !routed_flags[ci]).collect();
+    let failed_indices: Vec<usize> = (0..conns.len()).filter(|&ci| !coarse_paths[ci]).collect();
     if !failed_indices.is_empty() && pitch > 0.24 {
         let f_pitch = 0.20f64;
         let rescue_width = knobs.route.trace_width_mm;
@@ -1159,7 +1175,7 @@ pub fn run_ocean_routing(
         };
     sync_via_obstacles(&mut obstacles, &sig_vias);
 
-    // Stage 3A: Octilinear Pull-Tight Shortcut + Redundant-Via Pair Elimination!
+    let before = circuit.checkpoint(&chains, &sig_vias);
     pull_tight_chains(
         &mut chains,
         &obstacles,
@@ -1174,15 +1190,12 @@ pub fn run_ocean_routing(
         &raw_pad_pts,
         knobs.route.clearance_mm,
     );
-    // Rebuild obstacle list's signal vias to match surviving `sig_vias` after via elimination.
-    obstacles.retain(|o| {
-        // Keep everything except removed signal vias (re-added cleanly below if needed).
-        let _ = o;
-        true
-    });
+    before.finish(&circuit, &mut chains, &mut sig_vias);
+    sync_via_obstacles(&mut obstacles, &sig_vias);
 
     // Dynamic 45° bump insertion: whenever an interior or long segment passes over a
     // foreign static obstacle, insert a 45° bump so the GPU shover can hug around it!
+    let before = circuit.checkpoint(&chains, &sig_vias);
     let mut bumps_inserted = 0usize;
     let clr_req = 0.5 * knobs.route.trace_width_mm + knobs.route.clearance_mm;
     for chain in &mut chains {
@@ -1284,12 +1297,17 @@ pub fn run_ocean_routing(
         );
     }
 
-    // Hard 0-short / 0-crossing commit guard: never emit a chain that physically shorts or
-    // crosses another net (prefer unrouted over a short/crossing!).
+    if !before.finish(&circuit, &mut chains, &mut sig_vias) {
+        bumps_inserted = 0;
+    }
+    sync_via_obstacles(&mut obstacles, &sig_vias);
+    // Resolving hard shorts may disconnect nets. The rescue pass must see the new topology.
     prune_hard_shorts(&mut chains, &mut sig_vias, &obstacles, &sig_layers, &raw_pad_pts);
+    sync_via_obstacles(&mut obstacles, &sig_vias);
 
     // Closed-loop rstar clearance polish + 2-cycle Stage 2C True Connected-Component Raw-Pad Rescue!
-    if !chains.is_empty() {
+    if !conns.is_empty() {
+        let before = circuit.checkpoint(&chains, &sig_vias);
         ripup_clearance_violators(
             &mut chains,
             &mut sig_vias,
@@ -1300,6 +1318,7 @@ pub fn run_ocean_routing(
             all_layers_mask,
             false,
         );
+        before.finish(&circuit, &mut chains, &mut sig_vias);
         sync_via_obstacles(&mut obstacles, &sig_vias);
 
         // 2-tier rescue: Tier 1 (0.25mm) rescues long board-spanning nets (USB, SPI, GPIO),
@@ -1318,6 +1337,7 @@ pub fn run_ocean_routing(
                 all_layers_mask,
                 rescue_pitch,
             );
+            let before = circuit.checkpoint(&chains, &sig_vias);
             sync_via_obstacles(&mut obstacles, &sig_vias);
             pull_tight_chains(
                 &mut chains,
@@ -1343,6 +1363,7 @@ pub fn run_ocean_routing(
                 &raw_pad_pts,
                 knobs.route.clearance_mm,
             );
+            before.finish(&circuit, &mut chains, &mut sig_vias);
             sync_via_obstacles(&mut obstacles, &sig_vias);
             prune_hard_shorts(&mut chains, &mut sig_vias, &obstacles, &sig_layers, &raw_pad_pts);
             sync_via_obstacles(&mut obstacles, &sig_vias);
@@ -1352,6 +1373,7 @@ pub fn run_ocean_routing(
         // Final 2-pass post-rescue clearance polish on the RTX 3090!
         let eff_clr = knobs.route.clearance_mm + 0.018;
         for _polish in 0..2 {
+            let before = circuit.checkpoint(&chains, &sig_vias);
             ripup_clearance_violators(
                 &mut chains,
                 &mut sig_vias,
@@ -1373,6 +1395,8 @@ pub fn run_ocean_routing(
                     200,
                 );
             }
+            before.finish(&circuit, &mut chains, &mut sig_vias);
+            sync_via_obstacles(&mut obstacles, &sig_vias);
             prune_hard_shorts(&mut chains, &mut sig_vias, &obstacles, &sig_layers, &raw_pad_pts);
             sync_via_obstacles(&mut obstacles, &sig_vias);
         }
@@ -1394,6 +1418,7 @@ pub fn run_ocean_routing(
             if final_added == 0 {
                 break;
             }
+            let before = circuit.checkpoint(&chains, &sig_vias);
             sync_via_obstacles(&mut obstacles, &sig_vias);
             pull_tight_chains(&mut chains, &obstacles, &sig_layers, eff_clr);
             if shove_iters > 0 {
@@ -1406,10 +1431,11 @@ pub fn run_ocean_routing(
                     200,
                 );
             }
+            before.finish(&circuit, &mut chains, &mut sig_vias);
             prune_hard_shorts(&mut chains, &mut sig_vias, &obstacles, &sig_layers, &raw_pad_pts);
             sync_via_obstacles(&mut obstacles, &sig_vias);
         }
-        // Straighten off-grid pad-snap exits along each SMD pad's exact long axis (fixes 0.195mm U8/U5/J7 clearance!).
+        let before = circuit.checkpoint(&chains, &sig_vias);
         align_pad_exits(&mut chains, board, &obstacles, &sig_layers, eff_clr);
         // Final monotonic same-layer clearance polish + 45-deg bump insertion + 2-pass single-layer A* via minimizer!
         ripup_clearance_violators(
@@ -1448,7 +1474,7 @@ pub fn run_ocean_routing(
                 break;
             }
         }
-        bumps_inserted += insert_clearance_bumps(&mut chains, &obstacles, &sig_layers, eff_clr);
+        let bumps = insert_clearance_bumps(&mut chains, &obstacles, &sig_layers, eff_clr);
         if shove_iters > 0 {
             gpu_shove_ms += run_gpu_shove_pass(
                 &mut chains,
@@ -1459,6 +1485,10 @@ pub fn run_ocean_routing(
                 260,
             );
         }
+        if before.finish(&circuit, &mut chains, &mut sig_vias) {
+            bumps_inserted += bumps;
+        }
+        sync_via_obstacles(&mut obstacles, &sig_vias);
         prune_hard_shorts(&mut chains, &mut sig_vias, &obstacles, &sig_layers, &raw_pad_pts);
         sync_via_obstacles(&mut obstacles, &sig_vias);
         // Reconnect any chain pruned by `prune_hard_shorts` at 0.125mm, then run atomic 1-2 blocker rescue!
@@ -1497,10 +1527,11 @@ pub fn run_ocean_routing(
                 &pad_extents,
             );
             micro_rescued += r;
+            sync_via_obstacles(&mut obstacles, &sig_vias);
             if r < 2 {
                 break;
             }
-            sync_via_obstacles(&mut obstacles, &sig_vias);
+            let before = circuit.checkpoint(&chains, &sig_vias);
             if shove_iters > 0 {
                 gpu_shove_ms += run_gpu_shove_pass(
                     &mut chains,
@@ -1511,9 +1542,11 @@ pub fn run_ocean_routing(
                     200,
                 );
             }
+            before.finish(&circuit, &mut chains, &mut sig_vias);
             prune_hard_shorts(&mut chains, &mut sig_vias, &obstacles, &sig_layers, &raw_pad_pts);
             sync_via_obstacles(&mut obstacles, &sig_vias);
         }
+        let before = circuit.checkpoint(&chains, &sig_vias);
         if post_added > 0 || micro_rescued > 0 {
             let _ = eliminate_vias_single_layer_astar(
                 &mut chains,
@@ -1546,7 +1579,10 @@ pub fn run_ocean_routing(
                 160,
             );
         }
+        before.finish(&circuit, &mut chains, &mut sig_vias);
+        sync_via_obstacles(&mut obstacles, &sig_vias);
         for _mc in 0..2 {
+            let before = circuit.checkpoint(&chains, &sig_vias);
             zero_clearance_nudge(&mut chains, &obstacles, &sig_layers, eff_clr);
             let fixed = micro_zero_clearance(
                 &mut chains,
@@ -1559,18 +1595,30 @@ pub fn run_ocean_routing(
                 &pad_extents,
                 eff_clr,
             );
+            let committed = before.finish(&circuit, &mut chains, &mut sig_vias);
             sync_via_obstacles(&mut obstacles, &sig_vias);
-            if fixed == 0 {
+            if !committed || fixed == 0 {
                 break;
             }
         }
+        let before = circuit.checkpoint(&chains, &sig_vias);
         zero_clearance_nudge(&mut chains, &obstacles, &sig_layers, eff_clr);
         align_pad_exits(&mut chains, board, &obstacles, &sig_layers, eff_clr);
+        before.finish(&circuit, &mut chains, &mut sig_vias);
         prune_hard_shorts(&mut chains, &mut sig_vias, &obstacles, &sig_layers, &raw_pad_pts);
         sync_via_obstacles(&mut obstacles, &sig_vias);
     }
 
-    // Emit final copper: locked power fanout + ONLY connected axial escape stubs/dogbone vias + 100%-octilinear signal chains + vias.
+    detail::Detail {
+        circuit: &circuit,
+        board,
+        knobs,
+        layers: &sig_layers[..nlayers],
+        fixed: &obstacles[..base_obs_len],
+    }.finish(&mut chains, &mut sig_vias);
+    sync_via_obstacles(&mut obstacles, &sig_vias);
+
+    // Emit the same escape copper used for connectivity checks.
     let mut final_segs = power_segs;
     let mut sig_segs = Vec::new();
     for ch in &chains {
@@ -1580,67 +1628,10 @@ pub fn run_ocean_routing(
     let octi_ok = all_octilinear(&sig_segs, 0.05);
     final_segs.extend(sig_segs);
 
-    // Only deduplicate exact co-located vias (< 0.10 mm) AND drop any signal via landing on a
-    // same-net through-hole pad (a PTH pad already connects all layers; placing a via on it causes hole_to_hole!).
-    let pth_pads: Vec<(u32, f64, f64, f64)> = board
-        .footprints
-        .iter()
-        .flat_map(|fp| {
-            fp.pads.iter().filter(|p| p.thru_hole).map(|p| {
-                let (px, py) = fp.pad_world_pos(p);
-                let d = p.size_x.max(p.size_y);
-                (p.net_id, px, py, d)
-            })
-        })
-        .collect();
-    let mut final_vias: Vec<Via> = locked_vias;
-    let mut dedup_sig_vias: Vec<Via> = Vec::with_capacity(sig_vias.len());
-    // Pre-collect per-net copper segments with their layer mask (checks full segment interior for T-junctions!)
-    // so we never drop a valid T-junction via AND never emit a dangling signal via.
-    type NetSeg = (f64, f64, f64, f64, u32);
-    let mut segs_by_net: HashMap<u32, Vec<NetSeg>> = HashMap::new();
-    for s in &final_segs {
-        if let Some(li) = layer_idx_of(&s.layer) {
-            segs_by_net
-                .entry(s.net_id)
-                .or_default()
-                .push((s.x0, s.y0, s.x1, s.y1, 1u32 << li));
-        }
-    }
-    for v in sig_vias {
-        let mut lmask = 0u32;
-        if let Some(segs) = segs_by_net.get(&v.net_id) {
-            let touch_r = 0.5 * v.size + 0.08;
-            for &(x0, y0, x1, y1, m) in segs {
-                if seg_box_dist((x0, y0), (x1, y1), v.x, v.y, v.x, v.y) < touch_r {
-                    lmask |= m;
-                }
-            }
-        }
-        for &(nid, px, py, pm) in &raw_pad_pts {
-            if nid == v.net_id && (px - v.x).hypot(py - v.y) < 0.5 * v.size + 0.08 {
-                lmask |= pm;
-            }
-        }
-        if lmask.count_ones() < 2 {
-            continue;
-        }
-        let on_same_net_pth = pth_pads.iter().any(|&(nid, px, py, psize)| {
-            nid == v.net_id && (px - v.x).hypot(py - v.y) < (0.5 * psize - 0.02).max(0.10)
-        });
-        if on_same_net_pth {
-            continue;
-        }
-        let dup = final_vias
-            .iter()
-            .chain(dedup_sig_vias.iter())
-            .any(|e| (e.x - v.x).hypot(e.y - v.y) < 0.08);
-        if !dup {
-            dedup_sig_vias.push(v);
-        }
-    }
-    let signal_vias = dedup_sig_vias.len();
-    final_vias.extend(dedup_sig_vias);
+    circuit.clean_vias(&final_segs, &mut sig_vias);
+    let signal_vias = sig_vias.len();
+    let mut final_vias = locked_vias;
+    final_vias.extend(sig_vias);
 
     // 4-layer GND return-path stitching: if the board has BOTH an outer-layer GND pour (`F.Cu`)
     // AND an internal GND plane (`In1.Cu`/`In2.Cu`), place safe open-space GND stitching vias
@@ -1689,7 +1680,12 @@ pub fn run_ocean_routing(
                 let via_ok = final_vias
                     .iter()
                     .all(|v| (v.x - x).hypot(v.y - y) >= 2.50);
-                if inside_ok && edge_ok && obs_ok && seg_ok && via_ok {
+                let reaches_plane = board.pours.get(&gnd_net).is_some_and(|pours| {
+                    let radius = knobs.route.via_diameter_mm * 0.5;
+                    pours.iter().any(|z| z.layer == "F.Cu" && z.contains_disk(x, y, radius))
+                        && pours.iter().any(|z| z.layer.starts_with("In") && z.contains_disk(x, y, radius))
+                });
+                if inside_ok && edge_ok && obs_ok && seg_ok && via_ok && reaches_plane {
                     final_vias.push(Via {
                         x,
                         y,
@@ -1707,7 +1703,11 @@ pub fn run_ocean_routing(
     let power_vias = power_vias + stitch_pwr_vias;
 
     let total_segments = final_segs.len();
-    let failed_connections = circuit.measure(&final_segs, &final_vias).failed;
+    let emitted = circuit.measure(&final_segs, &final_vias);
+    let failed_connections = emitted.failed;
+    for task in circuit.missing(&emitted) {
+        eprintln!("[ocean] explicit copper gap: {} {:?} (mask {:#x}) to {:?} (mask {:#x})", task.net_name, task.src_xy, task.src_layers, task.dst_xy, task.dst_layers);
+    }
     let routed_connections = conns.len() - failed_connections;
     board.append_routes(final_segs, final_vias);
 
@@ -5218,15 +5218,15 @@ fn local_micro_astar(
     seg_r_mm: f64,
     allow_vias: bool,
     margin_mm: f64,
+    pitch: f64,
 ) -> Option<(Vec<OctiChain>, Vec<Via>)> {
-    let pitch = 0.0625f64;
     let bx0 = (src_xy.0.min(dst_xy.0) - margin_mm).max(board.outline.x0 + 0.55);
     let by0 = (src_xy.1.min(dst_xy.1) - margin_mm).max(board.outline.y0 + 0.55);
     let bx1 = (src_xy.0.max(dst_xy.0) + margin_mm).min(board.outline.x1 - 0.55);
     let by1 = (src_xy.1.max(dst_xy.1) + margin_mm).min(board.outline.y1 - 0.55);
     let nx = ((bx1 - bx0) / pitch).ceil() as usize + 1;
     let ny = ((by1 - by0) / pitch).ceil() as usize + 1;
-    if nx < 4 || ny < 4 || nx * ny > 350_000 {
+    if nx < 4 || ny < 4 || nx.saturating_mul(ny) > 2_000_000 {
         return None;
     }
     let nlayers = sig_layers.len().min(8);
@@ -5244,9 +5244,9 @@ fn local_micro_astar(
     let mut via_blocked = vec![!allow_vias; n2d];
 
     // 1. Static obstacles (exact cell-center rounded-box).
-    let via_inf = 0.5 * knobs.route.via_diameter_mm + knobs.route.clearance_mm + 0.04;
+    let via_inf = 0.5 * knobs.route.via_diameter_mm + knobs.route.clearance_mm + 0.001;
     for obs in obstacles {
-        if obs.net_id == net_id {
+        if obs.net_id == net_id && !allow_vias {
             continue;
         }
         let ox = obs.x as f64;
@@ -5265,22 +5265,9 @@ fn local_micro_astar(
         let gy1 = (((oy + ry - by0) / pitch).ceil() as isize).clamp(0, (ny - 1) as isize) as usize;
         for gy in gy0..=gy1 {
             let cy = by0 + gy as f64 * pitch;
-            let ddy = ((cy - oy).abs() - ohh).max(0.0);
             for gx in gx0..=gx1 {
                 let cx = bx0 + gx as f64 * pitch;
-                let ddx = ((cx - ox).abs() - ohw).max(0.0);
-                // Relax pad inflation slightly within 0.85mm of start/end pads so fine-pitch QFP/QFN/BGA
-                // pads can exit cleanly along their centerline.
-                let near_term = (cx - src_xy.0).hypot(cy - src_xy.1) < 0.85
-                    || (cx - dst_xy.0).hypot(cy - dst_xy.1) < 0.85;
-                let clr_mode_thresh = 0.5 * knobs.route.trace_width_mm + 0.90 * knobs.route.clearance_mm;
-                let near_cap = if pad_inf >= clr_mode_thresh {
-                    pad_inf.min(0.275)
-                } else {
-                    0.5 * knobs.route.trace_width_mm + 0.675 * knobs.route.clearance_mm
-                };
-                let cur_pad_inf = if near_term { pad_inf.min(near_cap) } else { pad_inf };
-                if ddx.hypot(ddy) < cur_pad_inf {
+                if obs.net_id != net_id && obs.distance(cx, cy) < pad_inf {
                     for l in 0..nlayers {
                         if (obs.layer_mask & (1u32 << l)) != 0 {
                             blocked[l * n2d + gy * nx + gx] = true;
@@ -5298,11 +5285,11 @@ fn local_micro_astar(
             let vgy1 = (((oy + vry - by0) / pitch).ceil() as isize).clamp(0, (ny - 1) as isize) as usize;
             for gy in vgy0..=vgy1 {
                 let cy = by0 + gy as f64 * pitch;
-                let ddy = ((cy - oy).abs() - ohh).max(0.0);
                 for gx in vgx0..=vgx1 {
                     let cx = bx0 + gx as f64 * pitch;
-                    let ddx = ((cx - ox).abs() - ohw).max(0.0);
-                    if ddx.hypot(ddy) < via_inf {
+                    // Do not assume the fabrication process supports via-in-pad.
+                    let via_margin = if obs.net_id == net_id { 0.5 * knobs.route.via_diameter_mm } else { via_inf };
+                    if obs.distance(cx, cy) < via_margin {
                         via_blocked[gy * nx + gx] = true;
                     }
                 }
@@ -5336,7 +5323,7 @@ fn local_micro_astar(
     }
 
     // 2. Foreign chains (exact Euclidean distance to segment).
-    let via_seg_r = 0.5 * knobs.route.via_diameter_mm + 0.5 * knobs.route.trace_width_mm + knobs.route.clearance_mm + 0.02;
+    let via_seg_r = via_inf + 0.5 * knobs.route.trace_width_mm;
     let max_sr = if allow_vias { via_seg_r.max(seg_r_mm) } else { seg_r_mm };
     for (ci, ch) in chains.iter().enumerate() {
         if Some(ci) == skip_chain || ch.net_id == net_id {
@@ -5376,8 +5363,8 @@ fn local_micro_astar(
     }
 
     // 3. Foreign signal vias.
-    let r_v2v = knobs.route.via_diameter_mm + knobs.route.clearance_mm + 0.05;
-    let r_v2t = 0.5 * knobs.route.via_diameter_mm + 0.5 * knobs.route.trace_width_mm + knobs.route.clearance_mm + 0.02;
+    let r_v2v = via_inf + 0.5 * knobs.route.via_diameter_mm;
+    let r_v2t = via_seg_r;
     for v in sig_vias {
         if v.net_id == net_id {
             continue;
@@ -5412,6 +5399,7 @@ fn local_micro_astar(
     let mut g_cost = vec![u32::MAX; total];
     let mut parent = vec![u32::MAX; total];
     let mut heap: BinaryHeap<Reverse<(u32, usize)>> = BinaryHeap::new();
+    let mut expanded = vec![false; total];
 
     for l in 0..nlayers {
         if (src_mask & (1u32 << l)) != 0 {
@@ -5434,11 +5422,12 @@ fn local_micro_astar(
         (-1, 1, 14),
         (-1, -1, 14),
     ];
-    let via_steps = ((18.0 / pitch) * 10.0).round() as u32;
+    let via_steps = ((4.0 / pitch) * 10.0).round() as u32;
     let mut goal_idx: Option<usize> = None;
     let mut pops = 0usize;
 
     while let Some(Reverse((_, u))) = heap.pop() {
+        if std::mem::replace(&mut expanded[u], true) { continue; }
         let l = u / n2d;
         let rem = u - l * n2d;
         let gx = rem % nx;
@@ -5448,7 +5437,7 @@ fn local_micro_astar(
             break;
         }
         pops += 1;
-        if pops > 250_000 {
+        if pops > 250_000.max(n2d) {
             break;
         }
         let gu = g_cost[u];
@@ -5569,7 +5558,7 @@ fn local_micro_astar(
         out_chains.push(ch);
     }
     let _ = all_layers_mask;
-    if out_chains.is_empty() {
+    if out_chains.is_empty() && out_vias.is_empty() {
         None
     } else {
         Some((out_chains, out_vias))
@@ -5604,9 +5593,8 @@ fn micro_rescue_unconnected(
         }
     };
 
-    let rescue_pad_inf = 0.5 * knobs.route.trace_width_mm + 0.575 * knobs.route.clearance_mm;
+    let rescue_pad_inf = 0.5 * knobs.route.trace_width_mm + knobs.route.clearance_mm + 0.001;
     for task in pairs {
-        if task.hpwl > 26.0 { continue; }
         let Pin2Pin { net_id, src_xy, dst_xy, src_layers: s_mask, dst_layers: d_mask, .. } = task;
         // 1. Direct 0.0625mm micro-route (no rip-up).
         if let Some((new_ch, new_v)) = local_micro_astar(
@@ -5625,15 +5613,16 @@ fn micro_rescue_unconnected(
             all_layers_mask,
             pad_extents,
             rescue_pad_inf,
-            knobs.route.trace_width_mm + 0.04,
+            knobs.route.trace_width_mm + knobs.route.clearance_mm + 0.001,
             true,
-            4.5,
+            6.0,
+            0.0625,
         ) {
             let old = (chains.len(), sig_vias.len());
             chains.extend(new_ch);
             sig_vias.extend(new_v);
             let next = circuit.snapshot(chains, sig_vias);
-            if next.failed < state.failed && next.preserves(&state) {
+            if next.failed < state.failed && next.preserves(&state) && next.no_new_conflicts(&state) {
                 state = next;
                 rebuild_obs(&mut local_obs, sig_vias);
                 rescued += 1;
@@ -5643,7 +5632,8 @@ fn micro_rescue_unconnected(
             sig_vias.truncate(old.1);
         }
 
-        // 2. Atomic 1-2 blocker chain/via rip-up & reroute at 0.0625mm (~20-40ms per attempt!).
+        // Bound speculative blocker search, not direct routing of long nets.
+        if task.hpwl > 26.0 { continue; }
         let mut cands: Vec<(usize, f64)> = Vec::new();
         for (ci, ch) in chains.iter().enumerate() {
             if ch.net_id == net_id {
@@ -5701,22 +5691,10 @@ fn micro_rescue_unconnected(
             }
             // ONLY prune vias belonging to the ripped chains' nets (NEVER touch unrelated nets' vias!).
             let ripped_nets: HashSet<u32> = ripped.iter().map(|r| r.net_id).collect();
-            sig_vias.retain(|v| {
-                if !ripped_nets.contains(&v.net_id) {
-                    return true;
-                }
-                let mut lmask = 0u32;
-                for ch in chains.iter() {
-                    if ch.net_id == v.net_id
-                        && ((ch.start.0 - v.x).hypot(ch.start.1 - v.y) < 0.08
-                            || (ch.end.0 - v.x).hypot(ch.end.1 - v.y) < 0.08)
-                        && let Some(li) = sig_layers.iter().position(|l| l == &ch.layer)
-                    {
-                        lmask |= 1u32 << li;
-                    }
-                }
-                lmask.count_ones() >= 2
-            });
+            let remaining: Vec<_> = chains.iter().filter(|ch| ripped_nets.contains(&ch.net_id))
+                .flat_map(OctiChain::to_track_segments).collect();
+            sig_vias.retain(|v| !ripped_nets.contains(&v.net_id)
+                || circuit.via_layers(v, &remaining).count_ones() >= 2);
             rebuild_obs(&mut local_obs, sig_vias);
 
             if let Some((new_ch, new_v)) = local_micro_astar(
@@ -5735,9 +5713,10 @@ fn micro_rescue_unconnected(
                 all_layers_mask,
                 pad_extents,
                 rescue_pad_inf,
-                knobs.route.trace_width_mm + 0.04,
+                knobs.route.trace_width_mm + knobs.route.clearance_mm + 0.001,
                 true,
                 4.5,
+                0.0625,
             ) {
                 chains.extend(new_ch);
                 sig_vias.extend(new_v);
@@ -5803,9 +5782,10 @@ fn micro_rescue_unconnected(
                         all_layers_mask,
                         pad_extents,
                         rescue_pad_inf,
-                        knobs.route.trace_width_mm + 0.04,
+                        knobs.route.trace_width_mm + knobs.route.clearance_mm + 0.001,
                         true,
                         5.0,
+                        0.0625,
                     ) {
                         chains.extend(b_ch);
                         sig_vias.extend(b_v);
@@ -5817,7 +5797,7 @@ fn micro_rescue_unconnected(
                 }
                 if all_blockers_ok {
                     let next = circuit.snapshot(chains, sig_vias);
-                    if next.failed < state.failed && next.preserves(&state) {
+                    if next.failed < state.failed && next.preserves(&state) && next.no_new_conflicts(&state) {
                         state = next;
                         rescued += 1;
                         break;
@@ -6002,6 +5982,7 @@ fn micro_zero_clearance(
                 seg_r,
                 allow_vias,
                 4.0,
+                0.0625,
             ) {
                 let new_local = local_candidate_violation_score(
                     &new_ch,
@@ -6012,7 +5993,7 @@ fn micro_zero_clearance(
                     sig_layers,
                     eff_clr,
                 );
-                if new_local + 1e-4 < old_local {
+                if !new_ch.is_empty() && new_local + 1e-4 < old_local {
                     chains[ci] = new_ch[0].clone();
                     for extra in new_ch.iter().skip(1) {
                         chains.push(extra.clone());
