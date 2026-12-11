@@ -10,7 +10,9 @@ use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::time::Instant;
 
 use pcbmaxxin_core::{Board, Knobs, TrackSegment, Via};
-use pcbmaxxin_gpu::{GpuOctiShoveProblem, run_gpu_octi_shove};
+use pcbmaxxin_gpu::{
+    GpuOctiShoveProblem, GpuWaveConn, run_gpu_octi_shove, run_gpu_octi_wave_batch,
+};
 use rayon::prelude::*;
 use rstar::{AABB, RTree, RTreeObject};
 use serde::Serialize;
@@ -92,6 +94,7 @@ pub fn run_ocean_routing(
     universes: usize,
     coarse_pitch_mm: f64,
     shove_iters: u32,
+    use_gpu_wave: bool,
 ) -> OceanSummary {
     let t_total = Instant::now();
 
@@ -557,26 +560,52 @@ pub fn run_ocean_routing(
     let via_cost_steps = ((knobs.route.via_cost.max(18.0) as f64 / pitch) * 10.0).round() as u32;
     let num_u = universes.max(1);
 
-    let best_universe: UniverseResult = (0..num_u)
-        .into_par_iter()
-        .map(|u_id| {
-            run_single_universe(
-                u_id,
-                nx,
-                ny,
-                nlayers,
-                &static_owner,
-                &hard_blocked,
-                &via_static_owner,
-                via_halo_cells,
-                via_halo_r2,
-                &conns,
-                to_grid,
-                via_cost_steps,
-            )
-        })
-        .min_by_key(|r| (r.unrouted, r.congested, r.vias, r.length_steps))
-        .unwrap();
+    let best_universe: UniverseResult = if use_gpu_wave {
+        // Run `min(num_u, 4)` GPU batched 8-dir octilinear wavefront universes sequentially on RTX 3090
+        // (each universe uses full GPU parallelism across 16-24 nets at once!).
+        let gpu_u = num_u.min(3);
+        (0..gpu_u)
+            .map(|u_id| {
+                run_gpu_wave_universe(
+                    u_id,
+                    nx,
+                    ny,
+                    nlayers,
+                    pitch,
+                    &static_owner,
+                    &hard_blocked,
+                    &via_static_owner,
+                    via_halo_cells,
+                    via_halo_r2,
+                    &conns,
+                    &to_grid,
+                    via_cost_steps,
+                )
+            })
+            .min_by_key(|r| (r.unrouted, r.congested, r.vias, r.length_steps))
+            .unwrap()
+    } else {
+        (0..num_u)
+            .into_par_iter()
+            .map(|u_id| {
+                run_single_universe(
+                    u_id,
+                    nx,
+                    ny,
+                    nlayers,
+                    &static_owner,
+                    &hard_blocked,
+                    &via_static_owner,
+                    via_halo_cells,
+                    via_halo_r2,
+                    &conns,
+                    to_grid,
+                    via_cost_steps,
+                )
+            })
+            .min_by_key(|r| (r.unrouted, r.congested, r.vias, r.length_steps))
+            .unwrap()
+    };
 
     let stage2_ms = t_s2.elapsed().as_secs_f64() * 1000.0;
 
@@ -1080,6 +1109,516 @@ pub fn run_ocean_routing(
         gpu_shove_ms,
         total_ms: t_total.elapsed().as_secs_f64() * 1000.0,
     }
+}
+
+/// GPU-accelerated batched 8-direction octilinear wavefront PathFinder universe on RTX 3090
+/// with diff-pair parallel ribbon attraction and 1-cell clearance halo for fine grids (0.25 mm).
+#[allow(clippy::too_many_arguments)]
+fn run_gpu_wave_universe<F>(
+    universe_id: usize,
+    nx: usize,
+    ny: usize,
+    nlayers: usize,
+    pitch: f64,
+    static_owner: &[u32],
+    hard_blocked: &[bool],
+    via_static_owner: &[u32],
+    via_halo_cells: isize,
+    via_halo_r2: isize,
+    conns: &[Pin2Pin],
+    to_grid: &F,
+    via_cost_steps: u32,
+) -> UniverseResult
+where
+    F: Fn((f64, f64)) -> (usize, usize),
+{
+    let n2d = nx * ny;
+    let total = n2d * nlayers;
+    let fine_grid = pitch <= 0.32;
+    // Trace-to-trace clearance halo radius in cells (`1` cell on 0.25mm grid -> 0.50mm pitch).
+    let trace_halo_r: isize = if fine_grid { 1 } else { 0 };
+    // Via-to-trace clearance halo radius in cells (`2` cells on 0.25mm, `1` cell on 0.42mm).
+    let via_trace_r: isize = ((0.60 / pitch).ceil() as isize).clamp(1, 3);
+    let via_trace_r2 = via_trace_r * via_trace_r;
+
+    // Pair up differential nets (`_DP`/`_DM`, `TXP`/`TXN`, `RXP`/`RXN`, `_P`/`_N`).
+    let mut diff_partner: Vec<Option<usize>> = vec![None; conns.len()];
+    for i in 0..conns.len() {
+        let Some(key_i) = diff_pair_base(&conns[i].net_name) else {
+            continue;
+        };
+        for j in (i + 1)..conns.len() {
+            if let Some(key_j) = diff_pair_base(&conns[j].net_name)
+                && key_i == key_j
+                && conns[i].net_id != conns[j].net_id
+            {
+                diff_partner[j] = Some(i);
+                break;
+            }
+        }
+    }
+
+    let mut order: Vec<usize> = (0..conns.len()).collect();
+    order.sort_by(|&a, &b| {
+        net_priority(&conns[a].net_name)
+            .cmp(&net_priority(&conns[b].net_name))
+            .then_with(|| conns[a].net_name.cmp(&conns[b].net_name))
+            .then_with(|| conns[a].hpwl.total_cmp(&conns[b].hpwl))
+    });
+    let hv_mode = (universe_id % 3) as u32;
+
+    let mut occ_count = vec![0u16; total];
+    let mut occ_owner = vec![0u32; total];
+    let mut halo_count = vec![0u16; total];
+    let mut halo_owner = vec![0u32; total];
+    let mut via_occ_count = vec![0u16; n2d];
+    let mut via_trace_halo = vec![0u16; n2d];
+    let mut via_trace_owner = vec![0u32; n2d];
+    let mut hist = vec![0u32; total];
+    let mut paths: Vec<Vec<(usize, usize, usize)>> = vec![Vec::new(); conns.len()];
+
+    let mut cell_cost = vec![0u32; total];
+    let mut cell_owner = vec![0u32; total];
+    let mut via_owner = vec![0u32; n2d];
+
+    let passes = 14usize;
+    let pad_cells = ((12.0 / pitch).ceil() as usize).max(32);
+
+    for pass in 0..passes {
+        let hard_planar = pass >= passes - 3;
+        let present_pen = 55u32 + (pass as u32) * 45;
+        let batch_size = if hard_planar {
+            1
+        } else if pass < 5 {
+            16
+        } else {
+            6
+        };
+
+        // Select connections to route/reroute in this pass.
+        let mut active: Vec<usize> = Vec::new();
+        for &ci in &order {
+            let conn = &conns[ci];
+            if pass == 0 || paths[ci].is_empty() {
+                active.push(ci);
+                continue;
+            }
+            let clashed = paths[ci].iter().any(|&(gx, gy, l)| {
+                let idx = l * n2d + gy * nx + gx;
+                let v2 = gy * nx + gx;
+                occ_count[idx] > 1
+                    || (halo_count[idx] > 0 && halo_owner[idx] != conn.net_id)
+                    || (via_trace_halo[v2] > 0 && via_trace_owner[v2] != conn.net_id)
+            });
+            if clashed {
+                active.push(ci);
+            }
+        }
+        if active.is_empty() {
+            break;
+        }
+
+        for chunk in active.chunks(batch_size) {
+            // Rip up all connections in this batch before building the GPU cost grid.
+            for &ci in chunk {
+                rip_up_gpu_path(
+                    &paths[ci],
+                    nx,
+                    ny,
+                    n2d,
+                    trace_halo_r,
+                    via_trace_r,
+                    via_trace_r2,
+                    &mut occ_count,
+                    &mut occ_owner,
+                    &mut halo_count,
+                    &mut halo_owner,
+                    &mut via_occ_count,
+                    &mut via_trace_halo,
+                    &mut via_trace_owner,
+                );
+                paths[ci].clear();
+            }
+
+            // Build flat GPU `cell_cost`, `cell_owner`, `via_owner` arrays.
+            for idx in 0..total {
+                let so = static_owner[idx];
+                if hard_blocked[idx] || so == u32::MAX {
+                    cell_cost[idx] = u32::MAX;
+                    cell_owner[idx] = 0;
+                    continue;
+                }
+                if so != 0 {
+                    // Owned by a specific pad net: blocked for all others, free for `so`.
+                    cell_cost[idx] = u32::MAX;
+                    cell_owner[idx] = so;
+                    continue;
+                }
+                let v2 = idx % n2d;
+                let mut c = hist[idx];
+                let mut own = 0u32;
+                if occ_count[idx] > 0 {
+                    own = occ_owner[idx];
+                    c = if hard_planar {
+                        u32::MAX
+                    } else {
+                        c.saturating_add(present_pen * (occ_count[idx] as u32))
+                    };
+                } else if halo_count[idx] > 0 {
+                    own = halo_owner[idx];
+                    c = if hard_planar {
+                        u32::MAX
+                    } else {
+                        c.saturating_add(present_pen)
+                    };
+                }
+                if via_trace_halo[v2] > 0 && c != u32::MAX {
+                    if own == 0 {
+                        own = via_trace_owner[v2];
+                    }
+                    c = if hard_planar {
+                        u32::MAX
+                    } else {
+                        c.saturating_add(present_pen * 2)
+                    };
+                }
+                cell_cost[idx] = c;
+                cell_owner[idx] = own;
+            }
+
+            // Diff-pair parallel ribbon attraction when routing a single `_N` partner net!
+            if chunk.len() == 1
+                && let Some(partner_ci) = diff_partner[chunk[0]]
+                && !paths[partner_ci].is_empty()
+            {
+                let partner_net = conns[partner_ci].net_id;
+                let mut near_partner = vec![false; n2d];
+                for &(px, py, _) in &paths[partner_ci] {
+                    for dy in -5isize..=5 {
+                        for dx in -5isize..=5 {
+                            let gx = px as isize + dx;
+                            let gy = py as isize + dy;
+                            if gx >= 0 && gx < nx as isize && gy >= 0 && gy < ny as isize {
+                                near_partner[(gy as usize) * nx + (gx as usize)] = true;
+                            }
+                        }
+                    }
+                }
+                for l in 0..nlayers {
+                    let base = l * n2d;
+                    for v2 in 0..n2d {
+                        if !near_partner[v2] && cell_cost[base + v2] < u32::MAX - 20 {
+                            cell_cost[base + v2] += 6;
+                        }
+                    }
+                }
+                let _ = partner_net;
+            }
+
+            // Build `via_owner` with Euclidean via-to-via exclusion halo.
+            via_owner.copy_from_slice(via_static_owner);
+            for vy in 0..ny {
+                for vx in 0..nx {
+                    if via_occ_count[vy * nx + vx] == 0 {
+                        continue;
+                    }
+                    let x_lo = (vx as isize - via_halo_cells).max(0) as usize;
+                    let x_hi = (vx as isize + via_halo_cells).min(nx as isize - 1) as usize;
+                    let y_lo = (vy as isize - via_halo_cells).max(0) as usize;
+                    let y_hi = (vy as isize + via_halo_cells).min(ny as isize - 1) as usize;
+                    for hy in y_lo..=y_hi {
+                        let ddy = hy as isize - vy as isize;
+                        for hx in x_lo..=x_hi {
+                            let ddx = hx as isize - vx as isize;
+                            if ddx * ddx + ddy * ddy <= via_halo_r2 {
+                                via_owner[hy * nx + hx] = u32::MAX;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Allow fine-grid pad-exit cells around each connection in this batch (unblocks 0.5mm QFPs!).
+            if fine_grid {
+                for &ci in chunk {
+                    let conn = &conns[ci];
+                    let (sx, sy) = to_grid(conn.src_xy);
+                    let (tx, ty) = to_grid(conn.dst_xy);
+                    for &(px, py) in &[(sx, sy), (tx, ty)] {
+                        for l in 0..nlayers {
+                            let base = l * n2d;
+                            for dy in -2isize..=2 {
+                                for dx in -2isize..=2 {
+                                    let gx = px as isize + dx;
+                                    let gy = py as isize + dy;
+                                    if gx >= 0 && gx < nx as isize && gy >= 0 && gy < ny as isize {
+                                        let idx = base + (gy as usize) * nx + (gx as usize);
+                                        if !hard_blocked[idx] && cell_cost[idx] == u32::MAX && occ_count[idx] == 0 {
+                                            cell_cost[idx] = 35;
+                                            cell_owner[idx] = 0;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let margin = if pass >= 4 { pad_cells * 2 } else { pad_cells };
+            let gpu_conns: Vec<GpuWaveConn> = chunk
+                .iter()
+                .map(|&ci| {
+                    let conn = &conns[ci];
+                    let (sx, sy) = to_grid(conn.src_xy);
+                    let (tx, ty) = to_grid(conn.dst_xy);
+                    let bx0 = sx.min(tx).saturating_sub(margin);
+                    let by0 = sy.min(ty).saturating_sub(margin);
+                    let bx1 = (sx.max(tx) + margin).min(nx - 1);
+                    let by1 = (sy.max(ty) + margin).min(ny - 1);
+                    GpuWaveConn {
+                        net_id: conn.net_id,
+                        sx: sx as u32,
+                        sy: sy as u32,
+                        src_mask: conn.src_layers,
+                        tx: tx as u32,
+                        ty: ty as u32,
+                        dst_mask: conn.dst_layers,
+                        bx0: bx0 as u32,
+                        by0: by0 as u32,
+                        bx1: bx1 as u32,
+                        by1: by1 as u32,
+                    }
+                })
+                .collect();
+
+            let max_steps = ((nx + ny) as u32).clamp(160, 480);
+            let Ok(res) = run_gpu_octi_wave_batch(
+                nx as u32,
+                ny as u32,
+                nlayers as u32,
+                via_cost_steps,
+                hv_mode,
+                &cell_cost,
+                &cell_owner,
+                &via_owner,
+                &gpu_conns,
+                max_steps,
+            ) else {
+                continue;
+            };
+
+            for (local_k, &ci) in chunk.iter().enumerate() {
+                let raw = &res.paths[local_k];
+                if raw.is_empty() {
+                    continue;
+                }
+                let conn = &conns[ci];
+                let decoded: Vec<(usize, usize, usize)> = raw
+                    .iter()
+                    .map(|&gidx| {
+                        let u = gidx as usize;
+                        let l = u / n2d;
+                        let rem = u - l * n2d;
+                        let gy = rem / nx;
+                        let gx = rem - gy * nx;
+                        (gx, gy, l)
+                    })
+                    .collect();
+                commit_gpu_path(
+                    &decoded,
+                    conn.net_id,
+                    nx,
+                    ny,
+                    n2d,
+                    trace_halo_r,
+                    via_trace_r,
+                    via_trace_r2,
+                    &mut occ_count,
+                    &mut occ_owner,
+                    &mut halo_count,
+                    &mut halo_owner,
+                    &mut via_occ_count,
+                    &mut via_trace_halo,
+                    &mut via_trace_owner,
+                );
+                paths[ci] = decoded;
+            }
+        }
+
+        // Update PathFinder history on congested cells.
+        for idx in 0..total {
+            if occ_count[idx] > 1 {
+                hist[idx] = hist[idx].saturating_add(25 * (occ_count[idx] as u32 - 1));
+            }
+        }
+    }
+
+    let unrouted = paths.iter().filter(|p| p.is_empty()).count();
+    let congested = occ_count.iter().filter(|&&c| c > 1).count();
+    let vias: usize = paths
+        .iter()
+        .map(|p| p.windows(2).filter(|w| w[0].2 != w[1].2).count())
+        .sum();
+    let length_steps: usize = paths.iter().map(|p| p.len()).sum();
+
+    UniverseResult {
+        universe_id,
+        paths,
+        unrouted,
+        congested,
+        vias,
+        length_steps,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rip_up_gpu_path(
+    path: &[(usize, usize, usize)],
+    nx: usize,
+    ny: usize,
+    n2d: usize,
+    trace_halo_r: isize,
+    via_trace_r: isize,
+    via_trace_r2: isize,
+    occ_count: &mut [u16],
+    occ_owner: &mut [u32],
+    halo_count: &mut [u16],
+    halo_owner: &mut [u32],
+    via_occ_count: &mut [u16],
+    via_trace_halo: &mut [u16],
+    via_trace_owner: &mut [u32],
+) {
+    for w in path.windows(2) {
+        if w[0].2 != w[1].2 {
+            let (vx, vy) = (w[0].0, w[0].1);
+            let v2 = vy * nx + vx;
+            via_occ_count[v2] = via_occ_count[v2].saturating_sub(1);
+            for dy in -via_trace_r..=via_trace_r {
+                for dx in -via_trace_r..=via_trace_r {
+                    if dx * dx + dy * dy > via_trace_r2 {
+                        continue;
+                    }
+                    let hx = vx as isize + dx;
+                    let hy = vy as isize + dy;
+                    if hx >= 0 && hx < nx as isize && hy >= 0 && hy < ny as isize {
+                        let h2 = (hy as usize) * nx + (hx as usize);
+                        via_trace_halo[h2] = via_trace_halo[h2].saturating_sub(1);
+                        if via_trace_halo[h2] == 0 {
+                            via_trace_owner[h2] = 0;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for &(gx, gy, l) in path {
+        let base = l * n2d;
+        let idx = base + gy * nx + gx;
+        occ_count[idx] = occ_count[idx].saturating_sub(1);
+        if occ_count[idx] == 0 {
+            occ_owner[idx] = 0;
+        }
+        if trace_halo_r > 0 {
+            for dy in -trace_halo_r..=trace_halo_r {
+                for dx in -trace_halo_r..=trace_halo_r {
+                    if dx == 0 && dy == 0 {
+                        continue;
+                    }
+                    let hx = gx as isize + dx;
+                    let hy = gy as isize + dy;
+                    if hx >= 0 && hx < nx as isize && hy >= 0 && hy < ny as isize {
+                        let hidx = base + (hy as usize) * nx + (hx as usize);
+                        halo_count[hidx] = halo_count[hidx].saturating_sub(1);
+                        if halo_count[hidx] == 0 {
+                            halo_owner[hidx] = 0;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn commit_gpu_path(
+    path: &[(usize, usize, usize)],
+    net_id: u32,
+    nx: usize,
+    ny: usize,
+    n2d: usize,
+    trace_halo_r: isize,
+    via_trace_r: isize,
+    via_trace_r2: isize,
+    occ_count: &mut [u16],
+    occ_owner: &mut [u32],
+    halo_count: &mut [u16],
+    halo_owner: &mut [u32],
+    via_occ_count: &mut [u16],
+    via_trace_halo: &mut [u16],
+    via_trace_owner: &mut [u32],
+) {
+    for w in path.windows(2) {
+        if w[0].2 != w[1].2 {
+            let (vx, vy) = (w[0].0, w[0].1);
+            let v2 = vy * nx + vx;
+            via_occ_count[v2] = via_occ_count[v2].saturating_add(1);
+            for dy in -via_trace_r..=via_trace_r {
+                for dx in -via_trace_r..=via_trace_r {
+                    if dx * dx + dy * dy > via_trace_r2 {
+                        continue;
+                    }
+                    let hx = vx as isize + dx;
+                    let hy = vy as isize + dy;
+                    if hx >= 0 && hx < nx as isize && hy >= 0 && hy < ny as isize {
+                        let h2 = (hy as usize) * nx + (hx as usize);
+                        via_trace_halo[h2] = via_trace_halo[h2].saturating_add(1);
+                        if via_trace_halo[h2] == 1 {
+                            via_trace_owner[h2] = net_id;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for &(gx, gy, l) in path {
+        let base = l * n2d;
+        let idx = base + gy * nx + gx;
+        occ_count[idx] = occ_count[idx].saturating_add(1);
+        if occ_count[idx] == 1 {
+            occ_owner[idx] = net_id;
+        }
+        if trace_halo_r > 0 {
+            for dy in -trace_halo_r..=trace_halo_r {
+                for dx in -trace_halo_r..=trace_halo_r {
+                    if dx == 0 && dy == 0 {
+                        continue;
+                    }
+                    let hx = gx as isize + dx;
+                    let hy = gy as isize + dy;
+                    if hx >= 0 && hx < nx as isize && hy >= 0 && hy < ny as isize {
+                        let hidx = base + (hy as usize) * nx + (hx as usize);
+                        halo_count[hidx] = halo_count[hidx].saturating_add(1);
+                        if halo_count[hidx] == 1 {
+                            halo_owner[hidx] = net_id;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn diff_pair_base(name: &str) -> Option<String> {
+    let u = name.to_uppercase();
+    for suffix in ["_DP", "_DM", "_TXP", "_TXN", "_RXP", "_RXN", "_P", "_N", "D+", "D-"] {
+        if let Some(base) = u.strip_suffix(suffix)
+            && !base.is_empty()
+        {
+            return Some(base.to_owned());
+        }
+    }
+    None
 }
 
 #[allow(clippy::too_many_arguments)]

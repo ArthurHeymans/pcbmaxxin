@@ -137,6 +137,9 @@ enum Cmd {
         /// Optional GPU multi-seed placement before routing (0 = keep current placement)
         #[arg(long, default_value_t = 0)]
         place_seeds: usize,
+        /// Use CUDA 8-direction batched octilinear wavefront for Stage 2 on RTX 3090
+        #[arg(long)]
+        gpu_wave: bool,
         #[arg(long)]
         drc: bool,
         #[arg(long)]
@@ -582,6 +585,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             pitch,
             shove_iters,
             place_seeds,
+            gpu_wave,
             drc,
             render,
         } => {
@@ -597,8 +601,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     evaluate_board(&board, &knobs).0.hpwl_mm
                 );
             }
-            let summary: OceanSummary =
-                run_ocean_routing(&mut board, &knobs, universes, pitch, shove_iters);
+            let summary: OceanSummary = run_ocean_routing(
+                &mut board,
+                &knobs,
+                universes,
+                pitch,
+                shove_iters,
+                gpu_wave,
+            );
             board.save(&output)?;
             let (metrics, _) = evaluate_board(&board, &knobs);
             if let Some(png_path) = render {
