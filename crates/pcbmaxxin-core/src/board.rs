@@ -64,6 +64,8 @@ pub struct Pad {
     /// Radius of the Minkowski disk for circles, ovals and rounded rectangles.
     #[serde(default)]
     pub corner_radius: f64,
+    #[serde(default)]
+    pub heatsink: bool,
     /// KiCad absolute world rotation of the pad in degrees (3rd arg of `(pad ... (at x y [rot]))`, default 0).
     #[serde(default)]
     pub rot_deg: f64,
@@ -259,6 +261,10 @@ impl Board {
                     .pads
                     .iter()
                     .enumerate()
+                    // Paste stencil apertures inside exposed pads have no copper.
+                    // Keep the original CST index and retain mechanical drills.
+                    .filter(|(_, p)| p.drill.is_some() || p.layers.is_empty()
+                        || p.layers.iter().any(|layer| layer.ends_with(".Cu")))
                     .map(|(pad_idx, p)| {
                         let [local_x, local_y] = p.at.unwrap_or([0.0, 0.0]);
                         let [size_x, size_y] = p.size.unwrap_or([0.5, 0.5]);
@@ -289,6 +295,7 @@ impl Board {
                                 Some("roundrect") => p.roundrect_rratio.unwrap_or(0.0).clamp(0.0, 0.5),
                                 _ => 0.0,
                             },
+                            heatsink: p.property.as_deref() == Some("pad_prop_heatsink"),
                             rot_deg: pad_rot,
                             net_id,
                             thru_hole,
