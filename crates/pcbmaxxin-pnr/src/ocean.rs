@@ -5102,9 +5102,9 @@ fn atomic_blocker_rescue(
     let mut cur_unconn = initial_pairs.len();
 
     for (net_id, src_xy, dst_xy) in initial_pairs.into_iter().take(20) {
-        // Find up to 3 foreign chains closest to `src_xy` or `dst_xy` (< 1.80 mm).
-        let mut cands: Vec<(usize, f64)> = Vec::new();
-        for (ci, ch) in chains.iter().enumerate() {
+        // Find the closest foreign NETS (across BOTH chains AND signal vias within 2.0 mm of `src_xy` or `dst_xy`)!
+        let mut net_dist: BTreeMap<u32, f64> = BTreeMap::new();
+        for ch in chains.iter() {
             if ch.net_id == net_id {
                 continue;
             }
@@ -5114,48 +5114,44 @@ fn atomic_blocker_rescue(
                 let d2 = seg_box_dist(w[0], w[1], dst_xy.0, dst_xy.1, dst_xy.0, dst_xy.1);
                 min_d = min_d.min(d1).min(d2);
             }
-            if min_d < 1.80 {
-                cands.push((ci, min_d));
+            if min_d < 2.00 {
+                let entry = net_dist.entry(ch.net_id).or_insert(f64::INFINITY);
+                if min_d < *entry {
+                    *entry = min_d;
+                }
             }
         }
-        if cands.is_empty() {
+        for v in sig_vias.iter() {
+            if v.net_id == net_id {
+                continue;
+            }
+            let d = (v.x - src_xy.0)
+                .hypot(v.y - src_xy.1)
+                .min((v.x - dst_xy.0).hypot(v.y - dst_xy.1));
+            if d < 2.00 {
+                let entry = net_dist.entry(v.net_id).or_insert(f64::INFINITY);
+                if d < *entry {
+                    *entry = d;
+                }
+            }
+        }
+        if net_dist.is_empty() {
             continue;
         }
+        let mut cands: Vec<(u32, f64)> = net_dist.into_iter().collect();
         cands.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(Ordering::Equal));
         let max_k = cands.len().min(2);
+        let _ = raw_pad_pts;
 
         for k in 1..=max_k {
-            let victims: Vec<usize> = cands.iter().take(k).map(|&(ci, _)| ci).collect();
-            let victim_nets: HashSet<u32> = victims.iter().map(|&vi| chains[vi].net_id).collect();
+            let victim_nets: HashSet<u32> = cands.iter().take(k).map(|&(nid, _)| nid).collect();
 
             let saved_chains = chains.clone();
             let saved_vias = sig_vias.clone();
 
-            // Remove the k blocking chains (in descending index order) and their orphaned vias.
-            let mut sorted_v = victims;
-            sorted_v.sort_unstable_by(|a, b| b.cmp(a));
-            for vi in sorted_v {
-                chains.remove(vi);
-            }
-            sig_vias.retain(|v| {
-                let mut lmask: u32 = 0;
-                for ch in chains.iter() {
-                    if ch.net_id == v.net_id
-                        && ((ch.start.0 - v.x).hypot(ch.start.1 - v.y) < 0.08
-                            || (ch.end.0 - v.x).hypot(ch.end.1 - v.y) < 0.08)
-                    {
-                        if let Some(li) = sig_layers.iter().position(|l| l == &ch.layer) {
-                            lmask |= 1u32 << li;
-                        }
-                    }
-                }
-                for &(nid, px, py, pmask) in raw_pad_pts {
-                    if nid == v.net_id && (px - v.x).hypot(py - v.y) < 0.25 {
-                        lmask |= pmask;
-                    }
-                }
-                lmask.count_ones() >= 2
-            });
+            // Remove ALL chains AND ALL vias of the k blocking nets (clears via walls & C-loops completely!).
+            chains.retain(|ch| !victim_nets.contains(&ch.net_id));
+            sig_vias.retain(|v| !victim_nets.contains(&v.net_id));
 
             // Rebuild `local_obs` without the deleted blocker vias so they don't act as ghost walls!
             let mut local_obs: Vec<StaticObs> = obstacles[..base_obs_len].to_vec();
