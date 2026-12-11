@@ -590,7 +590,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             render,
         } => {
             let mut board = Board::load(&board_path)?;
-            let knobs = load_knobs(knobs_path.as_ref())?;
+            let mut knobs = load_knobs(knobs_path.as_ref())?;
+            if knobs_path.is_none() {
+                knobs.infer_from_board(&board, &board_path);
+            }
             if place_seeds > 0 {
                 let ps = run_placement(&mut board, &knobs, place_seeds, gpu_available())?;
                 println!(
@@ -610,6 +613,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 gpu_wave,
             );
             board.save(&output)?;
+            // Mirror sibling `.kicad_pro` next to `--output` so KiCad DRC uses the project's real rules!
+            let src_pro = board_path.with_extension("kicad_pro");
+            if src_pro.exists() {
+                let dst_pro = output.with_extension("kicad_pro");
+                if src_pro != dst_pro {
+                    let _ = std::fs::copy(&src_pro, &dst_pro);
+                }
+            }
             let (metrics, _) = evaluate_board(&board, &knobs);
             if let Some(png_path) = render {
                 render_board_png(&board, &knobs, None, &png_path, 1600)?;

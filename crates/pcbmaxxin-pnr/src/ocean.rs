@@ -98,13 +98,41 @@ pub fn run_ocean_routing(
 ) -> OceanSummary {
     let t_total = Instant::now();
 
-    // Stage 1: Strip existing routes and place deterministic 0-DRC power stitching + axial IC escapes.
+    // Capture which copper layers originally carried signal traces (before stripping) and detect
+    // any BGA footprints (>= 36 SMD pads on a >= 6x6 2D grid) for 4-layer signal routing & dogbones!
+    let orig_seg_layers: HashSet<String> = board
+        .segments
+        .iter()
+        .map(|s| s.layer.clone())
+        .collect();
+    let bga_refs: HashSet<String> = board
+        .footprints
+        .iter()
+        .filter(|fp| {
+            let smd: Vec<(f64, f64)> = fp
+                .pads
+                .iter()
+                .filter(|p| !p.thru_hole)
+                .map(|p| fp.pad_world_pos(p))
+                .collect();
+            if smd.len() < 36 {
+                return false;
+            }
+            let ux: HashSet<i32> = smd.iter().map(|&(x, _)| (x * 10.0).round() as i32).collect();
+            let uy: HashSet<i32> = smd.iter().map(|&(_, y)| (y * 10.0).round() as i32).collect();
+            ux.len() >= 6 && uy.len() >= 6
+        })
+        .map(|fp| fp.refdes.clone())
+        .collect();
+
+    // Stage 1: Strip existing routes and place deterministic 0-DRC power stitching + BGA dogbones / IC escapes.
     board.strip_routes();
     let fan = run_template_fanout(board, knobs);
     let plane_nets: HashSet<u32> = board
         .zone_layers_by_net
-        .keys()
-        .copied()
+        .iter()
+        .filter(|(_, z_layers)| z_layers.iter().any(|l| l.starts_with("In")) || z_layers.len() >= 2)
+        .map(|(&id, _)| id)
         .filter(|&id| id != 0)
         .collect();
     let locked_vias: Vec<Via> = fan.vias;
@@ -122,14 +150,17 @@ pub fn run_ocean_routing(
             }
         }
     }
-    // On fine grids (pitch <= 0.28 mm), route directly from raw pad positions so QFP/QFN pins
-    // are never trapped by rigid outward Stage-1 escape stubs!
-    let use_escape_ports = coarse_pitch_mm > 0.28;
+    // On fine grids (pitch <= 0.28 mm), route QFP/QFN directly from raw pads so outward stubs
+    // never trap pins, while ALWAYS using BGA quadrant dogbone escape ports!
+    let use_escape_ports = coarse_pitch_mm > 0.28 || !bga_refs.is_empty();
     let escape_by_pad: HashMap<(&str, &str), (f64, f64, &str, usize)> = if use_escape_ports {
         fan.ports
             .iter()
             .enumerate()
-            .filter(|(_, p)| pad_count_by_net.get(&p.net_id).copied().unwrap_or(0) >= 2)
+            .filter(|(_, p)| {
+                pad_count_by_net.get(&p.net_id).copied().unwrap_or(0) >= 2
+                    && (coarse_pitch_mm > 0.28 || bga_refs.contains(&p.fp_refdes))
+            })
             .map(|(idx, p)| {
                 (
                     (p.fp_refdes.as_str(), p.pad_name.as_str()),
@@ -141,7 +172,8 @@ pub fn run_ocean_routing(
         HashMap::new()
     };
 
-    // Determine signal routing layers (exclude dedicated internal power/GND planes).
+    // Determine signal routing layers: exclude dedicated internal power planes (`kind == "power"`,
+    // or internal plane-only zones on non-BGA boards with no existing inner-layer signal routing).
     let plane_layers: HashSet<String> = board
         .zone_layers_by_net
         .values()
@@ -149,10 +181,22 @@ pub fn run_ocean_routing(
         .filter(|l| l.as_str() != "F.Cu" && l.as_str() != "B.Cu")
         .cloned()
         .collect();
+    let allow_inner_signals = !bga_refs.is_empty()
+        || orig_seg_layers
+            .iter()
+            .any(|l| l.as_str() != "F.Cu" && l.as_str() != "B.Cu");
     let mut sig_layers: Vec<String> = board
         .copper_layers
         .iter()
-        .filter(|l| !plane_layers.contains(&l.name))
+        .filter(|l| {
+            if l.name == "F.Cu" || l.name == "B.Cu" {
+                return true;
+            }
+            if l.kind == "power" {
+                return false;
+            }
+            allow_inner_signals || !plane_layers.contains(&l.name)
+        })
         .map(|l| l.name.clone())
         .collect();
     if sig_layers.is_empty() {
@@ -3300,12 +3344,11 @@ fn eliminate_redundant_vias(
             if ch.net_id != v.net_id {
                 continue;
             }
-            if (ch.start.0 - v.x).hypot(ch.start.1 - v.y) < 0.08
-                || (ch.end.0 - v.x).hypot(ch.end.1 - v.y) < 0.08
+            if ((ch.start.0 - v.x).hypot(ch.start.1 - v.y) < 0.08
+                || (ch.end.0 - v.x).hypot(ch.end.1 - v.y) < 0.08)
+                && let Some(li) = sig_layers.iter().position(|l| l == &ch.layer)
             {
-                if let Some(li) = sig_layers.iter().position(|l| l == &ch.layer) {
-                    layer_mask |= 1u32 << li;
-                }
+                layer_mask |= 1u32 << li;
             }
         }
         for &(nid, px, py, pmask) in raw_pad_pts {
@@ -3668,12 +3711,11 @@ fn eliminate_vias_single_layer_astar(
             if ch.net_id != v.net_id {
                 continue;
             }
-            if (ch.start.0 - v.x).hypot(ch.start.1 - v.y) < 0.08
-                || (ch.end.0 - v.x).hypot(ch.end.1 - v.y) < 0.08
+            if ((ch.start.0 - v.x).hypot(ch.start.1 - v.y) < 0.08
+                || (ch.end.0 - v.x).hypot(ch.end.1 - v.y) < 0.08)
+                && let Some(li) = sig_layers.iter().position(|l| l == &ch.layer)
             {
-                if let Some(li) = sig_layers.iter().position(|l| l == &ch.layer) {
-                    layer_mask |= 1u32 << li;
-                }
+                layer_mask |= 1u32 << li;
             }
         }
         for &(nid, px, py, pmask) in raw_pad_pts {
@@ -3811,12 +3853,11 @@ fn prune_hard_shorts(
                 if ch.net_id != v.net_id {
                     continue;
                 }
-                if (ch.start.0 - v.x).hypot(ch.start.1 - v.y) < 0.08
-                    || (ch.end.0 - v.x).hypot(ch.end.1 - v.y) < 0.08
+                if ((ch.start.0 - v.x).hypot(ch.start.1 - v.y) < 0.08
+                    || (ch.end.0 - v.x).hypot(ch.end.1 - v.y) < 0.08)
+                    && let Some(li) = sig_layers.iter().position(|l| l == &ch.layer)
                 {
-                    if let Some(li) = sig_layers.iter().position(|l| l == &ch.layer) {
-                        layer_mask |= 1u32 << li;
-                    }
+                    layer_mask |= 1u32 << li;
                 }
             }
             for &(nid, px, py, pmask) in raw_pad_pts {
@@ -4231,7 +4272,8 @@ fn rescue_unconnected_conns(
     f_pitch: f64,
 ) -> usize {
     // Collect per-net terminals + current chain endpoints and find disconnected components via union-find.
-    let mut nodes_by_net: BTreeMap<u32, Vec<((f64, f64), u32)>> = BTreeMap::new();
+    type NetNode = ((f64, f64), u32);
+    let mut nodes_by_net: BTreeMap<u32, Vec<NetNode>> = BTreeMap::new();
     let mut name_by_net: HashMap<u32, String> = HashMap::new();
     let resolve_unrouted_term = |net_id: u32, pt: (f64, f64), mask: u32| -> ((f64, f64), u32) {
         let already_touched = chains.iter().any(|ch| {
@@ -4400,7 +4442,7 @@ fn rescue_unconnected_conns(
     // and `0.50 mm` pads (U5/U8/J7) unblock cleanly; `prepend_append_axial_pad_exits` snaps actual
     // copper to the exact pad centerline (`>= 0.200 mm` legal clearance!).
     let pad_inf = if f_pitch <= 0.15 {
-        0.225
+        0.5 * knobs.route.trace_width_mm + 0.625 * knobs.route.clearance_mm
     } else {
         0.5 * knobs.route.trace_width_mm + 0.85 * knobs.route.clearance_mm
     };
@@ -5014,13 +5056,15 @@ fn insert_clearance_bumps(
     inserted
 }
 
+type UnconnectedPair = (u32, (f64, f64), (f64, f64));
+
 /// Find remaining unconnected terminal pairs `(net_id, src_xy, dst_xy)` via exact `0.025 mm` union-find.
 fn find_unconnected_pairs(
     conns: &[Pin2Pin],
     port_to_raw: &HashMap<(u32, i32, i32), (f64, f64, u32)>,
     chains: &[OctiChain],
     sig_vias: &[Via],
-) -> Vec<(u32, (f64, f64), (f64, f64))> {
+) -> Vec<UnconnectedPair> {
     let mut net_conns: BTreeMap<u32, Vec<&Pin2Pin>> = BTreeMap::new();
     for c in conns {
         net_conns.entry(c.net_id).or_default().push(c);
@@ -5404,11 +5448,16 @@ fn local_micro_astar(
             for gx in gx0..=gx1 {
                 let cx = bx0 + gx as f64 * pitch;
                 let ddx = ((cx - ox).abs() - ohw).max(0.0);
-                // Relax pad inflation slightly within 0.85mm of start/end pads so 0.50mm QFP/QFN
+                // Relax pad inflation slightly within 0.85mm of start/end pads so fine-pitch QFP/QFN/BGA
                 // pads can exit cleanly along their centerline.
                 let near_term = (cx - src_xy.0).hypot(cy - src_xy.1) < 0.85
                     || (cx - dst_xy.0).hypot(cy - dst_xy.1) < 0.85;
-                let near_cap = if pad_inf >= 0.28 { 0.275 } else { 0.235 };
+                let clr_mode_thresh = 0.5 * knobs.route.trace_width_mm + 0.90 * knobs.route.clearance_mm;
+                let near_cap = if pad_inf >= clr_mode_thresh {
+                    0.5 * knobs.route.trace_width_mm + 0.875 * knobs.route.clearance_mm
+                } else {
+                    0.5 * knobs.route.trace_width_mm + 0.675 * knobs.route.clearance_mm
+                };
                 let cur_pad_inf = if near_term { pad_inf.min(near_cap) } else { pad_inf };
                 if ddx.hypot(ddy) < cur_pad_inf {
                     for l in 0..nlayers {
@@ -5619,6 +5668,7 @@ fn local_micro_astar(
     let mut out_chains = Vec::new();
     let mut out_vias = Vec::new();
     let mut run_start = 0usize;
+    let clr_mode_thresh = 0.5 * knobs.route.trace_width_mm + 0.90 * knobs.route.clearance_mm;
     for k in 1..path.len() {
         if path[k].2 != path[k - 1].2 {
             let mut pts = Vec::new();
@@ -5628,7 +5678,7 @@ fn local_micro_astar(
             for &(gx, gy, _) in &path[run_start..k] {
                 pts.push(to_world(gx, gy));
             }
-            if pad_inf < 0.28 {
+            if pad_inf < clr_mode_thresh {
                 prepend_append_axial_pad_exits(&mut pts, net_id, pad_extents);
             }
             if let Some(ch) = OctiChain::from_polyline(
@@ -5659,7 +5709,7 @@ fn local_micro_astar(
         pts.push(to_world(gx, gy));
     }
     pts.push(dst_xy);
-    if pad_inf < 0.28 {
+    if pad_inf < clr_mode_thresh {
         prepend_append_axial_pad_exits(&mut pts, net_id, pad_extents);
     }
     if let Some(ch) = OctiChain::from_polyline(
@@ -5712,6 +5762,7 @@ fn micro_rescue_unconnected(
         }
     };
 
+    let rescue_pad_inf = 0.5 * knobs.route.trace_width_mm + 0.575 * knobs.route.clearance_mm;
     for (net_id, src_xy, dst_xy) in pairs {
         if (src_xy.0 - dst_xy.0).hypot(src_xy.1 - dst_xy.1) > 26.0 {
             continue;
@@ -5748,7 +5799,7 @@ fn micro_rescue_unconnected(
             sig_layers,
             all_layers_mask,
             pad_extents,
-            0.215,
+            rescue_pad_inf,
             knobs.route.trace_width_mm + 0.04,
             true,
             4.5,
@@ -5827,10 +5878,9 @@ fn micro_rescue_unconnected(
                     if ch.net_id == v.net_id
                         && ((ch.start.0 - v.x).hypot(ch.start.1 - v.y) < 0.08
                             || (ch.end.0 - v.x).hypot(ch.end.1 - v.y) < 0.08)
+                        && let Some(li) = sig_layers.iter().position(|l| l == &ch.layer)
                     {
-                        if let Some(li) = sig_layers.iter().position(|l| l == &ch.layer) {
-                            lmask |= 1u32 << li;
-                        }
+                        lmask |= 1u32 << li;
                     }
                 }
                 lmask.count_ones() >= 2
@@ -5852,7 +5902,7 @@ fn micro_rescue_unconnected(
                 sig_layers,
                 all_layers_mask,
                 pad_extents,
-                0.215,
+                rescue_pad_inf,
                 knobs.route.trace_width_mm + 0.04,
                 true,
                 4.5,
@@ -5863,7 +5913,8 @@ fn micro_rescue_unconnected(
 
                 // Merge any pair of ripped chains of the same net that met at a deleted via so
                 // rerouting goes end-to-end instead of trying to land on the deleted via's old spot!
-                let mut reroute_tasks: Vec<(u32, (f64, f64), u32, (f64, f64), u32)> = ripped
+                type RerouteTask = (u32, (f64, f64), u32, (f64, f64), u32);
+                let mut reroute_tasks: Vec<RerouteTask> = ripped
                     .iter()
                     .map(|b| {
                         let bli = sig_layers.iter().position(|l| l == &b.layer).unwrap_or(0);
@@ -5919,7 +5970,7 @@ fn micro_rescue_unconnected(
                         sig_layers,
                         all_layers_mask,
                         pad_extents,
-                        0.215,
+                        rescue_pad_inf,
                         knobs.route.trace_width_mm + 0.04,
                         true,
                         5.0,

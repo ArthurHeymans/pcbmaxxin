@@ -318,6 +318,67 @@ impl Knobs {
         }
         Ok(added)
     }
+
+    /// Auto-detect per-board routing design rules (`trace_width_mm`, `clearance_mm`,
+    /// `via_diameter_mm`, `via_drill_mm`) from a sibling `.kicad_pro` file if present,
+    /// or from the board's existing copper segments and vias (for standalone `.kicad_pcb`
+    /// benchmarks like `ulx3s.kicad_pcb`).
+    pub fn infer_from_board(&mut self, board: &Board, board_path: &Path) {
+        let pro_path = board_path.with_extension("kicad_pro");
+        if let Ok(raw) = std::fs::read_to_string(&pro_path)
+            && let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw)
+            && let Some(cls) = v
+                .get("net_settings")
+                .and_then(|ns| ns.get("classes"))
+                .and_then(|c| c.as_array())
+                .and_then(|a| a.first())
+        {
+            if let Some(tw) = cls.get("track_width").and_then(|x| x.as_f64())
+                && (0.09..=0.35).contains(&tw)
+            {
+                self.route.trace_width_mm = tw;
+            }
+            if let Some(clr) = cls.get("clearance").and_then(|x| x.as_f64())
+                && (0.09..=0.35).contains(&clr)
+            {
+                self.route.clearance_mm = clr;
+            }
+            if let Some(vd) = cls.get("via_diameter").and_then(|x| x.as_f64())
+                && (0.35..=0.80).contains(&vd)
+            {
+                self.route.via_diameter_mm = vd;
+            }
+            if let Some(dr) = cls.get("via_drill").and_then(|x| x.as_f64())
+                && (0.15..=0.45).contains(&dr)
+            {
+                self.route.via_drill_mm = dr;
+            }
+            return;
+        }
+
+        // Fallback for standalone `.kicad_pcb` files without `.kicad_pro`:
+        // infer signal track width & BGA/signal via size from existing routed copper.
+        if let Some(min_w) = board
+            .segments
+            .iter()
+            .map(|s| s.width)
+            .filter(|&w| (0.09..=0.30).contains(&w))
+            .min_by(|a, b| a.total_cmp(b))
+        {
+            self.route.trace_width_mm = min_w;
+            self.route.clearance_mm = min_w.clamp(0.10, 0.20);
+        }
+        if let Some((vd, dr)) = board
+            .vias
+            .iter()
+            .filter(|v| (0.35..=0.80).contains(&v.size) && (0.15..=0.45).contains(&v.drill))
+            .map(|v| (v.size, v.drill))
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+        {
+            self.route.via_diameter_mm = vd;
+            self.route.via_drill_mm = dr;
+        }
+    }
 }
 
 fn collect_schematic_sheets(

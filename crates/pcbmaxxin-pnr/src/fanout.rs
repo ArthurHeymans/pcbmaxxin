@@ -117,17 +117,13 @@ pub fn run_template_fanout(board: &Board, knobs: &Knobs) -> FanoutResult {
     }
     let tree = RTree::bulk_load(obs);
 
-    // Identify internal-plane power/GND nets.
-    let ignored: HashSet<&str> = knobs.route.ignore_nets.iter().map(String::as_str).collect();
+    // Identify internal-plane power/GND nets ONLY when the board actually has a copper zone
+    // plane for that net (prevents dangling power vias on 2-layer boards without power planes!).
+    let _ignored: HashSet<&str> = knobs.route.ignore_nets.iter().map(String::as_str).collect();
     let mut plane_nets: HashSet<u32> = HashSet::new();
     for (&net_id, z_layers) in &board.zone_layers_by_net {
         if z_layers.iter().any(|l| l.starts_with("In")) || z_layers.len() >= 2 {
             plane_nets.insert(net_id);
-        }
-    }
-    for net in &board.nets {
-        if ignored.contains(net.name.as_str()) {
-            plane_nets.insert(net.id);
         }
     }
 
@@ -261,7 +257,7 @@ pub fn run_template_fanout(board: &Board, knobs: &Knobs) -> FanoutResult {
             ];
             let mut placed = false;
             'search: for &(dx, dy) in &dirs {
-                for dist in [0.65, 0.90, 1.15, 1.45, 1.80] {
+                for dist in [0.56, 0.65, 0.90, 1.15, 1.45, 1.80] {
                     let vx = wx + dx * dist;
                     let vy = wy + dy * dist;
                     if via_clear(vx, vy, pad.net_id, &vias, &segments)
@@ -310,6 +306,94 @@ pub fn run_template_fanout(board: &Board, knobs: &Knobs) -> FanoutResult {
         let alt_layer = if fp_layer == 0 { nlayers - 1 } else { 0 };
         let lbit = 1u32 << (fp_layer & 31);
         let rad = fp.rot_deg.to_radians();
+
+        // Detect BGA footprint (>= 36 SMD pads on a >= 6x6 2D grid) and emit quadrant-ordered
+        // 45-deg dogbone vias for inner BGA balls so they escape cleanly to inner/bottom layers!
+        let smd_coords: Vec<(f64, f64)> = fp
+            .pads
+            .iter()
+            .filter(|p| !p.thru_hole)
+            .map(|p| fp.pad_world_pos(p))
+            .collect();
+        let uniq_x: HashSet<i32> = smd_coords.iter().map(|&(x, _)| (x * 10.0).round() as i32).collect();
+        let uniq_y: HashSet<i32> = smd_coords.iter().map(|&(_, y)| (y * 10.0).round() as i32).collect();
+        let is_bga = smd_coords.len() >= 36 && uniq_x.len() >= 6 && uniq_y.len() >= 6;
+        if is_bga {
+            let mut min_x = f64::INFINITY;
+            let mut max_x = f64::NEG_INFINITY;
+            let mut min_y = f64::INFINITY;
+            let mut max_y = f64::NEG_INFINITY;
+            for &(x, y) in &smd_coords {
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+            }
+            // Estimate BGA ball pitch from sorted unique X coordinates.
+            let mut xs: Vec<f64> = uniq_x.iter().map(|&v| v as f64 / 10.0).collect();
+            xs.sort_by(|a, b| a.total_cmp(b));
+            let mut diffs: Vec<f64> = xs.windows(2).map(|w| w[1] - w[0]).filter(|&d| (0.35..=1.5).contains(&d)).collect();
+            diffs.sort_by(|a, b| a.total_cmp(b));
+            let bga_pitch = diffs.get(diffs.len() / 2).copied().unwrap_or(0.80);
+            let half_p = 0.5 * bga_pitch;
+
+            for pad in &fp.pads {
+                if pad.thru_hole || pad.net_id == 0 || plane_nets.contains(&pad.net_id) {
+                    continue;
+                }
+                let (wx, wy) = fp.pad_world_pos(pad);
+                // Outermost BGA ring can escape directly on F.Cu without a dogbone via.
+                let on_outer_ring = (wx - min_x).abs() < 0.25 * bga_pitch
+                    || (max_x - wx).abs() < 0.25 * bga_pitch
+                    || (wy - min_y).abs() < 0.25 * bga_pitch
+                    || (max_y - wy).abs() < 0.25 * bga_pitch;
+                if on_outer_ring {
+                    continue;
+                }
+                let qx = if wx >= fp.x { 1.0 } else { -1.0 };
+                let qy = if wy >= fp.y { 1.0 } else { -1.0 };
+                let quad_dirs = [(qx, qy), (qx, -qy), (-qx, qy), (-qx, -qy)];
+                for &(dx, dy) in &quad_dirs {
+                    let vx = wx + dx * half_p;
+                    let vy = wy + dy * half_p;
+                    if via_clear(vx, vy, pad.net_id, &all_placed_vias, &segments)
+                        && seg_clear_with_vias(wx, wy, vx, vy, pad.net_id, lbit, &all_placed_vias)
+                    {
+                        segments.push(TrackSegment {
+                            x0: wx,
+                            y0: wy,
+                            x1: vx,
+                            y1: vy,
+                            width: tw,
+                            layer: layers[fp_layer].clone(),
+                            net_id: pad.net_id,
+                        });
+                        let dv = Via {
+                            x: vx,
+                            y: vy,
+                            size: knobs.route.via_diameter_mm,
+                            drill: knobs.route.via_drill_mm,
+                            net_id: pad.net_id,
+                        };
+                        all_placed_vias.push(dv.clone());
+                        signal_vias.push(dv);
+                        ports.push(EscapePort {
+                            fp_refdes: fp.refdes.clone(),
+                            pad_name: pad.name.clone(),
+                            net_id: pad.net_id,
+                            x: vx,
+                            y: vy,
+                            layer: layers[alt_layer].clone(),
+                            dir: (dx, dy),
+                            has_via: true,
+                        });
+                        signal_escapes += 1;
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
 
         for (pad_idx, pad) in fp.pads.iter().enumerate() {
             if pad.thru_hole || pad.net_id == 0 || plane_nets.contains(&pad.net_id) {
