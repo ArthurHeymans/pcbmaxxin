@@ -578,7 +578,8 @@ extern "C" __global__ void relax_verts_and_obs(
     float via_req,
     float via_via_req,
     float edge_clr,
-    float smooth_w
+    float smooth_w,
+    float octi_w
 ) {
     unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= num_verts) return;
@@ -598,7 +599,7 @@ extern "C" __global__ void relax_verts_and_obs(
     float dx = 0.0f;
     float dy = 0.0f;
 
-    // 1. Rubber-band Laplacian smoothing toward polyline neighbors.
+    // 1. Rubber-band Laplacian smoothing + optional 45-deg octilinear angle snap.
     unsigned int p = v_prev[i];
     unsigned int n = v_next[i];
     if (p != 0xFFFFFFFFu && n != 0xFFFFFFFFu) {
@@ -606,6 +607,20 @@ extern "C" __global__ void relax_verts_and_obs(
         float my = 0.5f * (vy[p] + vy[n]);
         dx += smooth_w * (mx - px);
         dy += smooth_w * (my - py);
+        if (octi_w > 0.0f) {
+            // Gently snap incoming vector (p -> i) toward nearest multiple of 45 deg.
+            float rx = px - vx[p];
+            float ry = py - vy[p];
+            float len = sqrtf(rx * rx + ry * ry);
+            if (len > 0.05f) {
+                float ang = atan2f(ry, rx);
+                float snap = roundf(ang / 0.78539816f) * 0.78539816f;
+                float tx = vx[p] + len * cosf(snap);
+                float ty = vy[p] + len * sinf(snap);
+                dx += octi_w * (tx - px);
+                dy += octi_w * (ty - py);
+            }
+        }
     }
 
     // 2. Exact analytic pad/drill AABB SDF repulsion.
@@ -685,6 +700,47 @@ __device__ __forceinline__ void closest_seg_seg(
     c2x = p2x + d2x * t; c2y = p2y + d2y * t;
 }
 
+extern "C" __global__ void relax_build_seg_grid(
+    const float* __restrict__ vx,
+    const float* __restrict__ vy,
+    const unsigned int* __restrict__ seg_a,
+    const unsigned int* __restrict__ seg_b,
+    const unsigned int* __restrict__ seg_layer,
+    unsigned int* __restrict__ grid_counts,
+    unsigned int* __restrict__ grid_entries,
+    unsigned int num_segs,
+    float bx0,
+    float by0,
+    float inv_cell,
+    unsigned int gnx,
+    unsigned int gny,
+    unsigned int max_per_cell,
+    float pad
+) {
+    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= num_segs) return;
+    unsigned int a = seg_a[i], b = seg_b[i];
+    unsigned int l = seg_layer[i];
+    float x0 = fminf(vx[a], vx[b]) - pad;
+    float x1 = fmaxf(vx[a], vx[b]) + pad;
+    float y0 = fminf(vy[a], vy[b]) - pad;
+    float y1 = fmaxf(vy[a], vy[b]) + pad;
+    int gx0 = max(0, min((int)gnx - 1, (int)floorf((x0 - bx0) * inv_cell)));
+    int gx1 = max(0, min((int)gnx - 1, (int)floorf((x1 - bx0) * inv_cell)));
+    int gy0 = max(0, min((int)gny - 1, (int)floorf((y0 - by0) * inv_cell)));
+    int gy1 = max(0, min((int)gny - 1, (int)floorf((y1 - by0) * inv_cell)));
+    unsigned int plane = gnx * gny;
+    for (int gy = gy0; gy <= gy1; ++gy) {
+        for (int gx = gx0; gx <= gx1; ++gx) {
+            unsigned int cell = l * plane + (unsigned int)gy * gnx + (unsigned int)gx;
+            unsigned int slot = atomicAdd(&grid_counts[cell], 1u);
+            if (slot < max_per_cell) {
+                grid_entries[cell * max_per_cell + slot] = i;
+            }
+        }
+    }
+}
+
 extern "C" __global__ void relax_seg_push_shove(
     const float* __restrict__ vx,
     const float* __restrict__ vy,
@@ -701,11 +757,19 @@ extern "C" __global__ void relax_seg_push_shove(
     const float* __restrict__ obs_hh,
     const unsigned int* __restrict__ obs_layer_mask,
     const unsigned int* __restrict__ obs_net,
+    const unsigned int* __restrict__ grid_counts,
+    const unsigned int* __restrict__ grid_entries,
     float* __restrict__ acc_dx,
     float* __restrict__ acc_dy,
     unsigned int num_verts,
     unsigned int num_segs,
     unsigned int num_obs,
+    float bx0,
+    float by0,
+    float inv_cell,
+    unsigned int gnx,
+    unsigned int gny,
+    unsigned int max_per_cell,
     float seg_req,
     float obs_req,
     float via_seg_req
@@ -775,47 +839,61 @@ extern "C" __global__ void relax_seg_push_shove(
         }
     }
 
-    // 3. Pairwise foreign segment-to-segment push-and-shove on the same layer.
-    for (unsigned int j = i + 1u; j < num_segs; ++j) {
-        if (seg_layer[j] != l1 || seg_net[j] == net1) continue;
-        unsigned int a2 = seg_a[j];
-        unsigned int b2 = seg_b[j];
-        float p2x = vx[a2], p2y = vy[a2];
-        float q2x = vx[b2], q2y = vy[b2];
+    // 3. Spatial-hashed foreign segment-to-segment push-and-shove on the same layer.
+    int gx0 = max(0, min((int)gnx - 1, (int)floorf((minx1 - bx0) * inv_cell)));
+    int gx1 = max(0, min((int)gnx - 1, (int)floorf((maxx1 - bx0) * inv_cell)));
+    int gy0 = max(0, min((int)gny - 1, (int)floorf((miny1 - by0) * inv_cell)));
+    int gy1 = max(0, min((int)gny - 1, (int)floorf((maxy1 - by0) * inv_cell)));
+    unsigned int plane = gnx * gny;
 
-        if (fmaxf(p2x, q2x) < minx1 || fminf(p2x, q2x) > maxx1 ||
-            fmaxf(p2y, q2y) < miny1 || fminf(p2y, q2y) > maxy1) {
-            continue;
+    for (int gy = gy0; gy <= gy1; ++gy) {
+        for (int gx = gx0; gx <= gx1; ++gx) {
+            unsigned int cell = l1 * plane + (unsigned int)gy * gnx + (unsigned int)gx;
+            unsigned int cnt = grid_counts[cell];
+            if (cnt > max_per_cell) cnt = max_per_cell;
+            const unsigned int* entries = grid_entries + cell * max_per_cell;
+            for (unsigned int k = 0u; k < cnt; ++k) {
+                unsigned int j = entries[k];
+                if (j <= i || seg_net[j] == net1) continue;
+                unsigned int a2 = seg_a[j];
+                unsigned int b2 = seg_b[j];
+                float p2x = vx[a2], p2y = vy[a2];
+                float q2x = vx[b2], q2y = vy[b2];
+
+                if (fmaxf(p2x, q2x) < minx1 || fminf(p2x, q2x) > maxx1 ||
+                    fmaxf(p2y, q2y) < miny1 || fminf(p2y, q2y) > maxy1) {
+                    continue;
+                }
+
+                float s, t, c1x, c1y, c2x, c2y;
+                closest_seg_seg(p1x, p1y, q1x, q1y, p2x, p2y, q2x, q2y, s, t, c1x, c1y, c2x, c2y);
+                float rx = c1x - c2x;
+                float ry = c1y - c2y;
+                float d = sqrtf(rx * rx + ry * ry);
+                if (d >= seg_req) continue;
+
+                float pen = fminf((seg_req - d) * 0.40f, 0.035f);
+                float nx, ny;
+                if (d > 1e-4f) {
+                    nx = rx / d;
+                    ny = ry / d;
+                } else {
+                    float len = sqrtf(seg_len2);
+                    nx = -d1y / len;
+                    ny = d1x / len;
+                    pen = 0.015f;
+                }
+
+                float fx = nx * pen;
+                float fy = ny * pen;
+                float w1a = (1.0f - s), w1b = s;
+                float w2a = (1.0f - t), w2b = t;
+                if (v_pinned[a1] == 0u) { atomicAdd(&acc_dx[a1], fx * w1a); atomicAdd(&acc_dy[a1], fy * w1a); }
+                if (v_pinned[b1] == 0u) { atomicAdd(&acc_dx[b1], fx * w1b); atomicAdd(&acc_dy[b1], fy * w1b); }
+                if (v_pinned[a2] == 0u) { atomicAdd(&acc_dx[a2], -fx * w2a); atomicAdd(&acc_dy[a2], -fy * w2a); }
+                if (v_pinned[b2] == 0u) { atomicAdd(&acc_dx[b2], -fx * w2b); atomicAdd(&acc_dy[b2], -fy * w2b); }
+            }
         }
-
-        float s, t, c1x, c1y, c2x, c2y;
-        closest_seg_seg(p1x, p1y, q1x, q1y, p2x, p2y, q2x, q2y, s, t, c1x, c1y, c2x, c2y);
-        float rx = c1x - c2x;
-        float ry = c1y - c2y;
-        float d = sqrtf(rx * rx + ry * ry);
-        if (d >= seg_req) continue;
-
-        float pen = fminf((seg_req - d) * 0.40f, 0.035f);
-        float nx, ny;
-        if (d > 1e-4f) {
-            nx = rx / d;
-            ny = ry / d;
-        } else {
-            // Crossing/overlapping segments: push gently perpendicular to segment 1.
-            float len = sqrtf(seg_len2);
-            nx = -d1y / len;
-            ny = d1x / len;
-            pen = 0.015f;
-        }
-
-        float fx = nx * pen;
-        float fy = ny * pen;
-        float w1a = (1.0f - s), w1b = s;
-        float w2a = (1.0f - t), w2b = t;
-        if (v_pinned[a1] == 0u) { atomicAdd(&acc_dx[a1], fx * w1a); atomicAdd(&acc_dy[a1], fy * w1a); }
-        if (v_pinned[b1] == 0u) { atomicAdd(&acc_dx[b1], fx * w1b); atomicAdd(&acc_dy[b1], fy * w1b); }
-        if (v_pinned[a2] == 0u) { atomicAdd(&acc_dx[a2], -fx * w2a); atomicAdd(&acc_dy[a2], -fy * w2a); }
-        if (v_pinned[b2] == 0u) { atomicAdd(&acc_dx[b2], -fx * w2b); atomicAdd(&acc_dy[b2], -fy * w2b); }
     }
 }
 
@@ -858,6 +936,7 @@ extern "C" __global__ void relax_apply_step(
         place_fn: CudaFunction,
         wave_fn: CudaFunction,
         relax_verts_fn: CudaFunction,
+        relax_grid_fn: CudaFunction,
         relax_segs_fn: CudaFunction,
         relax_apply_fn: CudaFunction,
     }
@@ -880,6 +959,9 @@ extern "C" __global__ void relax_apply_step(
             let relax_verts_fn = module
                 .load_function("relax_verts_and_obs")
                 .map_err(|e| e.to_string())?;
+            let relax_grid_fn = module
+                .load_function("relax_build_seg_grid")
+                .map_err(|e| e.to_string())?;
             let relax_segs_fn = module
                 .load_function("relax_seg_push_shove")
                 .map_err(|e| e.to_string())?;
@@ -893,6 +975,7 @@ extern "C" __global__ void relax_apply_step(
                 place_fn,
                 wave_fn,
                 relax_verts_fn,
+                relax_grid_fn,
                 relax_segs_fn,
                 relax_apply_fn,
             })
@@ -1156,6 +1239,24 @@ extern "C" __global__ void relax_apply_step(
         let mut d_dx = st.stream.alloc_zeros::<f32>(num_verts)?;
         let mut d_dy = st.stream.alloc_zeros::<f32>(num_verts)?;
 
+        // Spatial-hash grid per layer (2.0 mm cells, up to 96 segments/cell).
+        let max_layer = problem
+            .seg_layer
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1) as usize;
+        let cell_sz = 2.0f32;
+        let inv_cell = 1.0f32 / cell_sz;
+        let gnx = (((problem.x1 - problem.x0) / cell_sz).ceil() as u32).clamp(8, 128);
+        let gny = (((problem.y1 - problem.y0) / cell_sz).ceil() as u32).clamp(8, 128);
+        let max_per_cell = 96u32;
+        let total_grid_cells = (gnx as usize) * (gny as usize) * max_layer;
+        let mut d_grid_counts = st.stream.alloc_zeros::<u32>(total_grid_cells)?;
+        let mut d_grid_entries =
+            st.stream.alloc_zeros::<u32>(total_grid_cells * (max_per_cell as usize))?;
+
         let nv_u32 = num_verts as u32;
         let ns_u32 = num_segs as u32;
         let no_u32 = num_obs as u32;
@@ -1165,6 +1266,7 @@ extern "C" __global__ void relax_apply_step(
         let via_via_req = problem.via_diameter + problem.clearance + 0.16;
         let via_seg_req = 0.5 * problem.via_diameter + 0.5 * problem.trace_width + problem.clearance + 0.05;
         let seg_req = problem.trace_width + problem.clearance + 0.04;
+        let grid_pad = seg_req + 0.25;
 
         let vert_cfg = LaunchConfig {
             grid_dim: (nv_u32.div_ceil(256), 1, 1),
@@ -1183,7 +1285,30 @@ extern "C" __global__ void relax_apply_step(
         for iter in 0..iters {
             let progress = iter as f32 / (iters.saturating_sub(1).max(1) as f32);
             let smooth_w = 0.06 * (1.0 - 0.75 * progress);
+            let octi_w = if progress > 0.75 { 0.035 } else { 0.0 };
             let max_step = safe_max_step * (1.0 - 0.65 * progress);
+
+            // Rebuild spatial-hash grid every 10 iterations on GPU.
+            if iter % 10 == 0 {
+                st.stream.memset_zeros(&mut d_grid_counts)?;
+                let mut b = st.stream.launch_builder(&st.relax_grid_fn);
+                b.arg(&d_vx);
+                b.arg(&d_vy);
+                b.arg(&d_sa);
+                b.arg(&d_sb);
+                b.arg(&d_slayer);
+                b.arg(&mut d_grid_counts);
+                b.arg(&mut d_grid_entries);
+                b.arg(&ns_u32);
+                b.arg(&problem.x0);
+                b.arg(&problem.y0);
+                b.arg(&inv_cell);
+                b.arg(&gnx);
+                b.arg(&gny);
+                b.arg(&max_per_cell);
+                b.arg(&grid_pad);
+                unsafe { b.launch(seg_cfg)? };
+            }
 
             {
                 let mut b = st.stream.launch_builder(&st.relax_verts_fn);
@@ -1214,6 +1339,7 @@ extern "C" __global__ void relax_apply_step(
                 b.arg(&via_via_req);
                 b.arg(&problem.edge_clearance);
                 b.arg(&smooth_w);
+                b.arg(&octi_w);
                 unsafe { b.launch(vert_cfg)? };
             }
             {
@@ -1233,11 +1359,19 @@ extern "C" __global__ void relax_apply_step(
                 b.arg(&d_ohh);
                 b.arg(&d_omask);
                 b.arg(&d_onet);
+                b.arg(&d_grid_counts);
+                b.arg(&d_grid_entries);
                 b.arg(&mut d_dx);
                 b.arg(&mut d_dy);
                 b.arg(&nv_u32);
                 b.arg(&ns_u32);
                 b.arg(&no_u32);
+                b.arg(&problem.x0);
+                b.arg(&problem.y0);
+                b.arg(&inv_cell);
+                b.arg(&gnx);
+                b.arg(&gny);
+                b.arg(&max_per_cell);
                 b.arg(&seg_req);
                 b.arg(&trace_req);
                 b.arg(&via_seg_req);

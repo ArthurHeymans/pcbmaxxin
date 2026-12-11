@@ -1,5 +1,5 @@
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::time::Instant;
 
 use pcbmaxxin_core::{Board, Knobs, Side, TrackSegment, Via};
@@ -395,8 +395,8 @@ pub fn run_delaunay_routing(board: &mut Board, knobs: &Knobs) -> Result<RouteSum
         }
     }
 
-    // Build Prim-MST 2-pin connections per non-plane signal net.
-    let mut net_pads: HashMap<u32, Vec<usize>> = HashMap::new();
+    // Build Prim-MST 2-pin connections per non-plane signal net (BTreeMap for determinism).
+    let mut net_pads: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
     for (pidx, info) in pads.iter().enumerate() {
         if info.net_id == 0 || plane_nets.contains(&info.net_id) {
             continue;
@@ -751,7 +751,7 @@ pub fn run_delaunay_routing(board: &mut Board, knobs: &Knobs) -> Result<RouteSum
         .collect();
 
     // 7. Planar slot ordering + 8-pass adjacent-swap gate sifting to untangle braid crossings.
-    let mut gate_users: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
+    let mut gate_users: BTreeMap<usize, Vec<(usize, usize)>> = BTreeMap::new();
     for (p_idx, path) in chord_paths.iter().enumerate() {
         for (step_idx, &u) in path.iter().enumerate() {
             let local = u % per_layer;
@@ -777,7 +777,7 @@ pub fn run_delaunay_routing(board: &mut Board, knobs: &Knobs) -> Result<RouteSum
         (geom.ax + ux * d, geom.ay + uy * d)
     };
 
-    let mut gate_orders: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
+    let mut gate_orders: BTreeMap<usize, Vec<(usize, usize)>> = BTreeMap::new();
     let mut slot_pos: HashMap<(usize, usize), (f64, f64)> = HashMap::new();
 
     // Initial 2-pass projection sort.
