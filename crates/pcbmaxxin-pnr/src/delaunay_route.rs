@@ -54,6 +54,34 @@ struct Connection {
     dst_world: (f64, f64),
 }
 
+#[derive(Debug, Clone, Copy)]
+struct FaceChord {
+    conn_idx: usize,
+    net_id: u32,
+    u: usize,
+    v: usize,
+}
+
+fn orient2d(a: (f64, f64), b: (f64, f64), c: (f64, f64)) -> f64 {
+    (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)
+}
+
+/// True when two chords `(u1, v1)` and `(u2, v2)` strictly cross in the interior of a triangle.
+fn chords_cross(u1: usize, v1: usize, u2: usize, v2: usize, node_xy: &[(f64, f64)]) -> bool {
+    if u1 == u2 || u1 == v2 || v1 == u2 || v1 == v2 {
+        return false;
+    }
+    let a = node_xy[u1];
+    let b = node_xy[v1];
+    let c = node_xy[u2];
+    let d = node_xy[v2];
+    let o1 = orient2d(a, b, c);
+    let o2 = orient2d(a, b, d);
+    let o3 = orient2d(c, d, a);
+    let o4 = orient2d(c, d, b);
+    (o1 * o2 < -1e-9) && (o3 * o4 < -1e-9)
+}
+
 struct AstarScratch {
     seen_epoch: Vec<u32>,
     g_score: Vec<u32>,
@@ -394,19 +422,43 @@ pub fn run_delaunay_routing(board: &mut Board, knobs: &Knobs) -> Result<RouteSum
         da.total_cmp(&db)
     });
 
-    // 5. Negotiated-congestion PathFinder on the Delaunay gate graph.
+    // 5. Planar crossing-aware negotiated-congestion PathFinder on the Delaunay gate graph.
     let mut occ = vec![0u16; total_nodes];
     let mut hist = vec![0u32; total_nodes];
     let mut face_via_occ = vec![0u16; nfaces];
+    let mut face_via_net = vec![0u32; nfaces];
+    let mut face_chords: Vec<Vec<FaceChord>> = vec![Vec::new(); nlayers * nfaces];
     let mut paths: Vec<Vec<usize>> = vec![Vec::new(); connections.len()];
     let mut scratch = AstarScratch::new(total_nodes);
     let max_iters = knobs.route.max_iterations.max(1);
     let mut iterations = 0usize;
     let mut remaining_overuse = 0usize;
 
+    let path_has_crossing = |path: &[usize], net_id: u32, fc: &[Vec<FaceChord>]| -> bool {
+        for w in path.windows(3) {
+            let (u, f_node, v) = (w[0], w[1], w[2]);
+            let l = f_node / per_layer;
+            if u / per_layer != l || v / per_layer != l {
+                continue;
+            }
+            let local = f_node % per_layer;
+            if local < npads || local >= npads + nfaces {
+                continue;
+            }
+            let f_idx = local - npads;
+            if fc[l * nfaces + f_idx]
+                .iter()
+                .any(|c| c.net_id != net_id && chords_cross(u, v, c.u, c.v, &node_xy))
+            {
+                return true;
+            }
+        }
+        false
+    };
+
     for iter in 0..max_iters {
         iterations = iter + 1;
-        let pres_fac = 120u32 + (iter as u32) * 180u32;
+        let pres_fac = 140u32 + (iter as u32) * 220u32;
 
         for idx in 0..connections.len() {
             let conn = &connections[idx];
@@ -421,12 +473,13 @@ pub fn run_delaunay_routing(board: &mut Board, knobs: &Knobs) -> Result<RouteSum
                     } else {
                         false
                     }
-                });
+                })
+                || path_has_crossing(&paths[idx], conn.net_id, &face_chords);
             if !needs_route {
                 continue;
             }
 
-            // Rip up old path.
+            // Rip up old path, vias, and triangle chords.
             for &u in &paths[idx] {
                 occ[u] = occ[u].saturating_sub(1);
             }
@@ -435,6 +488,20 @@ pub fn run_delaunay_routing(board: &mut Board, knobs: &Knobs) -> Result<RouteSum
                     let f = (w[0] % per_layer).saturating_sub(npads);
                     if f < nfaces {
                         face_via_occ[f] = face_via_occ[f].saturating_sub(1);
+                        if face_via_occ[f] == 0 {
+                            face_via_net[f] = 0;
+                        }
+                    }
+                }
+            }
+            for w in paths[idx].windows(3) {
+                let f_node = w[1];
+                let l = f_node / per_layer;
+                if w[0] / per_layer == l && w[2] / per_layer == l {
+                    let local = f_node % per_layer;
+                    if local >= npads && local < npads + nfaces {
+                        let f_idx = local - npads;
+                        face_chords[l * nfaces + f_idx].retain(|c| c.conn_idx != idx);
                     }
                 }
             }
@@ -449,6 +516,8 @@ pub fn run_delaunay_routing(board: &mut Board, knobs: &Knobs) -> Result<RouteSum
                 &occ,
                 &hist,
                 &face_via_occ,
+                &face_via_net,
+                &face_chords,
                 per_layer,
                 npads,
                 nfaces,
@@ -465,10 +534,44 @@ pub fn run_delaunay_routing(board: &mut Board, knobs: &Knobs) -> Result<RouteSum
                         let f = (w[0] % per_layer).saturating_sub(npads);
                         if f < nfaces {
                             face_via_occ[f] = face_via_occ[f].saturating_add(1);
+                            face_via_net[f] = conn.net_id;
+                        }
+                    }
+                }
+                for w in p.windows(3) {
+                    let f_node = w[1];
+                    let l = f_node / per_layer;
+                    if w[0] / per_layer == l && w[2] / per_layer == l {
+                        let local = f_node % per_layer;
+                        if local >= npads && local < npads + nfaces {
+                            let f_idx = local - npads;
+                            face_chords[l * nfaces + f_idx].push(FaceChord {
+                                conn_idx: idx,
+                                net_id: conn.net_id,
+                                u: w[0],
+                                v: w[2],
+                            });
                         }
                     }
                 }
                 paths[idx] = p;
+            }
+        }
+
+        let mut crossing_count = 0usize;
+        for (lf, chords) in face_chords.iter().enumerate() {
+            for i in 0..chords.len() {
+                for j in (i + 1)..chords.len() {
+                    if chords[i].net_id != chords[j].net_id
+                        && chords_cross(chords[i].u, chords[i].v, chords[j].u, chords[j].v, &node_xy)
+                    {
+                        crossing_count += 1;
+                        let l = lf / nfaces;
+                        let f = lf % nfaces;
+                        let fn_id = face_node(l, f);
+                        hist[fn_id] = hist[fn_id].saturating_add(200);
+                    }
+                }
             }
         }
 
@@ -477,7 +580,8 @@ pub fn run_delaunay_routing(board: &mut Board, knobs: &Knobs) -> Result<RouteSum
             .zip(node_cap.iter())
             .filter(|&(&o, &c)| o > c)
             .count()
-            + face_via_occ.iter().filter(|&&o| o > 1).count();
+            + face_via_occ.iter().filter(|&&o| o > 1).count()
+            + crossing_count;
         let unrouted = paths.iter().filter(|p| p.is_empty()).count();
         if remaining_overuse == 0 && unrouted == 0 {
             break;
@@ -646,6 +750,8 @@ fn astar_delaunay(
     occ: &[u16],
     hist: &[u32],
     face_via_occ: &[u16],
+    face_via_net: &[u32],
+    face_chords: &[Vec<FaceChord>],
     per_layer: usize,
     npads: usize,
     nfaces: usize,
@@ -687,6 +793,13 @@ fn astar_delaunay(
 
         let gu = scratch.g_score[u];
         let lu = u / per_layer;
+        let local_u = u % per_layer;
+        let u_is_face = local_u >= npads && local_u < npads + nfaces;
+        let prev_u = if u != src {
+            Some(scratch.parent[u] as usize)
+        } else {
+            None
+        };
 
         for &(v, edge_cost) in &adj[u] {
             let local_v = v % per_layer;
@@ -698,13 +811,34 @@ fn astar_delaunay(
             let via_pen = if lu != lv {
                 let f = local_v.saturating_sub(npads);
                 if f < nfaces && face_via_occ[f] > 0 {
-                    pres_fac * 4 * (face_via_occ[f] as u32)
+                    pres_fac * 6 * (face_via_occ[f] as u32)
                 } else {
                     0
                 }
             } else {
                 0
             };
+
+            // Penalize geometric chord crossings & foreign via collisions inside triangle `u`.
+            let mut cross_pen = 0u32;
+            if u_is_face && lu == lv {
+                let f_idx = local_u - npads;
+                if face_via_occ[f_idx] > 0 && face_via_net[f_idx] != net_id {
+                    cross_pen = cross_pen.saturating_add(pres_fac * 4);
+                }
+                if let Some(pu) = prev_u
+                    && pu / per_layer == lu
+                {
+                    let crossings = face_chords[lu * nfaces + f_idx]
+                        .iter()
+                        .filter(|c| c.net_id != net_id && chords_cross(pu, v, c.u, c.v, node_xy))
+                        .count() as u32;
+                    if crossings > 0 {
+                        cross_pen = cross_pen.saturating_add(pres_fac * 10 * crossings);
+                    }
+                }
+            }
+
             let pres_pen = if occ[v] >= node_cap[v] {
                 pres_fac * ((occ[v] - node_cap[v] + 1) as u32)
             } else {
@@ -714,7 +848,8 @@ fn astar_delaunay(
                 .saturating_add(edge_cost)
                 .saturating_add(hist[v])
                 .saturating_add(pres_pen)
-                .saturating_add(via_pen);
+                .saturating_add(via_pen)
+                .saturating_add(cross_pen);
             let prev_g = if scratch.seen_epoch[v] == epoch {
                 scratch.g_score[v]
             } else {
