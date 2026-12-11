@@ -1,0 +1,91 @@
+"""Run the same KiCad checks on original and generated boards, in isolated projects."""
+import argparse
+import collections
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+PINS = {name: digest for digest, name in (s.split() for s in (HERE/'inputs.sha256').read_text().splitlines())}
+
+
+def stage(name, src, dest):
+    if hashlib.sha256(src.read_bytes()).hexdigest() != PINS[name]:
+        raise ValueError(f'Unexpected input: {src}')
+    shutil.copyfile(src, dest)
+
+
+def drc(board):
+    report = board.with_suffix('.json')
+    subprocess.run(['kicad-cli', 'pcb', 'drc', '--format', 'json', '--severity-all',
+                    '--refill-zones', '-o', report, board], check=True, stdout=subprocess.DEVNULL)
+    try:
+        data = json.loads(report.read_text())
+    except (OSError, ValueError) as error:
+        raise RuntimeError(f'Cannot read KiCad report {report}') from error
+    violations = collections.Counter(v['type'] for v in data['violations'])
+    errors = collections.Counter(v['type'] for v in data['violations']
+                                 if v['severity'] == 'error' or v['type'] in ('track_dangling', 'via_dangling'))
+    return {'unconnected': len(data['unconnected_items']), 'violations': violations, 'errors': errors}
+
+
+def run(args, name):
+    folder = args.output.resolve() / name
+    folder.mkdir(parents=True, exist_ok=False)
+    src = args.boards / name
+    if name == 'bl616cl-devboard' and not src.with_suffix('.kicad_pcb').exists():
+        src = HERE.parent.parent / 'bl616cl' / name
+    original = folder / 'original.kicad_pcb'
+    stage(name+'.kicad_pcb', src.with_suffix('.kicad_pcb'), original)
+    project = original.with_suffix('.kicad_pro')
+    if name+'.kicad_pro' in PINS:
+        pro = HERE/'ulx3s.kicad_pro' if name == 'ulx3s' else src.with_suffix('.kicad_pro')
+        stage(name+'.kicad_pro', pro, project)
+    result = {'board': name, 'kicad': subprocess.check_output(['kicad-cli', 'version'], text=True).strip(),
+              'original': drc(original)}
+    for engine in args.engines.split(','):
+        if engine == 'original':
+            continue
+        out = folder / (engine+'.kicad_pcb')
+        if project.exists():
+            shutil.copyfile(project, out.with_suffix('.kicad_pro'))
+        cmd = [args.binary.resolve(), engine, original, '-o', out]
+        if engine == 'ocean':
+            u, iters = (16, 360) if name == 'bl616cl-devboard' else (8, 300)
+            cmd += ['--pitch', '0.25', '--universes', str(u), '--shove-iters', str(iters)]
+        elif engine == 'freeroute':
+            cmd += ['--passes', '12']
+        else:
+            raise ValueError(engine)
+        start = time.monotonic()
+        with (folder/(engine+'.log')).open('w') as log:
+            subprocess.run(cmd, check=True, stdout=log, stderr=subprocess.STDOUT, cwd=folder,
+                           env=dict(os.environ, TMPDIR=str(folder)), timeout=args.timeout)
+        elapsed = time.monotonic() - start
+        result[engine] = dict(drc(out), seconds=round(elapsed, 2))
+    print(json.dumps(result, sort_keys=True), flush=True)
+    (folder/'results.json').write_text(json.dumps(result, indent=2, sort_keys=True)+'\n')
+    if 'ocean' in result:
+        return result['ocean']['unconnected'] or result['ocean']['errors'] - result['original']['errors']
+    return False
+
+
+if __name__ == '__main__':
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('names', nargs='+', choices=[Path(f).stem for f in PINS if f.endswith('.kicad_pcb')])
+    p.add_argument('--boards', type=Path, default=HERE/'boards')
+    p.add_argument('--binary', type=Path, default=HERE.parent/'target/release/pcbmaxxin')
+    p.add_argument('--output', type=Path, default=None)
+    p.add_argument('--engines', default='ocean', help='original, ocean, freeroute or comma-separated list')
+    p.add_argument('--timeout', type=int, default=1200)
+    args = p.parse_args()
+    args.output = args.output or Path(tempfile.mkdtemp(prefix='ocean-'))
+    print(args.output, flush=True)
+    failures = [name for name in args.names if run(args, name)]
+    if failures:
+        raise SystemExit('Open connections or increased error counts: '+', '.join(failures))
