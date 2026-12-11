@@ -607,7 +607,7 @@ pub fn run_ocean_routing(
         (r * r).ceil() as isize
     };
 
-    let base_via_cost_mm = knobs.route.via_cost.max(32.0) as f64;
+    let base_via_cost_mm = knobs.route.via_cost.max(40.0) as f64;
     let num_u = universes.max(1);
 
     let best_universe: UniverseResult = if use_gpu_wave {
@@ -616,7 +616,7 @@ pub fn run_ocean_routing(
         let gpu_u = num_u.min(3);
         (0..gpu_u)
             .map(|u_id| {
-                let u_via_mm = base_via_cost_mm + (u_id % 3) as f64 * 16.0;
+                let u_via_mm = base_via_cost_mm + (u_id % 3) as f64 * 20.0;
                 let u_via_steps = ((u_via_mm / pitch) * 10.0).round() as u32;
                 run_gpu_wave_universe(
                     u_id,
@@ -640,8 +640,8 @@ pub fn run_ocean_routing(
         (0..num_u)
             .into_par_iter()
             .map(|u_id| {
-                // Sweep via cost across universes (32, 48, 64, 80 mm) so low-via solutions win for free!
-                let u_via_mm = base_via_cost_mm + (u_id % 4) as f64 * 16.0;
+                // Sweep via cost across universes (40, 60, 80, 100 mm) so low-via solutions win for free!
+                let u_via_mm = base_via_cost_mm + (u_id % 4) as f64 * 20.0;
                 let u_via_steps = ((u_via_mm / pitch) * 10.0).round() as u32;
                 run_single_universe(
                     u_id,
@@ -1331,7 +1331,24 @@ pub fn run_ocean_routing(
         }
         prune_hard_shorts(&mut chains, &mut sig_vias, &obstacles, &sig_layers, &raw_pad_pts);
         sync_via_obstacles(&mut obstacles, &sig_vias);
-        // Post-prune atomic 1-2 blocker ripup & reroute at 0.125mm: strictly reduces unconnected with 0 shorts!
+        // Reconnect any chain pruned by `prune_hard_shorts` at 0.125mm, then run atomic 1-2 blocker rescue!
+        let post_added = rescue_unconnected_conns(
+            &conns,
+            &port_to_raw,
+            &mut chains,
+            &mut sig_vias,
+            &obstacles,
+            pad_obs_len,
+            base_obs_len,
+            board,
+            knobs,
+            &sig_layers,
+            all_layers_mask,
+            0.125,
+        );
+        if post_added > 0 {
+            sync_via_obstacles(&mut obstacles, &sig_vias);
+        }
         let blocker_rescued = atomic_blocker_rescue(
             &conns,
             &port_to_raw,
@@ -1346,7 +1363,18 @@ pub fn run_ocean_routing(
             all_layers_mask,
             &raw_pad_pts,
         );
-        if blocker_rescued > 0 {
+        if post_added > 0 || blocker_rescued > 0 {
+            sync_via_obstacles(&mut obstacles, &sig_vias);
+            let _ = eliminate_vias_single_layer_astar(
+                &mut chains,
+                &mut sig_vias,
+                &obstacles,
+                board,
+                knobs,
+                &sig_layers,
+                &raw_pad_pts,
+                knobs.route.clearance_mm,
+            );
             sync_via_obstacles(&mut obstacles, &sig_vias);
             if shove_iters > 0 {
                 gpu_shove_ms += run_gpu_shove_pass(
@@ -1355,7 +1383,7 @@ pub fn run_ocean_routing(
                     board,
                     knobs,
                     &sig_layers,
-                    180,
+                    200,
                 );
             }
         }
@@ -1415,7 +1443,10 @@ pub fn run_ocean_routing(
         let dup = final_vias
             .iter()
             .chain(dedup_sig_vias.iter())
-            .any(|e| (e.x - v.x).hypot(e.y - v.y) < 0.10);
+            .any(|e| {
+                let d = (e.x - v.x).hypot(e.y - v.y);
+                d < 0.10 || (e.net_id == v.net_id && d < 0.32)
+            });
         if !dup {
             dedup_sig_vias.push(v);
         }
@@ -4112,7 +4143,7 @@ fn rescue_unconnected_conns(
     // Exact cell-center rounded-box obstacle rasterization:
     // Use `0.25 mm` on ultra-fine 0.125mm pitch (unblocks 0.50mm USB-C/QFN twin pins; GPU shove polishes to 0.30mm!).
     let pad_inf = 0.5 * knobs.route.trace_width_mm + 0.85 * knobs.route.clearance_mm;
-    let via_inf = 0.5 * knobs.route.via_diameter_mm + knobs.route.clearance_mm + 0.03;
+    let via_inf = 0.5 * knobs.route.via_diameter_mm + knobs.route.clearance_mm + 0.05;
     for (o_idx, obs) in obstacles.iter().enumerate() {
         let is_escape = o_idx >= pad_obs_len && o_idx < base_obs_len;
         let cur_inf = if is_escape { 0.04 } else { pad_inf };
@@ -4235,22 +4266,31 @@ fn rescue_unconnected_conns(
         }
     }
     for v in sig_vias.iter() {
-        let rx = 0.5 * v.size + via_inf;
-        let gx0 = (((v.x - rx - x0) / f_pitch).floor() as isize).clamp(0, (nx - 1) as isize) as usize;
-        let gx1 = (((v.x + rx - x0) / f_pitch).ceil() as isize).clamp(0, (nx - 1) as isize) as usize;
-        let gy0 = (((v.y - rx - y0) / f_pitch).floor() as isize).clamp(0, (ny - 1) as isize) as usize;
-        let gy1 = (((v.y + rx - y0) / f_pitch).ceil() as isize).clamp(0, (ny - 1) as isize) as usize;
+        let r_via = v.size + knobs.route.clearance_mm + 0.05;
+        let r_trace = 0.5 * v.size + 0.5 * knobs.route.trace_width_mm + knobs.route.clearance_mm + 0.015;
+        let gx0 = (((v.x - r_via - x0) / f_pitch).floor() as isize).clamp(0, (nx - 1) as isize) as usize;
+        let gx1 = (((v.x + r_via - x0) / f_pitch).ceil() as isize).clamp(0, (nx - 1) as isize) as usize;
+        let gy0 = (((v.y - r_via - y0) / f_pitch).floor() as isize).clamp(0, (ny - 1) as isize) as usize;
+        let gy1 = (((v.y + r_via - y0) / f_pitch).ceil() as isize).clamp(0, (ny - 1) as isize) as usize;
         for gy in gy0..=gy1 {
+            let cy = y0 + gy as f64 * f_pitch;
+            let dy = cy - v.y;
             for gx in gx0..=gx1 {
-                f_via_static[gy * nx + gx] = u32::MAX;
-                for l in 0..nlayers {
-                    let idx = l * n2d + gy * nx + gx;
-                    let cur = f_static[idx];
-                    f_static[idx] = if cur == 0 || cur == v.net_id {
-                        v.net_id
-                    } else {
-                        u32::MAX
-                    };
+                let cx = x0 + gx as f64 * f_pitch;
+                let dist = (cx - v.x).hypot(dy);
+                if dist < r_via {
+                    f_via_static[gy * nx + gx] = u32::MAX;
+                }
+                if dist < r_trace {
+                    for l in 0..nlayers {
+                        let idx = l * n2d + gy * nx + gx;
+                        let cur = f_static[idx];
+                        f_static[idx] = if cur == 0 || cur == v.net_id {
+                            v.net_id
+                        } else {
+                            u32::MAX
+                        };
+                    }
                 }
             }
         }
@@ -4402,7 +4442,7 @@ fn prepend_append_axial_pad_exits(
         .find(|&&(nid, px, py, _, _)| nid == net_id && (px - pts[0].0).hypot(py - pts[0].1) < 0.06)
     {
         let vert = hh > hw;
-        let exit_dist = (if vert { hh } else { hw }) + 0.20;
+        let exit_dist = (if vert { hh } else { hw }) + 0.34;
         // Pick the first point beyond `exit_dist` (or the last point) to determine exit direction.
         let target_idx = pts
             .iter()
@@ -4449,7 +4489,7 @@ fn prepend_append_axial_pad_exits(
             .find(|&&(nid, px, py, _, _)| nid == net_id && (px - pts[last].0).hypot(py - pts[last].1) < 0.06)
         {
             let vert = hh > hw;
-            let exit_dist = (if vert { hh } else { hw }) + 0.20;
+            let exit_dist = (if vert { hh } else { hw }) + 0.34;
             let target_idx = pts
                 .iter()
                 .enumerate()
