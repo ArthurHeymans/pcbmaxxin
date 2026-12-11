@@ -85,8 +85,9 @@ pub fn run_template_fanout(board: &Board, knobs: &Knobs) -> FanoutResult {
         let s_r = rad.sin().abs();
         for pad in &fp.pads {
             let (wx, wy) = fp.pad_world_pos(pad);
-            let hw = 0.5 * (pad.size_x * c_r + pad.size_y * s_r);
-            let hh = 0.5 * (pad.size_x * s_r + pad.size_y * c_r);
+            let (pw, ph) = pad.world_size();
+            let hw = 0.5 * pw;
+            let hh = 0.5 * ph;
             let mask = if pad.thru_hole {
                 all_layers_mask
             } else {

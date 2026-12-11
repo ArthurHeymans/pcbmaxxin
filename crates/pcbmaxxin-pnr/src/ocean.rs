@@ -241,8 +241,7 @@ pub fn run_ocean_routing(
             };
         for pad in &fp.pads {
             let (px, py) = fp.pad_world_pos(pad);
-            let pw = pad.size_x * rc + pad.size_y * rs;
-            let ph = pad.size_x * rs + pad.size_y * rc;
+            let (pw, ph) = pad.world_size();
             let mask = if pad.thru_hole { all_layers_mask } else { smd_mask };
             obstacles.push(StaticObs {
                 x: px as f32,
@@ -832,8 +831,7 @@ pub fn run_ocean_routing(
             if pad.thru_hole || pad.net_id == 0 {
                 continue;
             }
-            let pw = pad.size_x * rc + pad.size_y * rs;
-            let ph = pad.size_x * rs + pad.size_y * rc;
+            let (pw, ph) = pad.world_size();
             if (ph - pw).abs() > 0.05 {
                 let (px, py) = fp.pad_world_pos(pad);
                 pad_extents.push((pad.net_id, px, py, 0.5 * pw, 0.5 * ph));
@@ -4194,8 +4192,7 @@ fn ripup_clearance_violators(
                 if pad.thru_hole || pad.net_id != ch.net_id {
                     continue;
                 }
-                let pw = pad.size_x * rc + pad.size_y * rs;
-                let ph = pad.size_x * rs + pad.size_y * rc;
+                let (pw, ph) = pad.world_size();
                 if (ph - pw).abs() > 0.05 {
                     let (px, py) = fp.pad_world_pos(pad);
                     pad_extents.push((pad.net_id, px, py, 0.5 * pw, 0.5 * ph));
@@ -4735,8 +4732,7 @@ fn rescue_unconnected_conns(
                 if pad.thru_hole || pad.net_id != conn.net_id {
                     continue;
                 }
-                let pw = pad.size_x * rc + pad.size_y * rs;
-                let ph = pad.size_x * rs + pad.size_y * rc;
+                let (pw, ph) = pad.world_size();
                 if (ph - pw).abs() > 0.05 {
                     let (px, py) = fp.pad_world_pos(pad);
                     pad_extents.push((pad.net_id, px, py, 0.5 * pw, 0.5 * ph));
@@ -4952,8 +4948,7 @@ fn align_pad_exits(
             if pad.thru_hole || pad.net_id == 0 {
                 continue;
             }
-            let pw = pad.size_x * rc + pad.size_y * rs;
-            let ph = pad.size_x * rs + pad.size_y * rc;
+            let (pw, ph) = pad.world_size();
             if (ph - pw).abs() > 0.05 {
                 let (px, py) = fp.pad_world_pos(pad);
                 pad_axes.push((pad.net_id, px, py, 0.5 * pw, 0.5 * ph));

@@ -61,8 +61,24 @@ pub struct Pad {
     pub local_y: f64,
     pub size_x: f64,
     pub size_y: f64,
+    /// KiCad absolute world rotation of the pad in degrees (3rd arg of `(pad ... (at x y [rot]))`, default 0).
+    #[serde(default)]
+    pub rot_deg: f64,
     pub net_id: u32,
     pub thru_hole: bool,
+}
+
+impl Pad {
+    /// World-space bounding `(width, height)` of the pad using its exact KiCad world rotation.
+    pub fn world_size(&self) -> (f64, f64) {
+        let rad = self.rot_deg.to_radians();
+        let rc = rad.cos().abs();
+        let rs = rad.sin().abs();
+        (
+            self.size_x * rc + self.size_y * rs,
+            self.size_x * rs + self.size_y * rc,
+        )
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -221,6 +237,7 @@ impl Board {
         // Extract per-footprint courtyard extents and KiCad 10 string pad nets from the lossless CST.
         let cst_courtyards = extract_courtyards_from_cst(doc.cst().nodes.first());
         let cst_pad_nets = extract_pad_nets_from_cst(doc.cst().nodes.first());
+        let cst_pad_rots = extract_pad_rots_from_cst(doc.cst().nodes.first());
 
         let footprints: Vec<Footprint> = ast
             .footprints
@@ -234,6 +251,7 @@ impl Board {
                     _ => Side::Front,
                 };
                 let fp_cst_nets = cst_pad_nets.get(index);
+                let fp_cst_rots = cst_pad_rots.get(index);
                 let pads: Vec<Pad> = fp
                     .pads
                     .iter()
@@ -241,6 +259,9 @@ impl Board {
                     .map(|(pad_idx, p)| {
                         let [local_x, local_y] = p.at.unwrap_or([0.0, 0.0]);
                         let [size_x, size_y] = p.size.unwrap_or([0.5, 0.5]);
+                        let pad_rot = fp_cst_rots
+                            .and_then(|v| v.get(pad_idx).copied())
+                            .unwrap_or(0.0);
                         let thru_hole = matches!(
                             p.pad_type.as_deref(),
                             Some("thru_hole") | Some("np_thru_hole")
@@ -260,6 +281,7 @@ impl Board {
                             local_y,
                             size_x,
                             size_y,
+                            rot_deg: pad_rot,
                             net_id,
                             thru_hole,
                         }
@@ -850,6 +872,45 @@ fn extract_zone_layers_from_cst(
         }
     }
     (map, bboxes)
+}
+
+fn extract_pad_rots_from_cst(root: Option<&Node>) -> Vec<Vec<f64>> {
+    let Some(Node::List { items, .. }) = root else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter(|n| list_head(n) == Some("footprint"))
+        .map(|fp_node| {
+            let Node::List { items: children, .. } = fp_node else {
+                return Vec::new();
+            };
+            children
+                .iter()
+                .filter(|c| list_head(c) == Some("pad"))
+                .map(|pad_node| {
+                    let Node::List { items: p_items, .. } = pad_node else {
+                        return 0.0;
+                    };
+                    p_items
+                        .iter()
+                        .find_map(|sub| {
+                            if list_head(sub) != Some("at") {
+                                return None;
+                            }
+                            let Node::List { items: a_items, .. } = sub else {
+                                return None;
+                            };
+                            a_items
+                                .get(3)
+                                .and_then(atom_str)
+                                .and_then(|s| s.parse::<f64>().ok())
+                        })
+                        .unwrap_or(0.0)
+                })
+                .collect()
+        })
+        .collect()
 }
 
 fn extract_pad_nets_from_cst(root: Option<&Node>) -> Vec<Vec<Option<String>>> {
