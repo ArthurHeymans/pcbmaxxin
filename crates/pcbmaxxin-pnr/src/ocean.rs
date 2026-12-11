@@ -1471,9 +1471,10 @@ pub fn run_ocean_routing(
             prune_hard_shorts(&mut chains, &mut sig_vias, &obstacles, &sig_layers, &raw_pad_pts);
             sync_via_obstacles(&mut obstacles, &sig_vias);
         }
-        // Final exact 1D clearance-zeroing nudge + 2-layer clearance fallback for any last violators!
-        zero_clearance_nudge(&mut chains, &obstacles, &sig_layers, eff_clr);
-        ripup_clearance_violators(
+        // Final exact 0.0625mm (8 cells = 0.50mm pitch!) local-window micro-rescue + clearance zeroing!
+        let micro_rescued = micro_rescue_unconnected(
+            &conns,
+            &port_to_raw,
             &mut chains,
             &mut sig_vias,
             &obstacles,
@@ -1481,7 +1482,34 @@ pub fn run_ocean_routing(
             knobs,
             &sig_layers,
             all_layers_mask,
-            true,
+            &pad_extents,
+        );
+        if micro_rescued > 0 {
+            sync_via_obstacles(&mut obstacles, &sig_vias);
+            if shove_iters > 0 {
+                gpu_shove_ms += run_gpu_shove_pass(
+                    &mut chains,
+                    &obstacles,
+                    board,
+                    knobs,
+                    &sig_layers,
+                    200,
+                );
+            }
+            prune_hard_shorts(&mut chains, &mut sig_vias, &obstacles, &sig_layers, &raw_pad_pts);
+            sync_via_obstacles(&mut obstacles, &sig_vias);
+        }
+        zero_clearance_nudge(&mut chains, &obstacles, &sig_layers, eff_clr);
+        micro_zero_clearance(
+            &mut chains,
+            &mut sig_vias,
+            &obstacles,
+            board,
+            knobs,
+            &sig_layers,
+            all_layers_mask,
+            &pad_extents,
+            eff_clr,
         );
         sync_via_obstacles(&mut obstacles, &sig_vias);
         zero_clearance_nudge(&mut chains, &obstacles, &sig_layers, eff_clr);
@@ -4501,7 +4529,7 @@ fn rescue_unconnected_conns(
         (r * r).ceil() as isize
     };
     let f_via_mm = if f_pitch <= 0.15 {
-        12.0f64
+        28.0f64
     } else {
         knobs.route.via_cost.max(36.0) as f64
     };
@@ -5093,7 +5121,7 @@ fn atomic_blocker_rescue(
         }
         let mut cands: Vec<(u32, f64)> = net_dist.into_iter().collect();
         cands.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(Ordering::Equal));
-        let max_k = cands.len().min(3);
+        let max_k = cands.len().min(1);
 
         for k in 1..=max_k {
             let victim_nets: HashSet<u32> = cands.iter().take(k).map(|&(nid, _)| nid).collect();
@@ -5226,4 +5254,493 @@ fn zero_clearance_nudge(
             }
         }
     }
+}
+
+/// Fast local-window `0.0625 mm` (`62.5 um`, exact 8 cells = `0.50 mm` pitch!) 8-direction
+/// octilinear A* micro-router for a single `(src_xy -> dst_xy)` pair.
+/// Rasterizes ONLY static obstacles, foreign chains (excluding `skip_chain`), and vias intersecting
+/// the local bounding box (`±margin_mm`), so each call takes `~5–25 ms`!
+#[allow(clippy::too_many_arguments)]
+fn local_micro_astar(
+    net_id: u32,
+    src_xy: (f64, f64),
+    src_mask: u32,
+    dst_xy: (f64, f64),
+    dst_mask: u32,
+    chains: &[OctiChain],
+    skip_chain: Option<usize>,
+    sig_vias: &[Via],
+    obstacles: &[StaticObs],
+    board: &Board,
+    knobs: &Knobs,
+    sig_layers: &[String],
+    all_layers_mask: u32,
+    pad_extents: &[(u32, f64, f64, f64, f64)],
+    pad_inf: f64,
+    seg_r_mm: f64,
+    allow_vias: bool,
+    margin_mm: f64,
+) -> Option<(Vec<OctiChain>, Vec<Via>)> {
+    let pitch = 0.0625f64;
+    let bx0 = (src_xy.0.min(dst_xy.0) - margin_mm).max(board.outline.x0 + 0.55);
+    let by0 = (src_xy.1.min(dst_xy.1) - margin_mm).max(board.outline.y0 + 0.55);
+    let bx1 = (src_xy.0.max(dst_xy.0) + margin_mm).min(board.outline.x1 - 0.55);
+    let by1 = (src_xy.1.max(dst_xy.1) + margin_mm).min(board.outline.y1 - 0.55);
+    let nx = ((bx1 - bx0) / pitch).ceil() as usize + 1;
+    let ny = ((by1 - by0) / pitch).ceil() as usize + 1;
+    if nx < 4 || ny < 4 || nx * ny > 180_000 {
+        return None;
+    }
+    let nlayers = sig_layers.len().min(8);
+    let n2d = nx * ny;
+    let to_grid = |xy: (f64, f64)| -> (usize, usize) {
+        let gx = (((xy.0 - bx0) / pitch).round() as isize).clamp(0, (nx - 1) as isize) as usize;
+        let gy = (((xy.1 - by0) / pitch).round() as isize).clamp(0, (ny - 1) as isize) as usize;
+        (gx, gy)
+    };
+    let to_world = |gx: usize, gy: usize| -> (f64, f64) {
+        (bx0 + gx as f64 * pitch, by0 + gy as f64 * pitch)
+    };
+
+    let mut blocked = vec![false; nlayers * n2d];
+    let mut via_blocked = vec![!allow_vias; n2d];
+
+    // 1. Static obstacles (exact cell-center rounded-box).
+    let via_inf = 0.5 * knobs.route.via_diameter_mm + knobs.route.clearance_mm + 0.04;
+    for obs in obstacles {
+        if obs.net_id == net_id {
+            continue;
+        }
+        let ox = obs.x as f64;
+        let oy = obs.y as f64;
+        let ohw = obs.hw as f64;
+        let ohh = obs.hh as f64;
+        let max_r = via_inf.max(pad_inf);
+        if ox + ohw + max_r < bx0 || ox - ohw - max_r > bx1 || oy + ohh + max_r < by0 || oy - ohh - max_r > by1 {
+            continue;
+        }
+        let rx = ohw + pad_inf;
+        let ry = ohh + pad_inf;
+        let gx0 = (((ox - rx - bx0) / pitch).floor() as isize).clamp(0, (nx - 1) as isize) as usize;
+        let gx1 = (((ox + rx - bx0) / pitch).ceil() as isize).clamp(0, (nx - 1) as isize) as usize;
+        let gy0 = (((oy - ry - by0) / pitch).floor() as isize).clamp(0, (ny - 1) as isize) as usize;
+        let gy1 = (((oy + ry - by0) / pitch).ceil() as isize).clamp(0, (ny - 1) as isize) as usize;
+        for gy in gy0..=gy1 {
+            let cy = by0 + gy as f64 * pitch;
+            let ddy = ((cy - oy).abs() - ohh).max(0.0);
+            for gx in gx0..=gx1 {
+                let cx = bx0 + gx as f64 * pitch;
+                let ddx = ((cx - ox).abs() - ohw).max(0.0);
+                if ddx.hypot(ddy) < pad_inf {
+                    for l in 0..nlayers {
+                        if (obs.layer_mask & (1u32 << l)) != 0 {
+                            blocked[l * n2d + gy * nx + gx] = true;
+                        }
+                    }
+                }
+            }
+        }
+        if allow_vias {
+            let vrx = ohw + via_inf;
+            let vry = ohh + via_inf;
+            let vgx0 = (((ox - vrx - bx0) / pitch).floor() as isize).clamp(0, (nx - 1) as isize) as usize;
+            let vgx1 = (((ox + vrx - bx0) / pitch).ceil() as isize).clamp(0, (nx - 1) as isize) as usize;
+            let vgy0 = (((oy - vry - by0) / pitch).floor() as isize).clamp(0, (ny - 1) as isize) as usize;
+            let vgy1 = (((oy + vry - by0) / pitch).ceil() as isize).clamp(0, (ny - 1) as isize) as usize;
+            for gy in vgy0..=vgy1 {
+                let cy = by0 + gy as f64 * pitch;
+                let ddy = ((cy - oy).abs() - ohh).max(0.0);
+                for gx in vgx0..=vgx1 {
+                    let cx = bx0 + gx as f64 * pitch;
+                    let ddx = ((cx - ox).abs() - ohw).max(0.0);
+                    if ddx.hypot(ddy) < via_inf {
+                        via_blocked[gy * nx + gx] = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Foreign chains (exact Euclidean distance to segment).
+    let via_seg_r = 0.5 * knobs.route.via_diameter_mm + 0.5 * knobs.route.trace_width_mm + knobs.route.clearance_mm + 0.02;
+    let max_sr = if allow_vias { via_seg_r.max(seg_r_mm) } else { seg_r_mm };
+    for (ci, ch) in chains.iter().enumerate() {
+        if Some(ci) == skip_chain || ch.net_id == net_id {
+            continue;
+        }
+        let Some(li) = sig_layers.iter().position(|l| l == &ch.layer) else {
+            continue;
+        };
+        let base = li * n2d;
+        for w in ch.vertices().windows(2) {
+            let (a, b) = (w[0], w[1]);
+            if a.0.max(b.0) + max_sr < bx0
+                || a.0.min(b.0) - max_sr > bx1
+                || a.1.max(b.1) + max_sr < by0
+                || a.1.min(b.1) - max_sr > by1
+            {
+                continue;
+            }
+            let gx0 = (((a.0.min(b.0) - max_sr - bx0) / pitch).floor() as isize).clamp(0, (nx - 1) as isize) as usize;
+            let gx1 = (((a.0.max(b.0) + max_sr - bx0) / pitch).ceil() as isize).clamp(0, (nx - 1) as isize) as usize;
+            let gy0 = (((a.1.min(b.1) - max_sr - by0) / pitch).floor() as isize).clamp(0, (ny - 1) as isize) as usize;
+            let gy1 = (((a.1.max(b.1) + max_sr - by0) / pitch).ceil() as isize).clamp(0, (ny - 1) as isize) as usize;
+            for gy in gy0..=gy1 {
+                let cy = by0 + gy as f64 * pitch;
+                for gx in gx0..=gx1 {
+                    let cx = bx0 + gx as f64 * pitch;
+                    let d = seg_box_dist(a, b, cx, cy, cx, cy);
+                    if d < seg_r_mm {
+                        blocked[base + gy * nx + gx] = true;
+                    }
+                    if allow_vias && d < via_seg_r {
+                        via_blocked[gy * nx + gx] = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Foreign signal vias.
+    let r_v2v = knobs.route.via_diameter_mm + knobs.route.clearance_mm + 0.05;
+    let r_v2t = 0.5 * knobs.route.via_diameter_mm + 0.5 * knobs.route.trace_width_mm + knobs.route.clearance_mm + 0.02;
+    for v in sig_vias {
+        if v.net_id == net_id {
+            continue;
+        }
+        if v.x + r_v2v < bx0 || v.x - r_v2v > bx1 || v.y + r_v2v < by0 || v.y - r_v2v > by1 {
+            continue;
+        }
+        let gx0 = (((v.x - r_v2v - bx0) / pitch).floor() as isize).clamp(0, (nx - 1) as isize) as usize;
+        let gx1 = (((v.x + r_v2v - bx0) / pitch).ceil() as isize).clamp(0, (nx - 1) as isize) as usize;
+        let gy0 = (((v.y - r_v2v - by0) / pitch).floor() as isize).clamp(0, (ny - 1) as isize) as usize;
+        let gy1 = (((v.y + r_v2v - by0) / pitch).ceil() as isize).clamp(0, (ny - 1) as isize) as usize;
+        for gy in gy0..=gy1 {
+            let cy = by0 + gy as f64 * pitch;
+            for gx in gx0..=gx1 {
+                let cx = bx0 + gx as f64 * pitch;
+                let d = (cx - v.x).hypot(cy - v.y);
+                if d < r_v2t {
+                    for l in 0..nlayers {
+                        blocked[l * n2d + gy * nx + gx] = true;
+                    }
+                }
+                if allow_vias && d < r_v2v {
+                    via_blocked[gy * nx + gx] = true;
+                }
+            }
+        }
+    }
+
+    let (sx, sy) = to_grid(src_xy);
+    let (tx, ty) = to_grid(dst_xy);
+    let total = nlayers * n2d;
+    let mut g_cost = vec![u32::MAX; total];
+    let mut parent = vec![u32::MAX; total];
+    let mut heap: BinaryHeap<Reverse<(u32, usize)>> = BinaryHeap::new();
+
+    for l in 0..nlayers {
+        if (src_mask & (1u32 << l)) != 0 {
+            let s = l * n2d + sy * nx + sx;
+            g_cost[s] = 0;
+            let dx = sx.abs_diff(tx) as u32;
+            let dy = sy.abs_diff(ty) as u32;
+            let h = (10 * dx.max(dy) + 4 * dx.min(dy)) * 8 / 5;
+            heap.push(Reverse((h, s)));
+        }
+    }
+
+    const DIRS8: [(isize, isize, u32); 8] = [
+        (1, 0, 10),
+        (-1, 0, 10),
+        (0, 1, 10),
+        (0, -1, 10),
+        (1, 1, 14),
+        (1, -1, 14),
+        (-1, 1, 14),
+        (-1, -1, 14),
+    ];
+    let via_steps = ((18.0 / pitch) * 10.0).round() as u32;
+    let mut goal_idx: Option<usize> = None;
+    let mut pops = 0usize;
+
+    while let Some(Reverse((_, u))) = heap.pop() {
+        let l = u / n2d;
+        let rem = u - l * n2d;
+        let gx = rem % nx;
+        let gy = rem / nx;
+        if gx == tx && gy == ty && (dst_mask & (1u32 << l)) != 0 {
+            goal_idx = Some(u);
+            break;
+        }
+        pops += 1;
+        if pops > 120_000 {
+            break;
+        }
+        let gu = g_cost[u];
+        let base = l * n2d;
+        for &(dx, dy, step) in &DIRS8 {
+            let ngx = gx as isize + dx;
+            let ngy = gy as isize + dy;
+            if ngx < 0 || ngx >= nx as isize || ngy < 0 || ngy >= ny as isize {
+                continue;
+            }
+            let (ngx, ngy) = (ngx as usize, ngy as usize);
+            let v = base + ngy * nx + ngx;
+            let is_end = (ngx == tx && ngy == ty) || (ngx == sx && ngy == sy);
+            if !is_end && blocked[v] {
+                continue;
+            }
+            let ng = gu.saturating_add(step);
+            if ng < g_cost[v] {
+                g_cost[v] = ng;
+                parent[v] = u as u32;
+                let ddx = ngx.abs_diff(tx) as u32;
+                let ddy = ngy.abs_diff(ty) as u32;
+                let h = (10 * ddx.max(ddy) + 4 * ddx.min(ddy)) * 8 / 5;
+                heap.push(Reverse((ng.saturating_add(h), v)));
+            }
+        }
+        if allow_vias && nlayers > 1 && !via_blocked[gy * nx + gx] {
+            for nl in 0..nlayers {
+                if nl == l {
+                    continue;
+                }
+                let v = nl * n2d + gy * nx + gx;
+                let ng = gu.saturating_add(via_steps);
+                if ng < g_cost[v] {
+                    g_cost[v] = ng;
+                    parent[v] = u as u32;
+                    let ddx = gx.abs_diff(tx) as u32;
+                    let ddy = gy.abs_diff(ty) as u32;
+                    let h = (10 * ddx.max(ddy) + 4 * ddx.min(ddy)) * 8 / 5;
+                    heap.push(Reverse((ng.saturating_add(h), v)));
+                }
+            }
+        }
+    }
+
+    let g_end = goal_idx?;
+    let mut path: Vec<(usize, usize, usize)> = Vec::new();
+    let mut cur = g_end;
+    while cur != u32::MAX as usize {
+        let l = cur / n2d;
+        let rem = cur - l * n2d;
+        path.push((rem % nx, rem / nx, l));
+        if parent[cur] == u32::MAX {
+            break;
+        }
+        cur = parent[cur] as usize;
+    }
+    path.reverse();
+    if path.len() < 2 {
+        return None;
+    }
+
+    let mut out_chains = Vec::new();
+    let mut out_vias = Vec::new();
+    let mut run_start = 0usize;
+    for k in 1..path.len() {
+        if path[k].2 != path[k - 1].2 {
+            let mut pts = Vec::new();
+            if run_start == 0 {
+                pts.push(src_xy);
+            }
+            for &(gx, gy, _) in &path[run_start..k] {
+                pts.push(to_world(gx, gy));
+            }
+            prepend_append_axial_pad_exits(&mut pts, net_id, pad_extents);
+            if let Some(ch) = OctiChain::from_polyline(
+                net_id,
+                sig_layers[path[run_start].2].clone(),
+                knobs.route.trace_width_mm,
+                &pts,
+                0.15,
+            ) {
+                out_chains.push(ch);
+            }
+            let (vx, vy) = to_world(path[k - 1].0, path[k - 1].1);
+            out_vias.push(Via {
+                x: vx,
+                y: vy,
+                size: knobs.route.via_diameter_mm,
+                drill: knobs.route.via_drill_mm,
+                net_id,
+            });
+            run_start = k;
+        }
+    }
+    let mut pts = Vec::new();
+    if run_start == 0 {
+        pts.push(src_xy);
+    }
+    for &(gx, gy, _) in &path[run_start..] {
+        pts.push(to_world(gx, gy));
+    }
+    pts.push(dst_xy);
+    prepend_append_axial_pad_exits(&mut pts, net_id, pad_extents);
+    if let Some(ch) = OctiChain::from_polyline(
+        net_id,
+        sig_layers[path[run_start].2].clone(),
+        knobs.route.trace_width_mm,
+        &pts,
+        0.15,
+    ) {
+        out_chains.push(ch);
+    }
+    let _ = all_layers_mask;
+    if out_chains.is_empty() {
+        None
+    } else {
+        Some((out_chains, out_vias))
+    }
+}
+
+/// Final `0.0625 mm` local-window micro-rescue for short/medium unconnected pairs (J7, U8, U5).
+#[allow(clippy::too_many_arguments)]
+fn micro_rescue_unconnected(
+    conns: &[Pin2Pin],
+    port_to_raw: &HashMap<(u32, i32, i32), (f64, f64, u32)>,
+    chains: &mut Vec<OctiChain>,
+    sig_vias: &mut Vec<Via>,
+    obstacles: &[StaticObs],
+    board: &Board,
+    knobs: &Knobs,
+    sig_layers: &[String],
+    all_layers_mask: u32,
+    pad_extents: &[(u32, f64, f64, f64, f64)],
+) -> usize {
+    let pairs = find_unconnected_pairs(conns, port_to_raw, chains, sig_vias);
+    let mut rescued = 0usize;
+    for (net_id, src_xy, dst_xy) in pairs {
+        if (src_xy.0 - dst_xy.0).hypot(src_xy.1 - dst_xy.1) > 18.0 {
+            continue;
+        }
+        // Determine legal start/end layer masks from `conns` or `all_layers_mask`.
+        let mut s_mask = 1u32;
+        let mut d_mask = 1u32;
+        for c in conns.iter().filter(|c| c.net_id == net_id) {
+            if (c.src_xy.0 - src_xy.0).hypot(c.src_xy.1 - src_xy.1) < 0.12 {
+                s_mask |= c.src_layers;
+            }
+            if (c.dst_xy.0 - src_xy.0).hypot(c.dst_xy.1 - src_xy.1) < 0.12 {
+                s_mask |= c.dst_layers;
+            }
+            if (c.src_xy.0 - dst_xy.0).hypot(c.src_xy.1 - dst_xy.1) < 0.12 {
+                d_mask |= c.src_layers;
+            }
+            if (c.dst_xy.0 - dst_xy.0).hypot(c.dst_xy.1 - dst_xy.1) < 0.12 {
+                d_mask |= c.dst_layers;
+            }
+        }
+        if let Some((new_ch, new_v)) = local_micro_astar(
+            net_id,
+            src_xy,
+            s_mask,
+            dst_xy,
+            d_mask,
+            chains,
+            None,
+            sig_vias,
+            obstacles,
+            board,
+            knobs,
+            sig_layers,
+            all_layers_mask,
+            pad_extents,
+            0.275,
+            knobs.route.trace_width_mm + 0.04,
+            true,
+            4.0,
+        ) {
+            chains.extend(new_ch);
+            sig_vias.extend(new_v);
+            rescued += 1;
+        }
+    }
+    eprintln!("[ocean] micro_rescue_unconnected (0.0625mm): rescued={}", rescued);
+    rescued
+}
+
+/// Final `0.0625 mm` local-window clearance zeroing: reroutes each remaining chain that violates
+/// `eff_clr` on an exact `62.5 um` grid (same-layer first, then 2-layer fallback), committing ONLY
+/// if total board `rstar` violation score strictly improves!
+#[allow(clippy::too_many_arguments)]
+fn micro_zero_clearance(
+    chains: &mut Vec<OctiChain>,
+    sig_vias: &mut Vec<Via>,
+    obstacles: &[StaticObs],
+    board: &Board,
+    knobs: &Knobs,
+    sig_layers: &[String],
+    all_layers_mask: u32,
+    pad_extents: &[(u32, f64, f64, f64, f64)],
+    eff_clr: f64,
+) {
+    let mut scores = chain_violation_scores(chains, obstacles, sig_layers, eff_clr);
+    let mut cur_total: f64 = scores.iter().sum();
+    if cur_total <= 1e-4 {
+        return;
+    }
+    let viols: Vec<usize> = scores
+        .iter()
+        .enumerate()
+        .filter(|&(_, &s)| s > 1e-4)
+        .map(|(i, _)| i)
+        .collect();
+    let pad_inf = 0.5 * knobs.route.trace_width_mm + eff_clr + 0.005;
+    let seg_r = knobs.route.trace_width_mm + eff_clr + 0.005;
+    let mut fixed = 0usize;
+
+    for ci in viols {
+        if scores[ci] <= 1e-4 {
+            continue;
+        }
+        let ch = chains[ci].clone();
+        let Some(li) = sig_layers.iter().position(|l| l == &ch.layer) else {
+            continue;
+        };
+        let lmask = 1u32 << li;
+        for allow_vias in [false, true] {
+            if let Some((new_ch, new_v)) = local_micro_astar(
+                ch.net_id,
+                ch.start,
+                lmask,
+                ch.end,
+                lmask,
+                chains,
+                Some(ci),
+                sig_vias,
+                obstacles,
+                board,
+                knobs,
+                sig_layers,
+                all_layers_mask,
+                pad_extents,
+                pad_inf,
+                seg_r,
+                allow_vias,
+                3.5,
+            ) {
+                let old_len = chains.len();
+                chains[ci] = new_ch[0].clone();
+                for extra in new_ch.iter().skip(1) {
+                    chains.push(extra.clone());
+                }
+                let next_scores = chain_violation_scores(chains, obstacles, sig_layers, eff_clr);
+                let next_total: f64 = next_scores.iter().sum();
+                if next_total + 1e-4 < cur_total {
+                    cur_total = next_total;
+                    scores = next_scores;
+                    sig_vias.extend(new_v);
+                    fixed += 1;
+                    break;
+                } else {
+                    chains.truncate(old_len);
+                    chains[ci] = ch.clone();
+                }
+            }
+        }
+    }
+    eprintln!("[ocean] micro_zero_clearance (0.0625mm): fixed={} remaining_score={:.3}", fixed, cur_total);
 }
