@@ -530,11 +530,18 @@ pub fn run_delaunay_routing(board: &mut Board, knobs: &Knobs) -> Result<RouteSum
             continue;
         }
         let pad_layer_name = &layers[info.default_layer];
-        // If this net already has a copper pour on the pad's own layer, no stub/via needed.
-        if board
+        // Only skip stitching if the net has NO internal plane and is poured on the pad's own layer.
+        // When an internal plane exists (e.g. In1.Cu GND), always stitch SMD pads down so
+        // F.Cu/B.Cu tracks cannot isolate pads into disconnected pour islands.
+        let has_internal_plane = board
             .zone_layers_by_net
             .get(&info.net_id)
-            .is_some_and(|zl| zl.iter().any(|l| l == pad_layer_name))
+            .is_some_and(|zl| zl.iter().any(|l| l.starts_with("In")));
+        if !has_internal_plane
+            && board
+                .zone_layers_by_net
+                .get(&info.net_id)
+                .is_some_and(|zl| zl.iter().any(|l| l == pad_layer_name))
         {
             continue;
         }
