@@ -118,9 +118,28 @@ pub fn run_ocean_routing(
             if smd.len() < 36 {
                 return false;
             }
-            let ux: HashSet<i32> = smd.iter().map(|&(x, _)| (x * 10.0).round() as i32).collect();
-            let uy: HashSet<i32> = smd.iter().map(|&(_, y)| (y * 10.0).round() as i32).collect();
-            ux.len() >= 6 && uy.len() >= 6
+            let (mut min_x, mut max_x) = (f64::INFINITY, f64::NEG_INFINITY);
+            let (mut min_y, mut max_y) = (f64::INFINITY, f64::NEG_INFINITY);
+            for &(x, y) in &smd {
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+            }
+            let (bw, bh) = (max_x - min_x, max_y - min_y);
+            if bw <= 1.0 || bh <= 1.0 {
+                return false;
+            }
+            let interior = smd
+                .iter()
+                .filter(|&&(x, y)| {
+                    x > min_x + 0.15 * bw
+                        && x < max_x - 0.15 * bw
+                        && y > min_y + 0.15 * bh
+                        && y < max_y - 0.15 * bh
+                })
+                .count();
+            interior >= 12
         })
         .map(|fp| fp.refdes.clone())
         .collect();
@@ -497,13 +516,7 @@ pub fn run_ocean_routing(
 
     // Stage 2: Parallel-Universe Coarse 8-Direction Planar PathFinder.
     let t_s2 = Instant::now();
-    let pitch = if !bga_refs.is_empty()
-        && knobs.route.trace_width_mm + knobs.route.clearance_mm <= 0.30
-    {
-        coarse_pitch_mm.min(0.20).clamp(0.16, 0.80)
-    } else {
-        coarse_pitch_mm.clamp(0.20, 0.80)
-    };
+    let pitch = coarse_pitch_mm.clamp(0.20, 0.80);
     let x0 = board.outline.x0;
     let y0 = board.outline.y0;
     let nx = ((board.outline.width() / pitch).ceil() as usize).max(4);
@@ -538,13 +551,19 @@ pub fn run_ocean_routing(
         let gx1 = (((ox + rx - x0) / pitch).ceil() as isize).clamp(0, (nx - 1) as isize) as usize;
         let gy0 = (((oy - ry - y0) / pitch).floor() as isize).clamp(0, (ny - 1) as isize) as usize;
         let gy1 = (((oy + ry - y0) / pitch).ceil() as isize).clamp(0, (ny - 1) as isize) as usize;
+        let is_round_bga = !bga_refs.is_empty() && (ohw - ohh).abs() < 0.01 && ohw <= 0.26;
         for gy in gy0..=gy1 {
             let cy = y0 + gy as f64 * pitch;
             let ddy = ((cy - oy).abs() - ohh).max(0.0);
             for gx in gx0..=gx1 {
                 let cx = x0 + gx as f64 * pitch;
-                let ddx = ((cx - ox).abs() - ohw).max(0.0);
-                if ddx.hypot(ddy) >= pad_inflate {
+                let dist = if is_round_bga {
+                    ((cx - ox).hypot(cy - oy) - ohw).max(0.0)
+                } else {
+                    let ddx = ((cx - ox).abs() - ohw).max(0.0);
+                    ddx.hypot(ddy)
+                };
+                if dist >= pad_inflate {
                     continue;
                 }
                 for l in 0..nlayers {
@@ -622,14 +641,20 @@ pub fn run_ocean_routing(
         let gy0 = (((oy - ry - y0) / pitch).floor() as isize).clamp(0, (ny - 1) as isize) as usize;
         let gy1 = (((oy + ry - y0) / pitch).ceil() as isize).clamp(0, (ny - 1) as isize) as usize;
         let is_drill_or_keepout = obs.net_id == 0 || obs.layer_mask == all_layers_mask;
+        let is_round_bga = !bga_refs.is_empty() && (ohw - ohh).abs() < 0.01 && ohw <= 0.26;
         for gy in gy0..=gy1 {
             let cy = y0 + gy as f64 * pitch;
             let ddy = ((cy - oy).abs() - ohh).max(0.0);
             let row = gy * nx;
             for gx in gx0..=gx1 {
                 let cx = x0 + gx as f64 * pitch;
-                let ddx = ((cx - ox).abs() - ohw).max(0.0);
-                if ddx.hypot(ddy) >= via_inflate {
+                let dist = if is_round_bga {
+                    ((cx - ox).hypot(cy - oy) - ohw).max(0.0)
+                } else {
+                    let ddx = ((cx - ox).abs() - ohw).max(0.0);
+                    ddx.hypot(ddy)
+                };
+                if dist >= via_inflate {
                     continue;
                 }
                 let cur = via_static_owner[row + gx];
@@ -1533,6 +1558,16 @@ pub fn run_ocean_routing(
             all_layers_mask,
             eff_clr,
         );
+        if shove_iters > 0 {
+            gpu_shove_ms += run_gpu_shove_pass(
+                &mut chains,
+                &obstacles,
+                board,
+                knobs,
+                &sig_layers,
+                160,
+            );
+        }
         for _mc in 0..2 {
             zero_clearance_nudge(&mut chains, &obstacles, &sig_layers, eff_clr);
             let fixed = micro_zero_clearance(
@@ -1550,16 +1585,6 @@ pub fn run_ocean_routing(
             if fixed == 0 {
                 break;
             }
-        }
-        if shove_iters > 0 {
-            gpu_shove_ms += run_gpu_shove_pass(
-                &mut chains,
-                &obstacles,
-                board,
-                knobs,
-                &sig_layers,
-                160,
-            );
         }
         zero_clearance_nudge(&mut chains, &obstacles, &sig_layers, eff_clr);
     }
@@ -1603,12 +1628,38 @@ pub fn run_ocean_routing(
         .collect();
     let mut final_vias: Vec<Via> = locked_vias;
     let mut dedup_sig_vias: Vec<Via> = Vec::with_capacity(sig_vias.len());
+    // Pre-collect per-net copper touchpoints with their layer mask so we never emit a dangling signal via!
+    let mut seg_pts_by_net: HashMap<u32, Vec<(f64, f64, u32)>> = HashMap::new();
+    for s in &final_segs {
+        if let Some(li) = layer_idx_of(&s.layer) {
+            let m = 1u32 << li;
+            let entry = seg_pts_by_net.entry(s.net_id).or_default();
+            entry.push((s.x0, s.y0, m));
+            entry.push((s.x1, s.y1, m));
+        }
+    }
     for v in sig_vias.into_iter().chain(fanout_sig_vias.into_iter().filter(|fv| {
         use_escape_ports
             && routed_endpoints
                 .iter()
                 .any(|&(nid, x, y)| nid == fv.net_id && (x - fv.x).hypot(y - fv.y) < 0.08)
     })) {
+        let mut lmask = 0u32;
+        if let Some(pts) = seg_pts_by_net.get(&v.net_id) {
+            for &(px, py, m) in pts {
+                if (px - v.x).hypot(py - v.y) < 0.5 * v.size + 0.08 {
+                    lmask |= m;
+                }
+            }
+        }
+        for &(nid, px, py, pm) in &raw_pad_pts {
+            if nid == v.net_id && (px - v.x).hypot(py - v.y) < 0.5 * v.size + 0.08 {
+                lmask |= pm;
+            }
+        }
+        if lmask.count_ones() < 2 {
+            continue;
+        }
         let on_same_net_pth = pth_pads.iter().any(|&(nid, px, py, psize)| {
             nid == v.net_id && (px - v.x).hypot(py - v.y) < 0.5 * psize + 0.5 * v.drill + 0.25
         });
@@ -2440,7 +2491,13 @@ where
                     break;
                 }
                 expansions += 1;
-                let max_exp = if nx > 500 { 400_000 } else { 100_000 };
+                let max_exp = if nx > 500 {
+                    400_000
+                } else if nlayers >= 4 {
+                    180_000
+                } else {
+                    100_000
+                };
                 if expansions > max_exp {
                     break;
                 }
@@ -6045,6 +6102,7 @@ fn micro_zero_clearance(
         (knobs.route.clearance_mm + 0.004, true),
     ];
 
+    let mut local_obs: Vec<StaticObs> = obstacles.to_vec();
     for ci in viols {
         if scores[ci] <= 1e-4 {
             continue;
@@ -6066,7 +6124,7 @@ fn micro_zero_clearance(
                 chains,
                 Some(ci),
                 sig_vias,
-                obstacles,
+                &local_obs,
                 board,
                 knobs,
                 sig_layers,
@@ -6078,11 +6136,22 @@ fn micro_zero_clearance(
                 4.0,
             ) {
                 let old_len = chains.len();
+                let old_obs_len = local_obs.len();
                 chains[ci] = new_ch[0].clone();
                 for extra in new_ch.iter().skip(1) {
                     chains.push(extra.clone());
                 }
-                let next_scores = chain_violation_scores(chains, obstacles, sig_layers, eff_clr);
+                for v in &new_v {
+                    local_obs.push(StaticObs {
+                        x: v.x as f32,
+                        y: v.y as f32,
+                        hw: (0.5 * v.size) as f32,
+                        hh: (0.5 * v.size) as f32,
+                        layer_mask: all_layers_mask,
+                        net_id: v.net_id,
+                    });
+                }
+                let next_scores = chain_violation_scores(chains, &local_obs, sig_layers, eff_clr);
                 let next_total: f64 = next_scores.iter().sum();
                 if next_total + 1e-4 < cur_total {
                     cur_total = next_total;
@@ -6091,6 +6160,7 @@ fn micro_zero_clearance(
                     fixed += 1;
                     break;
                 } else {
+                    local_obs.truncate(old_obs_len);
                     chains.truncate(old_len);
                     chains[ci] = ch.clone();
                 }

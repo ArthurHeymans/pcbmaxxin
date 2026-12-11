@@ -160,6 +160,39 @@ pub fn run_template_fanout(board: &Board, knobs: &Knobs) -> FanoutResult {
         (px - (ax + u * vx)).hypot(py - (ay + u * vy))
     };
 
+    let has_bga = board.footprints.iter().any(|fp| {
+        let smd: Vec<(f64, f64)> = fp
+            .pads
+            .iter()
+            .filter(|p| !p.thru_hole)
+            .map(|p| fp.pad_world_pos(p))
+            .collect();
+        if smd.len() < 36 {
+            return false;
+        }
+        let (mut min_x, mut max_x) = (f64::INFINITY, f64::NEG_INFINITY);
+        let (mut min_y, mut max_y) = (f64::INFINITY, f64::NEG_INFINITY);
+        for &(x, y) in &smd {
+            min_x = min_x.min(x);
+            max_x = max_x.max(x);
+            min_y = min_y.min(y);
+            max_y = max_y.max(y);
+        }
+        let (bw, bh) = (max_x - min_x, max_y - min_y);
+        bw > 1.0
+            && bh > 1.0
+            && smd
+                .iter()
+                .filter(|&&(x, y)| {
+                    x > min_x + 0.15 * bw
+                        && x < max_x - 0.15 * bw
+                        && y > min_y + 0.15 * bh
+                        && y < max_y - 0.15 * bh
+                })
+                .count()
+                >= 12
+    });
+
     let via_clear = |x: f64, y: f64, net_id: u32, placed_vias: &[Via], placed_segs: &[TrackSegment]| -> bool {
         if !in_board(x, y, 0.55 + via_r) {
             return false;
@@ -190,7 +223,7 @@ pub fn run_template_fanout(board: &Board, knobs: &Knobs) -> FanoutResult {
             }
             let ow = o.x1 - o.x0;
             let oh = o.y1 - o.y0;
-            let dist = if (ow - oh).abs() < 0.01 && ow <= 0.52 {
+            let dist = if has_bga && (ow - oh).abs() < 0.01 && ow <= 0.52 {
                 // Round BGA ball: exact circular distance instead of inflated square corners!
                 let cx = 0.5 * (o.x0 + o.x1);
                 let cy = 0.5 * (o.y0 + o.y1);
@@ -317,28 +350,42 @@ pub fn run_template_fanout(board: &Board, knobs: &Knobs) -> FanoutResult {
         let lbit = 1u32 << (fp_layer & 31);
         let rad = fp.rot_deg.to_radians();
 
-        // Detect BGA footprint (>= 36 SMD pads on a >= 6x6 2D grid) and emit quadrant-ordered
-        // 45-deg dogbone vias for inner BGA balls so they escape cleanly to inner/bottom layers!
+        // Detect real BGA footprint (>= 36 SMD pads with >= 12 interior balls strictly inside the
+        // perimeter, excluding perimeter-only QFPs/QFNs!) and emit quadrant-ordered 45-deg dogbones.
         let smd_coords: Vec<(f64, f64)> = fp
             .pads
             .iter()
             .filter(|p| !p.thru_hole)
             .map(|p| fp.pad_world_pos(p))
             .collect();
-        let uniq_x: HashSet<i32> = smd_coords.iter().map(|&(x, _)| (x * 10.0).round() as i32).collect();
-        let uniq_y: HashSet<i32> = smd_coords.iter().map(|&(_, y)| (y * 10.0).round() as i32).collect();
-        let is_bga = smd_coords.len() >= 36 && uniq_x.len() >= 6 && uniq_y.len() >= 6;
+        let mut min_x = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for &(x, y) in &smd_coords {
+            min_x = min_x.min(x);
+            max_x = max_x.max(x);
+            min_y = min_y.min(y);
+            max_y = max_y.max(y);
+        }
+        let bw = max_x - min_x;
+        let bh = max_y - min_y;
+        let interior_balls = if smd_coords.len() >= 36 && bw > 1.0 && bh > 1.0 {
+            smd_coords
+                .iter()
+                .filter(|&&(x, y)| {
+                    x > min_x + 0.15 * bw
+                        && x < max_x - 0.15 * bw
+                        && y > min_y + 0.15 * bh
+                        && y < max_y - 0.15 * bh
+                })
+                .count()
+        } else {
+            0
+        };
+        let is_bga = interior_balls >= 12;
         if is_bga {
-            let mut min_x = f64::INFINITY;
-            let mut max_x = f64::NEG_INFINITY;
-            let mut min_y = f64::INFINITY;
-            let mut max_y = f64::NEG_INFINITY;
-            for &(x, y) in &smd_coords {
-                min_x = min_x.min(x);
-                max_x = max_x.max(x);
-                min_y = min_y.min(y);
-                max_y = max_y.max(y);
-            }
+            let uniq_x: HashSet<i32> = smd_coords.iter().map(|&(x, _)| (x * 10.0).round() as i32).collect();
             // Estimate BGA ball pitch from sorted unique X coordinates.
             let mut xs: Vec<f64> = uniq_x.iter().map(|&v| v as f64 / 10.0).collect();
             xs.sort_by(|a, b| a.total_cmp(b));
