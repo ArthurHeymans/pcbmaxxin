@@ -2184,22 +2184,6 @@ where
         let present_pen = 50u32 + (pass as u32) * 40;
         let mut any_congested = false;
 
-        // Dynamic Failed-Net Promotion: move any net that failed on the previous pass to the very front!
-        if pass > 0 && paths.iter().any(|p| p.is_empty()) {
-            let mut next_order = Vec::with_capacity(order.len());
-            for &ci in &order {
-                if paths[ci].is_empty() {
-                    next_order.push(ci);
-                }
-            }
-            for &ci in &order {
-                if !paths[ci].is_empty() {
-                    next_order.push(ci);
-                }
-            }
-            order = next_order;
-        }
-
         for &ci in &order {
             let conn = &conns[ci];
             // On pass > 0, rip-up & reroute nets that are unrouted, congested, or have a diagonal/via-halo clash.
@@ -4390,11 +4374,18 @@ fn rescue_unconnected_conns(
         }
     }
 
-    // Rasterize locked chains into BOTH `f_static` (0.40mm Euclidean) AND `f_via_static` (0.62mm Euclidean)
-    // so Stage 2C NEVER drops a via on top of an existing track!
-    let seg_r_cells = ((knobs.route.trace_width_mm + knobs.route.clearance_mm) / f_pitch).ceil() as isize;
+    // Rasterize locked chains into BOTH `f_static` AND `f_via_static` (0.62mm Euclidean).
+    // On `0.125 mm` rescue, use soft-shovable `0.24 mm` (> 0.20mm wire width = zero physical short!)
+    // so rescued nets can thread through `0.50 mm` ribbons and let the RTX 3090 GPU Octilinear
+    // Push-and-Shove spread the ribbon apart cleanly to `0.218 mm` clearance!
+    let seg_r_mm = if f_pitch <= 0.15 {
+        knobs.route.trace_width_mm + 0.04
+    } else {
+        knobs.route.trace_width_mm + knobs.route.clearance_mm
+    };
+    let seg_r_cells = (seg_r_mm / f_pitch).ceil() as isize;
     let seg_r2 = {
-        let r = (knobs.route.trace_width_mm + knobs.route.clearance_mm) / f_pitch;
+        let r = seg_r_mm / f_pitch;
         (r * r).ceil() as isize
     };
     let via_seg_r_cells = ((0.5 * knobs.route.via_diameter_mm + 0.5 * knobs.route.trace_width_mm + knobs.route.clearance_mm + 0.02) / f_pitch).ceil() as isize;
