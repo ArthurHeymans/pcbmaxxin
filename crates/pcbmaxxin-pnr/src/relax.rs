@@ -440,12 +440,41 @@ fn run_trace_relaxation_inner(
     };
     let crossings_after = count_crossings(&new_segs);
 
-    // Deduplicate vias within 0.05 mm before saving.
+    // Deduplicate vias within 0.05 mm and prune dangling non-plane vias (< 2 attached copper layers).
     let mut seen_vias: std::collections::HashSet<(i32, i32)> = std::collections::HashSet::new();
+    let mut seg_layers_at: HashMap<(u32, i32, i32), std::collections::HashSet<String>> =
+        HashMap::new();
+    for s in &new_segs {
+        for (px, py) in [(s.x0, s.y0), (s.x1, s.y1)] {
+            let qx = (px * 20.0).round() as i32;
+            let qy = (py * 20.0).round() as i32;
+            seg_layers_at
+                .entry((s.net_id, qx, qy))
+                .or_default()
+                .insert(s.layer.clone());
+        }
+    }
     new_vias.retain(|v| {
         let qx = (v.x * 20.0).round() as i32;
         let qy = (v.y * 20.0).round() as i32;
-        seen_vias.insert((qx, qy))
+        if !seen_vias.insert((qx, qy)) {
+            return false;
+        }
+        // Keep if net has a copper zone pour, OR if segments attach on >= 2 layers nearby.
+        if board.zone_layers_by_net.contains_key(&v.net_id) {
+            return true;
+        }
+        let mut attached_layers: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for dy in -1..=1 {
+            for dx in -1..=1 {
+                if let Some(ls) = seg_layers_at.get(&(v.net_id, qx + dx, qy + dy)) {
+                    for l in ls {
+                        attached_layers.insert(l.as_str());
+                    }
+                }
+            }
+        }
+        attached_layers.len() >= 2
     });
 
     let segments_out = new_segs.len();
@@ -659,69 +688,149 @@ fn untangle_crossings_with_bridges(
 
             // Option B: mid-segment split bridge around `[t_min, t_max]` (works even for pad-connected segments!).
             let len = (s.x1 - s.x0).hypot(s.y1 - s.y0);
-            if len < 0.95 {
-                continue;
+            if len >= 0.80 {
+                let t_min = ts.iter().copied().fold(f64::INFINITY, f64::min);
+                let t_max = ts.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let dt = (0.38 / len).min(0.35);
+                let tb0 = (t_min - dt).clamp(0.05, 0.90);
+                let tb1 = (t_max + dt).clamp(0.10, 0.95);
+                if tb1 > tb0 + 0.05 {
+                    let b0 = (s.x0 + (s.x1 - s.x0) * tb0, s.y0 + (s.y1 - s.y0) * tb0);
+                    let b1 = (s.x0 + (s.x1 - s.x0) * tb1, s.y0 + (s.y1 - s.y0) * tb1);
+                    if via_spot_clear(b0.0, b0.1, s.net_id, vias, problem, knobs)
+                        && via_spot_clear(b1.0, b1.1, s.net_id, vias, problem, knobs)
+                    {
+                        let best_alt = signal_layers
+                            .iter()
+                            .filter(|l| **l != s.layer)
+                            .map(|alt_layer| (count_on_layer(b0, b1, alt_layer, segs), alt_layer))
+                            .min_by_key(|&(x, _)| x);
+                        if let Some((alt_xings, alt_layer)) = best_alt
+                            && alt_xings < cur_xings
+                        {
+                            segs[idx].x1 = b0.0;
+                            segs[idx].y1 = b0.1;
+                            appended_segs.push(TrackSegment {
+                                x0: b0.0,
+                                y0: b0.1,
+                                x1: b1.0,
+                                y1: b1.1,
+                                width: s.width,
+                                layer: alt_layer.clone(),
+                                net_id: s.net_id,
+                            });
+                            appended_segs.push(TrackSegment {
+                                x0: b1.0,
+                                y0: b1.1,
+                                x1: s.x1,
+                                y1: s.y1,
+                                width: s.width,
+                                layer: s.layer.clone(),
+                                net_id: s.net_id,
+                            });
+                            vias.push(Via {
+                                x: b0.0,
+                                y: b0.1,
+                                size: knobs.route.via_diameter_mm,
+                                drill: knobs.route.via_drill_mm,
+                                net_id: s.net_id,
+                            });
+                            vias.push(Via {
+                                x: b1.0,
+                                y: b1.1,
+                                size: knobs.route.via_diameter_mm,
+                                drill: knobs.route.via_drill_mm,
+                                net_id: s.net_id,
+                            });
+                            bridges += 1;
+                            changed = true;
+                            continue;
+                        }
+                    }
+                }
             }
-            let t_min = ts.iter().copied().fold(f64::INFINITY, f64::min);
-            let t_max = ts.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            let dt = (0.45 / len).min(0.35);
-            let tb0 = (t_min - dt).clamp(0.05, 0.90);
-            let tb1 = (t_max + dt).clamp(0.10, 0.95);
-            if tb1 <= tb0 + 0.05 {
-                continue;
+
+            // Option C: extend 1 segment outward on either side along the same net/layer
+            // until both outer endpoints are clear for vias, then flip the short chain (2-3 segs).
+            let mut chain = vec![idx];
+            let mut end0 = (s.x0, s.y0);
+            let mut end1 = (s.x1, s.y1);
+            let find_ext = |pt: (f64, f64), exclude: &[usize], segs_ref: &[TrackSegment]| -> Option<(usize, (f64, f64))> {
+                segs_ref.iter().enumerate().find_map(|(j, o)| {
+                    if exclude.contains(&j) || o.net_id != s.net_id || o.layer != s.layer {
+                        return None;
+                    }
+                    if (o.x0 - pt.0).hypot(o.y0 - pt.1) < 0.03 {
+                        Some((j, (o.x1, o.y1)))
+                    } else if (o.x1 - pt.0).hypot(o.y1 - pt.1) < 0.03 {
+                        Some((j, (o.x0, o.y0)))
+                    } else {
+                        None
+                    }
+                })
+            };
+            for _ in 0..2 {
+                if !via_spot_clear(end0.0, end0.1, s.net_id, vias, problem, knobs)
+                    && let Some((j, next_pt)) = find_ext(end0, &chain, segs)
+                {
+                    chain.push(j);
+                    end0 = next_pt;
+                }
+                if !via_spot_clear(end1.0, end1.1, s.net_id, vias, problem, knobs)
+                    && let Some((j, next_pt)) = find_ext(end1, &chain, segs)
+                {
+                    chain.push(j);
+                    end1 = next_pt;
+                }
             }
-            let b0 = (s.x0 + (s.x1 - s.x0) * tb0, s.y0 + (s.y1 - s.y0) * tb0);
-            let b1 = (s.x0 + (s.x1 - s.x0) * tb1, s.y0 + (s.y1 - s.y0) * tb1);
-            if !via_spot_clear(b0.0, b0.1, s.net_id, vias, problem, knobs)
-                || !via_spot_clear(b1.0, b1.1, s.net_id, vias, problem, knobs)
+            if chain.len() >= 2
+                && via_spot_clear(end0.0, end0.1, s.net_id, vias, problem, knobs)
+                && via_spot_clear(end1.0, end1.1, s.net_id, vias, problem, knobs)
             {
-                continue;
-            }
-            let best_alt = signal_layers
-                .iter()
-                .filter(|l| **l != s.layer)
-                .map(|alt_layer| (count_on_layer(b0, b1, alt_layer, segs), alt_layer))
-                .min_by_key(|&(x, _)| x);
-            if let Some((alt_xings, alt_layer)) = best_alt
-                && alt_xings < cur_xings
-            {
-                // Replace segs[idx] with `p0 -> b0` on original layer, and append bridge + tail.
-                segs[idx].x1 = b0.0;
-                segs[idx].y1 = b0.1;
-                appended_segs.push(TrackSegment {
-                    x0: b0.0,
-                    y0: b0.1,
-                    x1: b1.0,
-                    y1: b1.1,
-                    width: s.width,
-                    layer: alt_layer.clone(),
-                    net_id: s.net_id,
-                });
-                appended_segs.push(TrackSegment {
-                    x0: b1.0,
-                    y0: b1.1,
-                    x1: s.x1,
-                    y1: s.y1,
-                    width: s.width,
-                    layer: s.layer.clone(),
-                    net_id: s.net_id,
-                });
-                vias.push(Via {
-                    x: b0.0,
-                    y: b0.1,
-                    size: knobs.route.via_diameter_mm,
-                    drill: knobs.route.via_drill_mm,
-                    net_id: s.net_id,
-                });
-                vias.push(Via {
-                    x: b1.0,
-                    y: b1.1,
-                    size: knobs.route.via_diameter_mm,
-                    drill: knobs.route.via_drill_mm,
-                    net_id: s.net_id,
-                });
-                bridges += 1;
-                changed = true;
+                let chain_cur_xings: usize = chain
+                    .iter()
+                    .map(|&ci| {
+                        let cs = &segs[ci];
+                        count_on_layer((cs.x0, cs.y0), (cs.x1, cs.y1), &s.layer, segs)
+                    })
+                    .sum();
+                let best_alt = signal_layers
+                    .iter()
+                    .filter(|l| **l != s.layer)
+                    .map(|alt_layer| {
+                        let ax: usize = chain
+                            .iter()
+                            .map(|&ci| {
+                                let cs = &segs[ci];
+                                count_on_layer((cs.x0, cs.y0), (cs.x1, cs.y1), alt_layer, segs)
+                            })
+                            .sum();
+                        (ax, alt_layer)
+                    })
+                    .min_by_key(|&(x, _)| x);
+                if let Some((alt_xings, alt_layer)) = best_alt
+                    && alt_xings < chain_cur_xings
+                {
+                    for &ci in &chain {
+                        segs[ci].layer = alt_layer.clone();
+                    }
+                    vias.push(Via {
+                        x: end0.0,
+                        y: end0.1,
+                        size: knobs.route.via_diameter_mm,
+                        drill: knobs.route.via_drill_mm,
+                        net_id: s.net_id,
+                    });
+                    vias.push(Via {
+                        x: end1.0,
+                        y: end1.1,
+                        size: knobs.route.via_diameter_mm,
+                        drill: knobs.route.via_drill_mm,
+                        net_id: s.net_id,
+                    });
+                    bridges += 1;
+                    changed = true;
+                }
             }
         }
         segs.extend(appended_segs);
