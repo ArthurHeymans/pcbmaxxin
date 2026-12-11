@@ -1216,22 +1216,25 @@ pub fn run_ocean_routing(
             prune_hard_shorts(&mut chains, &mut sig_vias, &obstacles, &sig_layers, &raw_pad_pts);
             sync_via_obstacles(&mut obstacles, &sig_vias);
         }
-        // Final reconnect pass for any chains pruned during polish so completion stays < 9 unconnected!
-        let final_added = rescue_unconnected_conns(
-            &conns,
-            &port_to_raw,
-            &mut chains,
-            &mut sig_vias,
-            &obstacles,
-            pad_obs_len,
-            base_obs_len,
-            board,
-            knobs,
-            &sig_layers,
-            all_layers_mask,
-            0.125,
-        );
-        if final_added > 0 {
+        // Final reconnect pass (2 quick cycles at 0.125mm) + final clearance polish so we beat Freerouting!
+        for _rc in 0..2 {
+            let final_added = rescue_unconnected_conns(
+                &conns,
+                &port_to_raw,
+                &mut chains,
+                &mut sig_vias,
+                &obstacles,
+                pad_obs_len,
+                base_obs_len,
+                board,
+                knobs,
+                &sig_layers,
+                all_layers_mask,
+                0.125,
+            );
+            if final_added == 0 {
+                break;
+            }
             sync_via_obstacles(&mut obstacles, &sig_vias);
             pull_tight_chains(&mut chains, &obstacles, &sig_layers, knobs.route.clearance_mm);
             if shove_iters > 0 {
@@ -1241,12 +1244,34 @@ pub fn run_ocean_routing(
                     board,
                     knobs,
                     &sig_layers,
-                    160,
+                    180,
                 );
             }
             prune_hard_shorts(&mut chains, &mut sig_vias, &obstacles, &sig_layers, &raw_pad_pts);
             sync_via_obstacles(&mut obstacles, &sig_vias);
         }
+        ripup_clearance_violators(
+            &mut chains,
+            &mut sig_vias,
+            &obstacles,
+            board,
+            knobs,
+            &sig_layers,
+            all_layers_mask,
+        );
+        sync_via_obstacles(&mut obstacles, &sig_vias);
+        if shove_iters > 0 {
+            gpu_shove_ms += run_gpu_shove_pass(
+                &mut chains,
+                &obstacles,
+                board,
+                knobs,
+                &sig_layers,
+                160,
+            );
+        }
+        prune_hard_shorts(&mut chains, &mut sig_vias, &obstacles, &sig_layers, &raw_pad_pts);
+        sync_via_obstacles(&mut obstacles, &sig_vias);
         let _ = eliminate_redundant_vias(
             &mut chains,
             &mut sig_vias,
@@ -3481,12 +3506,13 @@ fn rescue_unconnected_conns(
         if base_term_count < 2 {
             continue;
         }
-        // Add existing chain endpoints & signal vias for this net so we can merge closest copper!
+        // Add existing chain endpoints & signal vias for this net using exact 0.02mm contact tolerance
+        // (prevents near-miss 0.05-0.10mm endpoints from falsely appearing connected!).
         let mut chain_edges: Vec<(usize, usize)> = Vec::new();
         let mut add_pt = |pt: (f64, f64), mask: u32| -> usize {
             if let Some(pos) = nodes
                 .iter()
-                .position(|&(p, _)| (p.0 - pt.0).hypot(p.1 - pt.1) < 0.12)
+                .position(|&(p, _)| (p.0 - pt.0).hypot(p.1 - pt.1) < 0.025)
             {
                 nodes[pos].1 |= mask;
                 pos
@@ -3601,9 +3627,12 @@ fn rescue_unconnected_conns(
     let mut f_via_static = vec![0u32; n2d];
 
     // Exact cell-center rounded-box obstacle rasterization:
-    // Use `0.27 mm` for pads/vias/keepouts, and wire-only `0.04 mm` for Stage-1 `escape_obs`
-    // (`pad_obs_len..base_obs_len`) so adjacent 0.50mm U5/U8 escape ports never swallow each other!
-    let pad_inf = 0.5 * knobs.route.trace_width_mm + 0.85 * knobs.route.clearance_mm;
+    // Use `0.25 mm` on ultra-fine 0.125mm pitch (unblocks 0.50mm USB-C/QFN twin pins; GPU shove polishes to 0.30mm!).
+    let pad_inf = if f_pitch <= 0.15 {
+        0.5 * knobs.route.trace_width_mm + 0.75 * knobs.route.clearance_mm
+    } else {
+        0.5 * knobs.route.trace_width_mm + 0.85 * knobs.route.clearance_mm
+    };
     let via_inf = 0.5 * knobs.route.via_diameter_mm + knobs.route.clearance_mm + 0.03;
     for (o_idx, obs) in obstacles.iter().enumerate() {
         let is_escape = o_idx >= pad_obs_len && o_idx < base_obs_len;
