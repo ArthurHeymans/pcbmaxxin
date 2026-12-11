@@ -36,13 +36,15 @@ pub fn repair_planes(
         }
     }
     let mut added = 0;
+    board.save(&copy)?;
+    let mut before = refill_copy(&copy)?;
+    // Keep reports and filled polygons from the same accepted candidate.
+    // A rejected trial may have overwritten the on-disk scratch document.
+    let mut fills = Board::load(&copy)?.saved_fills();
     for _ in 0..3 {
-        board.save(&copy)?;
-        let before = refill_copy(&copy)?;
         if before.report.unconnected_count == 0 {
             break;
         }
-        let fills = Board::load(&copy)?.saved_fills();
         let stack: Vec<_> = board.copper_layers.iter().map(|l| l.name.clone()).collect();
         if stack.is_empty() || stack.len() > 31 {
             break;
@@ -174,6 +176,8 @@ pub fn repair_planes(
                 );
                 added += candidate.segments.len() - board.segments.len();
                 *board = candidate;
+                before = after;
+                fills = Board::load(&copy)?.saved_fills();
                 accepted = true;
                 break;
             }
@@ -186,7 +190,7 @@ pub fn repair_planes(
             break;
         }
     }
-    added += restore_spokes(board, knobs, &copy)?;
+    added += restore_spokes(board, knobs, &copy, before, fills)?;
     Ok(added)
 }
 
@@ -197,11 +201,10 @@ fn restore_spokes(
     board: &mut Board,
     knobs: &Knobs,
     copy: &Path,
+    mut before: crate::drc::Checked,
+    mut fills: Vec<(String, pcbmaxxin_core::board::Pour)>,
 ) -> Result<usize, Box<dyn std::error::Error>> {
-    board.save(copy)?;
-    let mut before = refill_copy(copy)?;
     let mut added = 0;
-    let mut fills = Board::load(copy)?.saved_fills();
     // The nearest fill may belong to a narrow projection that disappears
     // when the new arm is refilled. Retry farther into the pour, then try
     // the other clear directions. Each pass starts from the last commit.
@@ -287,36 +290,48 @@ fn restore_spokes(
         if proposals.is_empty() {
             continue;
         }
-        let mut trial = board.clone();
-        trial.append_routes(proposals.clone(), vec![]);
-        trial.save(copy)?;
-        let after = refill_copy(copy)?;
-        if after.improves(&before) {
-            let attempted = proposals.len();
-            // Do not add a redundant spoke when a different pad in the
-            // same batch was responsible for the improvement.
-            proposals.retain(|s| {
+        let mut pending = vec![proposals];
+        // Each attempt is a full KiCad refill. Bound the work to one
+        // batch plus a filtered retry and at most one split per direction.
+        for _ in 0..4 {
+            let Some(mut batch) = pending.pop() else {
+                break;
+            };
+            batch.retain(|s| {
+                before
+                    .thermals
+                    .iter()
+                    .any(|t| t.center == (s.x0, s.y0) && t.layer == s.layer)
+            });
+            if batch.is_empty() {
+                continue;
+            }
+            let mut trial = board.clone();
+            trial.append_routes(batch.clone(), vec![]);
+            trial.save(copy)?;
+            let after = refill_copy(copy)?;
+            // Remove ineffective arms even when the batch as a whole was
+            // rejected. Recheck the smaller batch before publishing it.
+            let attempted = batch.len();
+            batch.retain(|s| {
                 !after
                     .thermals
                     .iter()
                     .any(|t| t.center == (s.x0, s.y0) && t.layer == s.layer)
             });
-            if proposals.is_empty() {
+            if batch.is_empty() {
                 continue;
             }
-            let (accepted, verified) = if attempted == proposals.len() {
-                (trial, after)
-            } else {
-                let mut filtered = board.clone();
-                filtered.append_routes(proposals, vec![]);
-                filtered.save(copy)?;
-                (filtered, refill_copy(copy)?)
-            };
-            if verified.improves(&before) {
-                added += accepted.segments.len() - board.segments.len();
-                *board = accepted;
-                before = verified;
+            if batch.len() != attempted {
+                pending.push(batch);
+            } else if after.improves(&before) {
+                added += batch.len();
+                *board = trial;
+                before = after;
                 fills = Board::load(copy)?.saved_fills();
+            } else if batch.len() > 1 {
+                let right = batch.split_off(batch.len() / 2);
+                pending.extend([right, batch]);
             }
         }
     }
