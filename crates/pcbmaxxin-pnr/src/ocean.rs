@@ -636,13 +636,10 @@ pub fn run_ocean_routing(
             .min_by_key(|r| (r.unrouted, r.congested, r.vias, r.length_steps, r.universe_id))
             .unwrap()
     } else {
+        let u_via_steps = ((base_via_cost_mm / pitch) * 10.0).round() as u32;
         (0..num_u)
             .into_par_iter()
             .map(|u_id| {
-                // Sweep via cost (32, 44, 56, 68 mm) and rank by `unrouted*25 + vias` so we never
-                // pay 80+ extra vias for 1 connection when 0.0625mm micro-rescue handles the tail!
-                let u_via_mm = base_via_cost_mm + (u_id % 4) as f64 * 12.0;
-                let u_via_steps = ((u_via_mm / pitch) * 10.0).round() as u32;
                 run_single_universe(
                     u_id,
                     nx,
@@ -660,15 +657,7 @@ pub fn run_ocean_routing(
                     u_via_steps,
                 )
             })
-            .min_by_key(|r| {
-                (
-                    r.congested,
-                    r.unrouted * 25 + r.vias,
-                    r.unrouted,
-                    r.length_steps,
-                    r.universe_id,
-                )
-            })
+            .min_by_key(|r| (r.unrouted, r.congested, r.vias, r.length_steps, r.universe_id))
             .unwrap()
     };
 
@@ -5694,11 +5683,11 @@ fn micro_rescue_unconnected(
             }
         }
         cands.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(Ordering::Equal));
-        let max_k = cands.len().min(2);
+        let max_k = cands.len().min(3);
         for k in 1..=max_k {
             let mut victim_set: HashSet<usize> = cands.iter().take(k).map(|&(ci, _)| ci).collect();
-            // Also include any chain attached to a blocking foreign signal via within 1.5mm of src/dst
-            // so blocking vias (like ETH_RST's via in front of ETH_REFCLK!) are actually cleared!
+            // Also include chains attached to a 2-way blocking foreign signal via within 1.5mm of src/dst
+            // (skip >=3-way T-junction vias so merging never leaves a dangling branch!).
             for v in sig_vias.iter() {
                 if v.net_id == net_id {
                     continue;
@@ -5707,11 +5696,18 @@ fn micro_rescue_unconnected(
                     .hypot(v.y - src_xy.1)
                     .min((v.x - dst_xy.0).hypot(v.y - dst_xy.1));
                 if d < 1.50 && victim_set.iter().any(|&vi| chains[vi].net_id == v.net_id) {
-                    for (ci, ch) in chains.iter().enumerate() {
-                        if ch.net_id == v.net_id
-                            && ((ch.start.0 - v.x).hypot(ch.start.1 - v.y) < 0.08
-                                || (ch.end.0 - v.x).hypot(ch.end.1 - v.y) < 0.08)
-                        {
+                    let attached: Vec<usize> = chains
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, ch)| {
+                            ch.net_id == v.net_id
+                                && ((ch.start.0 - v.x).hypot(ch.start.1 - v.y) < 0.08
+                                    || (ch.end.0 - v.x).hypot(ch.end.1 - v.y) < 0.08)
+                        })
+                        .map(|(ci, _)| ci)
+                        .collect();
+                    if attached.len() <= 2 {
+                        for ci in attached {
                             victim_set.insert(ci);
                         }
                     }
