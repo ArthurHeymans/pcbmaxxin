@@ -7,7 +7,7 @@ GPU-accelerated, knob-steerable PCB place-and-route engine for KiCad (`.kicad_pc
 - **`pcbmaxxin-core`**: Lossless KiCad 8/9/10 S-expression parser & writer, `Board` IR, declarative `Knobs` (`pcbmaxxin.toml`), layout metrics, and PNG layer/ratsnest/congestion renderer.
 - **`pcbmaxxin-gpu`**: Optional CUDA backend (`--features gpu`, via `cudarc` dynamic loading) for batched multi-seed analytical placement and 3D grid PathFinder wavefront routing.
 - **`pcbmaxxin-pnr`**: CPU/GPU placement engine + deterministic overlap legalizer, RUDY congestion estimator, 3D grid PathFinder router, and `kicad-cli pcb drc` integration.
-- **`pcbmaxxin-cli`**: Command-line interface (`inspect`, `place`, `route`, `render`, `drc`).
+- **`pcbmaxxin-cli`**: Command-line interface including `inspect`, `place`, `route`, `ocean`, `repair-planes`, `render` and `drc`.
 
 ## Ocean routing
 
@@ -17,7 +17,14 @@ cargo build --release --features pcbmaxxin-cli/gpu
   --pitch 0.25 --universes 16 --shove-iters 360 --drc --json
 ```
 
-Ocean strips existing tracks and vias. Use a separate output path. By default Rayon searches coarse routes and CUDA handles shove when available. `--gpu-wave` selects the optional GPU coarse search. The CPU checks candidate edits against layer-specific copper contacts before accepting them. Hard-short removal can still disconnect a net.
+Ocean strips existing tracks and vias. Use a separate output path. The default `--solver auto` selects one of two engines:
+
+- `negotiated` for boards with internal signal layers. CPU search reserves wires on their own layers and through drills across the stack. Nets compete for space during search. Each round charges more for cells with repeated conflicts. The final pass only accepts uncontested paths. `--rounds` sets the search limit, default 160. `--pitch` is an upper bound on the fine grid, not a promise of that exact spacing.
+- `classic` otherwise, or with `--gpu-wave`. Rayon evaluates coarse routes, and CUDA handles shove when available. `--universes` and `--shove-iters` apply here. This engine can remove a route to eliminate a short.
+
+The negotiated engine selects a single width and through-via geometry for the board. It can reuse the smallest dimensions seen on input, bounded by project fabrication limits. It does not copy input routes. Supply `--knobs` to choose dimensions explicitly. Review net classes, current capacity, via construction, return paths, timing and differential pairs separately. A passing DRC is not a fabrication or signal integrity review.
+
+Placement stays fixed unless requested. With `--solver negotiated --escape-shift-mm 0.30`, Ocean can move small unlocked two-pad R/C parts near an IC if it finds no path to a legal via before routing. It checks the resulting escape access, board bounds and overlaps, and reports the references and new coordinates on stderr. Review placement and silkscreen changes before accepting the result.
 
 `summary.routed_connections` counts explicit routing goals met by emitted copper. It is not a KiCad ratsnest count. This graph models through vias, pads and straight tracks, not filled zone islands or all KiCad rules. Always check `drc.unconnected_count` and `drc.by_type` after zone refill. Neither percentage routed nor zero clearance errors alone establishes a complete board.
 

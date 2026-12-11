@@ -60,9 +60,16 @@ def run(args, name):
     if name+'.kicad_pro' in PINS:
         pro = HERE/'ulx3s.kicad_pro' if name == 'ulx3s' else src.with_suffix('.kicad_pro')
         stage(name+'.kicad_pro', pro, project)
+    if args.upgrade_copy:
+        # Only the isolated copy may be rewritten. A legacy module is not a
+        # board without pads. Normalize before measuring either side.
+        subprocess.run(['kicad-cli', 'pcb', 'drc', '--refill-zones', '--save-board',
+                        '--format', 'json', '-o', folder/'conversion.json', original],
+                       check=True, stdout=subprocess.DEVNULL, timeout=args.timeout)
     original_report, baseline = drc(original)
     result = {'board': name, 'kicad': subprocess.check_output(['kicad-cli', 'version'], text=True).strip(),
-              'original': original_report}
+              'original': original_report, 'solver': args.solver, 'escape_shift_mm': args.escape_shift_mm,
+              'upgraded': args.upgrade_copy, 'rounds': args.rounds}
     for engine in args.engines.split(','):
         if engine == 'original':
             continue
@@ -72,7 +79,10 @@ def run(args, name):
         cmd = [args.binary.resolve(), engine, original, '-o', out]
         if engine == 'ocean':
             u, iters = (16, 360) if name == 'bl616cl-devboard' else (8, 300)
-            cmd += ['--pitch', '0.25', '--universes', str(u), '--shove-iters', str(iters)]
+            cmd += ['--pitch', '0.25', '--universes', str(u), '--shove-iters', str(iters),
+                    '--solver', args.solver, '--rounds', str(args.rounds)]
+            if args.escape_shift_mm is not None:
+                cmd += ['--escape-shift-mm', str(args.escape_shift_mm)]
         elif engine == 'freeroute':
             cmd += ['--passes', '12']
         else:
@@ -84,7 +94,9 @@ def run(args, name):
         elapsed = time.monotonic() - start
         report, _ = drc(out, baseline)
         result[engine] = dict(report, seconds=round(elapsed, 2))
-        if engine == 'ocean' and args.repair_planes and report['unconnected']:
+        if engine == 'ocean' and args.repair_planes and (
+            report['unconnected'] or report['new_errors']['starved_thermal']
+        ):
             repaired = folder / 'repaired.kicad_pcb'
             with (folder/'repair.log').open('w') as log:
                 subprocess.run([args.binary.resolve(), 'repair-planes', out, '-o', repaired],
@@ -107,11 +119,22 @@ if __name__ == '__main__':
     p.add_argument('--binary', type=Path, default=HERE.parent/'target/release/pcbmaxxin')
     p.add_argument('--output', type=Path, default=None)
     p.add_argument('--engines', default='ocean', help='original, ocean, freeroute or comma-separated list')
+    p.add_argument('--solver', choices=['auto', 'negotiated', 'classic'], default='auto')
+    p.add_argument('--rounds', type=int, default=160)
+    p.add_argument('--upgrade-copy', action='store_true', help='Normalize legacy inputs with KiCad on the staged copy')
+    p.add_argument('--escape-shift-mm', type=float, help='Opt into a separate placement experiment')
     p.add_argument('--repair-planes', action='store_true')
     p.add_argument('--timeout', type=int, default=1200)
     args = p.parse_args()
     args.output = args.output or Path(tempfile.mkdtemp(prefix='ocean-'))
     print(args.output, flush=True)
-    failures = [name for name in args.names if run(args, name)]
+    failures = []
+    for name in args.names:
+        try:
+            if run(args, name):
+                failures.append(name)
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+            print(f'{name}: {error}', flush=True)
+            failures.append(name)
     if failures:
-        raise SystemExit('Open connections or new errors: '+', '.join(failures))
+        raise SystemExit('Open connections, new errors or failed checks: '+', '.join(failures))

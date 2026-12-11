@@ -4,13 +4,21 @@ Use the KiCad 10.0.8 CLI and a release build. Set up CUDA and NVRTC for the GPU 
 
 ```sh
 cargo build --release --features pcbmaxxin-cli/gpu
-python3 benchmarks/check.py --boards benchmarks/boards --repair-planes bl616cl-devboard icepico
-python3 benchmarks/check.py --boards benchmarks/boards usb_gbe ulx3s stm32h7
+python3 benchmarks/check.py --repair-planes bl616cl-devboard icepico usb_gbe ulx3s stm32h7
+
+# Separate experiment, never a substitute for the fixed-placement check
+python3 benchmarks/check.py --repair-planes --escape-shift-mm 0.30 usb_gbe
 ```
 
 The script prints the run directory and saves each original, output, log and refilled KiCad JSON report there. Pass a new `--output` directory to keep the reports. The exit status is nonzero for any open connection, new error, dangling track or dangling via. Errors are compared by type, item description and location rather than by total count or UUID. The input BL616CL project reuses some pad UUIDs across connectors. Inspect other warnings in the reports too.
 
-`bl616cl-devboard` uses 16 universes and 360 shove iterations. Other boards use 8 and 300. All use 0.25 mm coarse pitch. `--engines original` measures only the inputs. `--engines freeroute` invokes the external Specctra comparison with 12 passes. A rejected DSN or an empty imported session is a failed comparison, not a routing score. Keep `hackrf_one` and `glasgow_revC2` out of tuning runs as holdouts.
+The default `--solver auto` keeps the classic engine on BL616CL. Its two inner layers are dedicated power layers. Boards with inner signal layers use negotiated routing. Check `ocean.log` for the actual grid, trace and drill dimensions. Pass `--solver classic` for a control with the same coarse arguments: 0.25 mm pitch, 16 universes and 360 shove iterations for BL616CL, 8 and 300 elsewhere. `--engines original` measures only the inputs. `--engines freeroute` invokes the external Specctra comparison with 12 passes. A rejected DSN or an empty imported session is a failed comparison, not a routing score.
+
+For smoke testing the additional standalone boards, use the following command. The 8-round run is not comparable to the 160-round primary check. `--upgrade-copy` asks KiCad to normalize the isolated copy before measuring either side. KiCad 5 `module` records are not modern `footprint` records and cannot be routed directly. These files lack project rules, so the results use KiCad standalone defaults.
+
+```sh
+python3 benchmarks/check.py --upgrade-copy --rounds 8 --solver negotiated hackrf_one glasgow_revC2 a64_olinuxino
+```
 
 `ulx3s.kicad_pro` reproduces the previous standalone 5 mil evaluation profile. It is not the upstream project file. The original boards are not equally clean: the reference STM32H7 already has two opens, and USB GbE and ULX3S have pre-existing electrical errors. The test still requires zero opens on the output.
 
@@ -22,4 +30,4 @@ To check a routed board independently:
 ./target/release/pcbmaxxin repair-planes routed.kicad_pcb -o repaired.kicad_pcb --json
 ```
 
-This step is for Ocean output with through vias. It refills a scratch copy, finds separate inner copper islands on a net reported open, then tries to link existing vias on an outer layer. It accepts a bridge only if another KiCad check reports fewer opens and no increase in the tracked violations. The command does not move components, change clearances or insert new vias. It does not repair arbitrary planes without accessible vias.
+This step is for Ocean output with through vias. It refills a scratch copy and groups contacts by filled island, net and layer. It tries short outer-layer tracks between separate components on open plane nets. If KiCad reports a starved thermal, it also tries radial spokes to filled copper. Each proposal must reduce opens, or reduce thermal failures at the same open count, without new tracked findings. The command does not move components, change rules or drill additional holes. The benchmark checks the exported board again independently.
