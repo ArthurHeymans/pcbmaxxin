@@ -1065,7 +1065,7 @@ pub fn run_ocean_routing(
             let a = verts[s_idx];
             let b = verts[s_idx + 1];
             let seg_len = (b.0 - a.0).hypot(b.1 - a.1);
-            if seg_len < 1.2 {
+            if seg_len < 1.2 || ((s_idx == 0 || s_idx + 1 == chain.segs.len()) && seg_len < 2.2) {
                 s_idx += 1;
                 continue;
             }
@@ -2196,13 +2196,7 @@ where
                     break;
                 }
                 expansions += 1;
-                let max_exp = if nx > 500 {
-                    450_000
-                } else if nx > 320 {
-                    180_000
-                } else {
-                    100_000
-                };
+                let max_exp = if nx > 500 { 450_000 } else { 100_000 };
                 if expansions > max_exp {
                     break;
                 }
@@ -4339,7 +4333,7 @@ fn rescue_unconnected_conns(
         let r = (0.5 * knobs.route.via_diameter_mm + 0.5 * knobs.route.trace_width_mm + knobs.route.clearance_mm) / f_pitch;
         (r * r).ceil() as isize
     };
-    let f_via_cost = ((knobs.route.via_cost.max(24.0) as f64 / f_pitch) * 10.0).round() as u32;
+    let f_via_cost = ((knobs.route.via_cost.max(36.0) as f64 / f_pitch) * 10.0).round() as u32;
 
     let res = run_single_universe(
         2,
