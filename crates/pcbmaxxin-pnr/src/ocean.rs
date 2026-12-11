@@ -664,10 +664,10 @@ pub fn run_ocean_routing(
         }
     }
 
-    // Stage 2B: Fast fine-pitch (0.25 mm) rescue for connections that failed on the coarse grid!
+    // Stage 2B: Fast fine-pitch (0.22 mm) rescue for connections that failed on the coarse grid!
     let failed_indices: Vec<usize> = (0..conns.len()).filter(|&ci| !routed_flags[ci]).collect();
-    if !failed_indices.is_empty() && pitch > 0.28 {
-        let f_pitch = 0.25f64;
+    if !failed_indices.is_empty() && pitch > 0.26 {
+        let f_pitch = 0.22f64;
         let fnx = ((board.outline.width() / f_pitch).ceil() as usize).max(4);
         let fny = ((board.outline.height() / f_pitch).ceil() as usize).max(4);
         let fn2d = fnx * fny;
@@ -683,7 +683,7 @@ pub fn run_ocean_routing(
 
         let mut f_static = vec![0u32; ftotal];
         let mut f_hard = vec![false; ftotal];
-        let f_pad_inf = 0.5 * knobs.route.trace_width_mm + 0.45 * knobs.route.clearance_mm;
+        let f_pad_inf = 0.5 * knobs.route.trace_width_mm + 0.85 * knobs.route.clearance_mm;
         for obs in &obstacles {
             let rx = obs.hw as f64 + f_pad_inf;
             let ry = obs.hh as f64 + f_pad_inf;
@@ -713,7 +713,7 @@ pub fn run_ocean_routing(
                 }
             }
         }
-        // Rasterize already-routed Stage 2A chains onto `f_static` using exact Euclidean radius (0.36 mm).
+        // Rasterize already-routed Stage 2A chains onto `f_static` using exact Euclidean circle (0.44 mm).
         for ch in &chains {
             let Some(li) = layer_idx_of(&ch.layer) else { continue; };
             let base = li * fn2d;
@@ -723,8 +723,11 @@ pub fn run_ocean_routing(
                 for k in 0..=steps {
                     let t = k as f64 / steps as f64;
                     let (cx, cy) = f_to_grid((seg.x0 + t * (seg.x1 - seg.x0), seg.y0 + t * (seg.y1 - seg.y0)));
-                    for dy in -1isize..=1 {
-                        for dx in -1isize..=1 {
+                    for dy in -2isize..=2 {
+                        for dx in -2isize..=2 {
+                            if dx * dx + dy * dy > 4 {
+                                continue;
+                            }
                             let gx = cx as isize + dx;
                             let gy = cy as isize + dy;
                             if gx >= 0 && gx < fnx as isize && gy >= 0 && gy < fny as isize {
@@ -990,7 +993,7 @@ pub fn run_ocean_routing(
         }
     }
 
-    // Stage 3B: 2-Pass GPU Simultaneous 45° Offset Push-and-Shove + Pull-Tight + Targeted DRC Bump Polish!
+    // Stage 3B: 2-Pass Monotonic GPU Simultaneous 45° Offset Push-and-Shove + Pull-Tight Polish!
     let mut gpu_shove_ms = 0.0;
     if shove_iters > 0 && !chains.is_empty() {
         gpu_shove_ms += run_gpu_shove_pass(
@@ -1007,19 +1010,13 @@ pub fn run_ocean_routing(
             &sig_layers,
             knobs.route.clearance_mm,
         );
-        bumps_inserted += targeted_bump_violators(
-            &mut chains,
-            &obstacles,
-            &sig_layers,
-            knobs.route.clearance_mm,
-        );
         gpu_shove_ms += run_gpu_shove_pass(
             &mut chains,
             &obstacles,
             board,
             knobs,
             &sig_layers,
-            shove_iters,
+            (shove_iters / 2).max(80),
         );
         let _ = eliminate_redundant_vias(
             &mut chains,
@@ -1574,6 +1571,11 @@ fn run_gpu_shove_pass(
     }
 
     if let Ok(res) = run_gpu_octi_shove(&prob) {
+        // Monotonic per-chain acceptance: only commit a chain's GPU-shoved offsets if its
+        // exact `rstar` clearance/short violation score does not worsen!
+        let before_chains: Vec<OctiChain> = chains.to_vec();
+        let before_scores = chain_violation_scores(&before_chains, obstacles, sig_layers, knobs.route.clearance_mm);
+
         let mut cursor = 0usize;
         for ch in chains.iter_mut() {
             for s in &mut ch.segs {
@@ -1584,10 +1586,98 @@ fn run_gpu_shove_pass(
             }
             ch.cleanup();
         }
+
+        let after_scores = chain_violation_scores(chains, obstacles, sig_layers, knobs.route.clearance_mm);
+        for (ci, ch) in chains.iter_mut().enumerate() {
+            if after_scores[ci] > before_scores[ci] + 1e-4 {
+                *ch = before_chains[ci].clone();
+            }
+        }
         res.kernel_ms
     } else {
         0.0
     }
+}
+
+/// Compute per-chain exact `rstar` violation penalty (shorts/crossings weighted 10x).
+fn chain_violation_scores(
+    chains: &[OctiChain],
+    obstacles: &[StaticObs],
+    sig_layers: &[String],
+    clearance_mm: f64,
+) -> Vec<f64> {
+    let obs_items: Vec<ObsTreeItem> = obstacles
+        .iter()
+        .map(|o| ObsTreeItem {
+            x0: (o.x - o.hw) as f64,
+            y0: (o.y - o.hh) as f64,
+            x1: (o.x + o.hw) as f64,
+            y1: (o.y + o.hh) as f64,
+            layer_mask: o.layer_mask,
+            net_id: o.net_id,
+        })
+        .collect();
+    let obs_tree = RTree::bulk_load(obs_items);
+
+    let mut seg_items: Vec<SegTreeItem> = Vec::new();
+    for (ci, ch) in chains.iter().enumerate() {
+        let li = sig_layers.iter().position(|l| l == &ch.layer).unwrap_or(0) as u32;
+        let verts = ch.vertices();
+        for w in verts.windows(2) {
+            seg_items.push(SegTreeItem {
+                ax: w[0].0,
+                ay: w[0].1,
+                bx: w[1].0,
+                by: w[1].1,
+                half_w: 0.5 * ch.width,
+                layer: li,
+                net_id: ch.net_id,
+                chain_id: ci,
+            });
+        }
+    }
+    let seg_tree = RTree::bulk_load(seg_items);
+
+    chains
+        .iter()
+        .enumerate()
+        .map(|(ci, ch)| {
+            let li = sig_layers.iter().position(|l| l == &ch.layer).unwrap_or(0) as u32;
+            let lbit = 1u32 << li;
+            let hw = 0.5 * ch.width;
+            let obs_req = hw + clearance_mm;
+            let mut score = 0.0;
+            for w in ch.vertices().windows(2) {
+                let (a, b) = (w[0], w[1]);
+                let env = AABB::from_corners(
+                    [a.0.min(b.0) - obs_req, a.1.min(b.1) - obs_req],
+                    [a.0.max(b.0) + obs_req, a.1.max(b.1) + obs_req],
+                );
+                for o in obs_tree.locate_in_envelope_intersecting(env) {
+                    if (o.layer_mask & lbit) == 0 || o.net_id == ch.net_id {
+                        continue;
+                    }
+                    let d = seg_box_dist(a, b, o.x0, o.y0, o.x1, o.y1);
+                    if d < obs_req {
+                        let pen = obs_req - d;
+                        score += if d < hw { 10.0 * pen + 1.0 } else { pen };
+                    }
+                }
+                for s in seg_tree.locate_in_envelope_intersecting(env) {
+                    if s.layer != li || s.net_id == ch.net_id || s.chain_id == ci {
+                        continue;
+                    }
+                    let req = hw + s.half_w + clearance_mm;
+                    let d = seg_seg_dist(a, b, (s.ax, s.ay), (s.bx, s.by));
+                    if d < req {
+                        let pen = req - d;
+                        score += if d < hw + s.half_w { 10.0 * pen + 1.0 } else { pen };
+                    }
+                }
+            }
+            score
+        })
+        .collect()
 }
 
 #[derive(Clone, Copy)]
@@ -2005,121 +2095,4 @@ fn eliminate_redundant_vias(
     });
     let _ = moved;
     before.saturating_sub(sig_vias.len())
-}
-
-/// Insert targeted 45° bumps on any chain segment still violating clearance against a
-/// foreign obstacle or foreign segment after GPU Shove #1 so GPU Shove #2 can clear it.
-fn targeted_bump_violators(
-    chains: &mut [OctiChain],
-    obstacles: &[StaticObs],
-    sig_layers: &[String],
-    clearance_mm: f64,
-) -> usize {
-    let obs_items: Vec<ObsTreeItem> = obstacles
-        .iter()
-        .map(|o| ObsTreeItem {
-            x0: (o.x - o.hw) as f64,
-            y0: (o.y - o.hh) as f64,
-            x1: (o.x + o.hw) as f64,
-            y1: (o.y + o.hh) as f64,
-            layer_mask: o.layer_mask,
-            net_id: o.net_id,
-        })
-        .collect();
-    let obs_tree = RTree::bulk_load(obs_items);
-
-    let mut seg_items: Vec<SegTreeItem> = Vec::new();
-    for (ci, ch) in chains.iter().enumerate() {
-        let li = sig_layers.iter().position(|l| l == &ch.layer).unwrap_or(0) as u32;
-        let verts = ch.vertices();
-        for w in verts.windows(2) {
-            seg_items.push(SegTreeItem {
-                ax: w[0].0,
-                ay: w[0].1,
-                bx: w[1].0,
-                by: w[1].1,
-                half_w: 0.5 * ch.width,
-                layer: li,
-                net_id: ch.net_id,
-                chain_id: ci,
-            });
-        }
-    }
-    let seg_tree = RTree::bulk_load(seg_items);
-
-    let mut inserted = 0usize;
-    for (ci, ch) in chains.iter_mut().enumerate() {
-        let li = sig_layers.iter().position(|l| l == &ch.layer).unwrap_or(0) as u32;
-        let lbit = 1u32 << li;
-        let hw = 0.5 * ch.width;
-        let pad = hw + clearance_mm + 0.01;
-        let mut s_idx = 0usize;
-        let mut per_chain = 0usize;
-        while s_idx < ch.segs.len() && per_chain < 3 {
-            let verts = ch.vertices();
-            let a = verts[s_idx];
-            let b = verts[s_idx + 1];
-            let len = (b.0 - a.0).hypot(b.1 - a.1);
-            if len < 0.75 {
-                s_idx += 1;
-                continue;
-            }
-            let env = AABB::from_corners(
-                [a.0.min(b.0) - pad, a.1.min(b.1) - pad],
-                [a.0.max(b.0) + pad, a.1.max(b.1) + pad],
-            );
-            let mut hit: Option<((f64, f64), f64, f64)> = None;
-            for o in obs_tree.locate_in_envelope_intersecting(env) {
-                if (o.layer_mask & lbit) == 0 || o.net_id == ch.net_id {
-                    continue;
-                }
-                if seg_box_dist(a, b, o.x0, o.y0, o.x1, o.y1) < pad {
-                    let cx = 0.5 * (o.x0 + o.x1);
-                    let cy = 0.5 * (o.y0 + o.y1);
-                    let (nx, ny) = ch.segs[s_idx].heading.normal();
-                    let mx = 0.5 * (a.0 + b.0);
-                    let my = 0.5 * (a.1 + b.1);
-                    let side = if (mx - cx) * nx + (my - cy) * ny >= 0.0 {
-                        1.0
-                    } else {
-                        -1.0
-                    };
-                    let span = (0.5 * (o.x1 - o.x0).max(o.y1 - o.y0) + pad).clamp(0.22, 0.60);
-                    hit = Some(((cx, cy), span, side));
-                    break;
-                }
-            }
-            if hit.is_none() {
-                for s in seg_tree.locate_in_envelope_intersecting(env) {
-                    if s.layer != li || s.net_id == ch.net_id || s.chain_id == ci {
-                        continue;
-                    }
-                    if seg_seg_dist(a, b, (s.ax, s.ay), (s.bx, s.by)) < hw + s.half_w + clearance_mm {
-                        let cx = 0.5 * (s.ax + s.bx);
-                        let cy = 0.5 * (s.ay + s.by);
-                        let (nx, ny) = ch.segs[s_idx].heading.normal();
-                        let mx = 0.5 * (a.0 + b.0);
-                        let my = 0.5 * (a.1 + b.1);
-                        let side = if (mx - cx) * nx + (my - cy) * ny >= 0.0 {
-                            1.0
-                        } else {
-                            -1.0
-                        };
-                        hit = Some(((cx, cy), 0.30, side));
-                        break;
-                    }
-                }
-            }
-            if let Some((center, span, side)) = hit
-                && ch.insert_45_bump(s_idx, center, span, side).is_some()
-            {
-                inserted += 1;
-                per_chain += 1;
-                s_idx += 4;
-                continue;
-            }
-            s_idx += 1;
-        }
-    }
-    inserted
 }
