@@ -595,6 +595,11 @@ pub fn run_ocean_routing(
         (r * r).ceil() as isize
     };
     let via_halo_cells = (((knobs.route.via_diameter_mm + knobs.route.clearance_mm + 0.05) / pitch).ceil() as isize).max(2);
+    let via_trace_r = ((0.5 * knobs.route.via_diameter_mm + 0.5 * knobs.route.trace_width_mm + knobs.route.clearance_mm) / pitch).ceil() as isize;
+    let via_trace_r2 = {
+        let r = (0.5 * knobs.route.via_diameter_mm + 0.5 * knobs.route.trace_width_mm + knobs.route.clearance_mm) / pitch;
+        (r * r).ceil() as isize
+    };
 
     let via_cost_steps = ((knobs.route.via_cost.max(32.0) as f64 / pitch) * 10.0).round() as u32;
     let num_u = universes.max(1);
@@ -637,6 +642,8 @@ pub fn run_ocean_routing(
                     &via_static_owner,
                     via_halo_cells,
                     via_halo_r2,
+                    via_trace_r,
+                    via_trace_r2,
                     &conns,
                     to_grid,
                     via_cost_steps,
@@ -869,6 +876,11 @@ pub fn run_ocean_routing(
         let f_via_r = (knobs.route.via_diameter_mm + knobs.route.clearance_mm + 0.05) / f_pitch;
         let f_via_halo_cells = (f_via_r.ceil() as isize).max(2);
         let f_via_halo_r2 = (f_via_r * f_via_r).ceil() as isize;
+        let f_vt_r = ((0.5 * knobs.route.via_diameter_mm + 0.5 * knobs.route.trace_width_mm + knobs.route.clearance_mm) / f_pitch).ceil() as isize;
+        let f_vt_r2 = {
+            let r = (0.5 * knobs.route.via_diameter_mm + 0.5 * knobs.route.trace_width_mm + knobs.route.clearance_mm) / f_pitch;
+            (r * r).ceil() as isize
+        };
         let f_via_cost = ((knobs.route.via_cost.max(15.0) as f64 / f_pitch) * 10.0).round() as u32;
 
         let rescue = run_single_universe(
@@ -881,6 +893,8 @@ pub fn run_ocean_routing(
             &f_via_static,
             f_via_halo_cells,
             f_via_halo_r2,
+            f_vt_r,
+            f_vt_r2,
             &failed_conns,
             f_to_grid,
             f_via_cost,
@@ -1806,6 +1820,8 @@ fn run_single_universe<F>(
     via_static_owner: &[u32],
     via_halo_cells: isize,
     via_halo_r2: isize,
+    via_trace_r: isize,
+    via_trace_r2: isize,
     conns: &[Pin2Pin],
     to_grid: F,
     via_cost_steps: u32,
@@ -1913,8 +1929,11 @@ where
                     if via_occ_count[v2] == 0 {
                         via_occ_owner[v2] = 0;
                     }
-                    for dy in -1isize..=1 {
-                        for dx in -1isize..=1 {
+                    for dy in -via_trace_r..=via_trace_r {
+                        for dx in -via_trace_r..=via_trace_r {
+                            if dx * dx + dy * dy > via_trace_r2 {
+                                continue;
+                            }
                             let hx = vx as isize + dx;
                             let hy = vy as isize + dy;
                             if hx >= 0 && hx < nx as isize && hy >= 0 && hy < ny as isize {
@@ -2142,12 +2161,15 @@ where
                             }
                         }
                     }
-                    // Also check full 3x3 neighbor box for foreign traces on all layers!
+                    // Also check Euclidean `via_trace_r` neighbor circle for foreign traces on all layers!
                     if via_ok && hard_planar {
                         'vtrace: for nl in 0..nlayers {
                             let lbase = nl * n2d;
-                            for dy in -1isize..=1 {
-                                for dx in -1isize..=1 {
+                            for dy in -via_trace_r..=via_trace_r {
+                                for dx in -via_trace_r..=via_trace_r {
+                                    if dx * dx + dy * dy > via_trace_r2 {
+                                        continue;
+                                    }
                                     let hx = gx as isize + dx;
                                     let hy = gy as isize + dy;
                                     if hx >= 0 && hx < nx as isize && hy >= 0 && hy < ny as isize {
@@ -2215,8 +2237,11 @@ where
                         if via_occ_count[v2] == 1 {
                             via_occ_owner[v2] = conn.net_id;
                         }
-                        for dy in -1isize..=1 {
-                            for dx in -1isize..=1 {
+                        for dy in -via_trace_r..=via_trace_r {
+                            for dx in -via_trace_r..=via_trace_r {
+                                if dx * dx + dy * dy > via_trace_r2 {
+                                    continue;
+                                }
                                 let hx = vx as isize + dx;
                                 let hy = vy as isize + dy;
                                 if hx >= 0 && hx < nx as isize && hy >= 0 && hy < ny as isize {
@@ -3681,6 +3706,11 @@ fn rescue_unconnected_conns(
     let f_via_r = (knobs.route.via_diameter_mm + knobs.route.clearance_mm + 0.05) / f_pitch;
     let f_via_halo_cells = (f_via_r.ceil() as isize).max(2);
     let f_via_halo_r2 = (f_via_r * f_via_r).ceil() as isize;
+    let f_vt_r = ((0.5 * knobs.route.via_diameter_mm + 0.5 * knobs.route.trace_width_mm + knobs.route.clearance_mm) / f_pitch).ceil() as isize;
+    let f_vt_r2 = {
+        let r = (0.5 * knobs.route.via_diameter_mm + 0.5 * knobs.route.trace_width_mm + knobs.route.clearance_mm) / f_pitch;
+        (r * r).ceil() as isize
+    };
     let f_via_cost = ((knobs.route.via_cost.max(24.0) as f64 / f_pitch) * 10.0).round() as u32;
 
     let res = run_single_universe(
@@ -3693,6 +3723,8 @@ fn rescue_unconnected_conns(
         &f_via_static,
         f_via_halo_cells,
         f_via_halo_r2,
+        f_vt_r,
+        f_vt_r2,
         &missing_owned,
         to_grid,
         f_via_cost,
