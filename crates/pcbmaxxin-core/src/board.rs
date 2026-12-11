@@ -141,6 +141,8 @@ pub struct KeepoutZone {
 pub struct Board {
     pub doc: PcbDocument,
     pub outline: Rect,
+    /// Raw `Edge.Cuts` line segments `(x0, y0, x1, y1)` for non-rectangular board cutouts.
+    pub edge_cuts: Vec<(f64, f64, f64, f64)>,
     pub copper_layers: Vec<CopperLayer>,
     pub nets: Vec<Net>,
     pub net_name_by_id: HashMap<u32, String>,
@@ -327,6 +329,16 @@ impl Board {
             })
             .collect();
 
+        let edge_cuts: Vec<(f64, f64, f64, f64)> = ast
+            .graphics
+            .iter()
+            .filter(|g| g.layer.as_deref() == Some("Edge.Cuts"))
+            .filter_map(|g| {
+                let s = g.start?;
+                let e = g.end?;
+                Some((s[0], s[1], e[0], e[1]))
+            })
+            .collect();
         let outline = extract_outline(ast)
             .or_else(|| extract_outline_from_cst(doc.cst().nodes.first()))
             .unwrap_or_else(|| fallback_outline(&footprints));
@@ -334,6 +346,7 @@ impl Board {
         Ok(Self {
             doc,
             outline,
+            edge_cuts,
             copper_layers,
             nets,
             net_name_by_id,
