@@ -1420,71 +1420,27 @@ pub fn run_ocean_routing(
             prune_hard_shorts(&mut chains, &mut sig_vias, &obstacles, &sig_layers, &raw_pad_pts);
             sync_via_obstacles(&mut obstacles, &sig_vias);
         }
-        let blocker_rescued = atomic_blocker_rescue(
-            &conns,
-            &port_to_raw,
-            &mut chains,
-            &mut sig_vias,
-            &obstacles,
-            pad_obs_len,
-            base_obs_len,
-            board,
-            knobs,
-            &sig_layers,
-            all_layers_mask,
-            &raw_pad_pts,
-        );
-        if post_added > 0 || blocker_rescued > 0 {
-            sync_via_obstacles(&mut obstacles, &sig_vias);
-            ripup_clearance_violators(
+        // Final exact 0.0625mm (8 cells = 0.50mm pitch!) local-window micro-rescue (with 1-2 blocker rip-up!)
+        // + 2-pass clearance zeroing!
+        let mut micro_rescued = 0usize;
+        for _mr in 0..2 {
+            let r = micro_rescue_unconnected(
+                &conns,
+                &port_to_raw,
                 &mut chains,
                 &mut sig_vias,
                 &obstacles,
+                base_obs_len,
                 board,
                 knobs,
                 &sig_layers,
                 all_layers_mask,
-                false,
+                &pad_extents,
             );
-            sync_via_obstacles(&mut obstacles, &sig_vias);
-            let _ = eliminate_vias_single_layer_astar(
-                &mut chains,
-                &mut sig_vias,
-                &obstacles,
-                board,
-                knobs,
-                &sig_layers,
-                &raw_pad_pts,
-                knobs.route.clearance_mm,
-            );
-            sync_via_obstacles(&mut obstacles, &sig_vias);
-            if shove_iters > 0 {
-                gpu_shove_ms += run_gpu_shove_pass(
-                    &mut chains,
-                    &obstacles,
-                    board,
-                    knobs,
-                    &sig_layers,
-                    220,
-                );
+            micro_rescued += r;
+            if r == 0 {
+                break;
             }
-            prune_hard_shorts(&mut chains, &mut sig_vias, &obstacles, &sig_layers, &raw_pad_pts);
-            sync_via_obstacles(&mut obstacles, &sig_vias);
-        }
-        // Final exact 0.0625mm (8 cells = 0.50mm pitch!) local-window micro-rescue + clearance zeroing!
-        let micro_rescued = micro_rescue_unconnected(
-            &conns,
-            &port_to_raw,
-            &mut chains,
-            &mut sig_vias,
-            &obstacles,
-            board,
-            knobs,
-            &sig_layers,
-            all_layers_mask,
-            &pad_extents,
-        );
-        if micro_rescued > 0 {
             sync_via_obstacles(&mut obstacles, &sig_vias);
             if shove_iters > 0 {
                 gpu_shove_ms += run_gpu_shove_pass(
@@ -1499,19 +1455,37 @@ pub fn run_ocean_routing(
             prune_hard_shorts(&mut chains, &mut sig_vias, &obstacles, &sig_layers, &raw_pad_pts);
             sync_via_obstacles(&mut obstacles, &sig_vias);
         }
-        zero_clearance_nudge(&mut chains, &obstacles, &sig_layers, eff_clr);
-        micro_zero_clearance(
-            &mut chains,
-            &mut sig_vias,
-            &obstacles,
-            board,
-            knobs,
-            &sig_layers,
-            all_layers_mask,
-            &pad_extents,
-            eff_clr,
-        );
-        sync_via_obstacles(&mut obstacles, &sig_vias);
+        if post_added > 0 || micro_rescued > 0 {
+            let _ = eliminate_vias_single_layer_astar(
+                &mut chains,
+                &mut sig_vias,
+                &obstacles,
+                board,
+                knobs,
+                &sig_layers,
+                &raw_pad_pts,
+                knobs.route.clearance_mm,
+            );
+            sync_via_obstacles(&mut obstacles, &sig_vias);
+        }
+        for _mc in 0..2 {
+            zero_clearance_nudge(&mut chains, &obstacles, &sig_layers, eff_clr);
+            let fixed = micro_zero_clearance(
+                &mut chains,
+                &mut sig_vias,
+                &obstacles,
+                board,
+                knobs,
+                &sig_layers,
+                all_layers_mask,
+                &pad_extents,
+                eff_clr,
+            );
+            sync_via_obstacles(&mut obstacles, &sig_vias);
+            if fixed == 0 {
+                break;
+            }
+        }
         zero_clearance_nudge(&mut chains, &obstacles, &sig_layers, eff_clr);
     }
 
@@ -5288,7 +5262,7 @@ fn local_micro_astar(
     let by1 = (src_xy.1.max(dst_xy.1) + margin_mm).min(board.outline.y1 - 0.55);
     let nx = ((bx1 - bx0) / pitch).ceil() as usize + 1;
     let ny = ((by1 - by0) / pitch).ceil() as usize + 1;
-    if nx < 4 || ny < 4 || nx * ny > 180_000 {
+    if nx < 4 || ny < 4 || nx * ny > 350_000 {
         return None;
     }
     let nlayers = sig_layers.len().min(8);
@@ -5596,7 +5570,7 @@ fn local_micro_astar(
     }
 }
 
-/// Final `0.0625 mm` local-window micro-rescue for short/medium unconnected pairs (J7, U8, U5).
+/// Final `0.0625 mm` local-window micro-rescue with built-in atomic 1-2 blocker rip-up & reroute!
 #[allow(clippy::too_many_arguments)]
 fn micro_rescue_unconnected(
     conns: &[Pin2Pin],
@@ -5604,6 +5578,7 @@ fn micro_rescue_unconnected(
     chains: &mut Vec<OctiChain>,
     sig_vias: &mut Vec<Via>,
     obstacles: &[StaticObs],
+    base_obs_len: usize,
     board: &Board,
     knobs: &Knobs,
     sig_layers: &[String],
@@ -5612,11 +5587,26 @@ fn micro_rescue_unconnected(
 ) -> usize {
     let pairs = find_unconnected_pairs(conns, port_to_raw, chains, sig_vias);
     let mut rescued = 0usize;
+    let mut local_obs: Vec<StaticObs> = obstacles.to_vec();
+
+    let rebuild_obs = |local_obs: &mut Vec<StaticObs>, sig_vias: &[Via]| {
+        local_obs.truncate(base_obs_len);
+        for v in sig_vias.iter() {
+            local_obs.push(StaticObs {
+                x: v.x as f32,
+                y: v.y as f32,
+                hw: (0.5 * v.size) as f32,
+                hh: (0.5 * v.size) as f32,
+                layer_mask: all_layers_mask,
+                net_id: v.net_id,
+            });
+        }
+    };
+
     for (net_id, src_xy, dst_xy) in pairs {
-        if (src_xy.0 - dst_xy.0).hypot(src_xy.1 - dst_xy.1) > 18.0 {
+        if (src_xy.0 - dst_xy.0).hypot(src_xy.1 - dst_xy.1) > 26.0 {
             continue;
         }
-        // Determine legal start/end layer masks from `conns` or `all_layers_mask`.
         let mut s_mask = 1u32;
         let mut d_mask = 1u32;
         for c in conns.iter().filter(|c| c.net_id == net_id) {
@@ -5633,6 +5623,7 @@ fn micro_rescue_unconnected(
                 d_mask |= c.dst_layers;
             }
         }
+        // 1. Direct 0.0625mm micro-route (no rip-up).
         if let Some((new_ch, new_v)) = local_micro_astar(
             net_id,
             src_xy,
@@ -5642,7 +5633,7 @@ fn micro_rescue_unconnected(
             chains,
             None,
             sig_vias,
-            obstacles,
+            &local_obs,
             board,
             knobs,
             sig_layers,
@@ -5655,7 +5646,121 @@ fn micro_rescue_unconnected(
         ) {
             chains.extend(new_ch);
             sig_vias.extend(new_v);
+            rebuild_obs(&mut local_obs, sig_vias);
             rescued += 1;
+            continue;
+        }
+
+        // 2. Atomic 1-2 blocker chain rip-up & reroute at 0.0625mm (~20-40ms per attempt!).
+        let mut cands: Vec<(usize, f64)> = Vec::new();
+        for (ci, ch) in chains.iter().enumerate() {
+            if ch.net_id == net_id {
+                continue;
+            }
+            let mut min_d = f64::INFINITY;
+            for w in ch.vertices().windows(2) {
+                let d1 = seg_box_dist(w[0], w[1], src_xy.0, src_xy.1, src_xy.0, src_xy.1);
+                let d2 = seg_box_dist(w[0], w[1], dst_xy.0, dst_xy.1, dst_xy.0, dst_xy.1);
+                min_d = min_d.min(d1).min(d2);
+            }
+            if min_d < 1.80 {
+                cands.push((ci, min_d));
+            }
+        }
+        cands.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(Ordering::Equal));
+        let max_k = cands.len().min(2);
+        for k in 1..=max_k {
+            let mut victims: Vec<usize> = cands.iter().take(k).map(|&(ci, _)| ci).collect();
+            victims.sort_unstable_by(|a, b| b.cmp(a));
+
+            let saved_chains = chains.clone();
+            let saved_vias = sig_vias.clone();
+            let mut ripped: Vec<OctiChain> = Vec::with_capacity(k);
+            for vi in victims {
+                ripped.push(chains.remove(vi));
+            }
+            // Remove any via exclusively attached to ripped chains (not touching remaining chains on >=2 layers).
+            sig_vias.retain(|v| {
+                let mut lmask = 0u32;
+                for ch in chains.iter() {
+                    if ch.net_id == v.net_id
+                        && ((ch.start.0 - v.x).hypot(ch.start.1 - v.y) < 0.08
+                            || (ch.end.0 - v.x).hypot(ch.end.1 - v.y) < 0.08)
+                    {
+                        if let Some(li) = sig_layers.iter().position(|l| l == &ch.layer) {
+                            lmask |= 1u32 << li;
+                        }
+                    }
+                }
+                lmask.count_ones() >= 2
+            });
+            rebuild_obs(&mut local_obs, sig_vias);
+
+            if let Some((new_ch, new_v)) = local_micro_astar(
+                net_id,
+                src_xy,
+                s_mask,
+                dst_xy,
+                d_mask,
+                chains,
+                None,
+                sig_vias,
+                &local_obs,
+                board,
+                knobs,
+                sig_layers,
+                all_layers_mask,
+                pad_extents,
+                0.275,
+                knobs.route.trace_width_mm + 0.04,
+                true,
+                4.0,
+            ) {
+                chains.extend(new_ch);
+                sig_vias.extend(new_v);
+                rebuild_obs(&mut local_obs, sig_vias);
+
+                let mut all_blockers_ok = true;
+                for b in &ripped {
+                    let bli = sig_layers.iter().position(|l| l == &b.layer).unwrap_or(0);
+                    let bmask = 1u32 << bli;
+                    if let Some((b_ch, b_v)) = local_micro_astar(
+                        b.net_id,
+                        b.start,
+                        bmask,
+                        b.end,
+                        bmask,
+                        chains,
+                        None,
+                        sig_vias,
+                        &local_obs,
+                        board,
+                        knobs,
+                        sig_layers,
+                        all_layers_mask,
+                        pad_extents,
+                        0.275,
+                        knobs.route.trace_width_mm + 0.04,
+                        true,
+                        4.5,
+                    ) {
+                        chains.extend(b_ch);
+                        sig_vias.extend(b_v);
+                        rebuild_obs(&mut local_obs, sig_vias);
+                    } else {
+                        all_blockers_ok = false;
+                        break;
+                    }
+                }
+                if all_blockers_ok {
+                    rescued += 1;
+                    break;
+                }
+            }
+            // Rollback atomically!
+            *chains = saved_chains;
+            *sig_vias = saved_vias;
+            rebuild_obs(&mut local_obs, sig_vias);
         }
     }
     eprintln!("[ocean] micro_rescue_unconnected (0.0625mm): rescued={}", rescued);
@@ -5676,11 +5781,11 @@ fn micro_zero_clearance(
     all_layers_mask: u32,
     pad_extents: &[(u32, f64, f64, f64, f64)],
     eff_clr: f64,
-) {
+) -> usize {
     let mut scores = chain_violation_scores(chains, obstacles, sig_layers, eff_clr);
     let mut cur_total: f64 = scores.iter().sum();
     if cur_total <= 1e-4 {
-        return;
+        return 0;
     }
     let viols: Vec<usize> = scores
         .iter()
@@ -5720,7 +5825,7 @@ fn micro_zero_clearance(
                 pad_inf,
                 seg_r,
                 allow_vias,
-                3.5,
+                4.0,
             ) {
                 let old_len = chains.len();
                 chains[ci] = new_ch[0].clone();
@@ -5743,4 +5848,5 @@ fn micro_zero_clearance(
         }
     }
     eprintln!("[ocean] micro_zero_clearance (0.0625mm): fixed={} remaining_score={:.3}", fixed, cur_total);
+    fixed
 }
