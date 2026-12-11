@@ -14,6 +14,9 @@ pub struct RelaxSummary {
     pub vias: usize,
     pub obstacles: usize,
     pub iterations: u32,
+    pub crossings_before_bridge: usize,
+    pub bridges_inserted: usize,
+    pub crossings_after: usize,
     pub kernel_ms: f64,
 }
 
@@ -33,6 +36,9 @@ pub fn run_trace_relaxation(
             vias: board.vias.len(),
             obstacles: 0,
             iterations,
+            crossings_before_bridge: 0,
+            bridges_inserted: 0,
+            crossings_after: 0,
             kernel_ms: 0.0,
         });
     }
@@ -291,17 +297,37 @@ pub fn run_trace_relaxation(
         }
         let dev = ((bx - ax) * (ay - py) - (ax - px) * (by - ay)).abs() / chord;
         if dev < 0.025 {
-            alive_segs[s0] = (other0, other1, l0, n0, w0);
-            removed[s1] = true;
-            for slot in &mut seg_adj[other1] {
-                if *slot == s1 {
-                    *slot = s0;
+            // Only merge if the new chord does not introduce a crossing with any foreign segment.
+            let min_x = ax.min(bx);
+            let max_x = ax.max(bx);
+            let min_y = ay.min(by);
+            let max_y = ay.max(by);
+            let creates_crossing = alive_segs.iter().enumerate().any(|(oi, &(oa, ob, ol, onet, _))| {
+                if removed[oi] || oi == s0 || oi == s1 || ol != l0 || onet == n0 {
+                    return false;
+                }
+                let cx = res.vx[oa] as f64;
+                let cy = res.vy[oa] as f64;
+                let dx = res.vx[ob] as f64;
+                let dy = res.vy[ob] as f64;
+                if cx.max(dx) < min_x || cx.min(dx) > max_x || cy.max(dy) < min_y || cy.min(dy) > max_y {
+                    return false;
+                }
+                segs_intersect((ax, ay), (bx, by), (cx, cy), (dx, dy))
+            });
+            if !creates_crossing {
+                alive_segs[s0] = (other0, other1, l0, n0, w0);
+                removed[s1] = true;
+                for slot in &mut seg_adj[other1] {
+                    if *slot == s1 {
+                        *slot = s0;
+                    }
                 }
             }
         }
     }
 
-    let new_segs: Vec<TrackSegment> = alive_segs
+    let mut new_segs: Vec<TrackSegment> = alive_segs
         .into_iter()
         .enumerate()
         .filter_map(|(si, (a, b, l, net, width))| {
@@ -330,7 +356,7 @@ pub fn run_trace_relaxation(
         })
         .collect();
 
-    let new_vias: Vec<Via> = board
+    let mut new_vias: Vec<Via> = board
         .vias
         .iter()
         .zip(via_vert_idx.iter())
@@ -344,6 +370,28 @@ pub fn run_trace_relaxation(
         })
         .collect();
 
+    // Local layer-bridge crossing untangler: move crossing segments onto an alternate signal layer
+    // with cleared vias when doing so strictly reduces crossings.
+    let signal_layers: Vec<String> = board
+        .copper_layers
+        .iter()
+        .filter(|l| l.kind != "power")
+        .map(|l| l.name.clone())
+        .collect();
+    let crossings_before_bridge = count_crossings(&new_segs);
+    let bridges_inserted = if signal_layers.len() >= 2 && crossings_before_bridge > 0 {
+        untangle_crossings_with_bridges(
+            &mut new_segs,
+            &mut new_vias,
+            &signal_layers,
+            &problem,
+            knobs,
+        )
+    } else {
+        0
+    };
+    let crossings_after = count_crossings(&new_segs);
+
     let segments_out = new_segs.len();
     let vias_count = new_vias.len();
     board.strip_routes();
@@ -356,6 +404,188 @@ pub fn run_trace_relaxation(
         vias: vias_count,
         obstacles: problem.obs_x.len(),
         iterations,
+        crossings_before_bridge,
+        bridges_inserted,
+        crossings_after,
         kernel_ms: res.kernel_ms,
     })
+}
+
+fn orient2d(a: (f64, f64), b: (f64, f64), c: (f64, f64)) -> f64 {
+    (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)
+}
+
+fn segs_intersect(a: (f64, f64), b: (f64, f64), c: (f64, f64), d: (f64, f64)) -> bool {
+    let o1 = orient2d(a, b, c);
+    let o2 = orient2d(a, b, d);
+    let o3 = orient2d(c, d, a);
+    let o4 = orient2d(c, d, b);
+    (o1 * o2 < -1e-9) && (o3 * o4 < -1e-9)
+}
+
+fn count_crossings(segs: &[TrackSegment]) -> usize {
+    let mut cnt = 0usize;
+    for i in 0..segs.len() {
+        let s1 = &segs[i];
+        let x0 = s1.x0.min(s1.x1);
+        let x1 = s1.x0.max(s1.x1);
+        let y0 = s1.y0.min(s1.y1);
+        let y1 = s1.y0.max(s1.y1);
+        for s2 in &segs[(i + 1)..] {
+            if s1.layer != s2.layer || s1.net_id == s2.net_id {
+                continue;
+            }
+            if s2.x0.max(s2.x1) < x0
+                || s2.x0.min(s2.x1) > x1
+                || s2.y0.max(s2.y1) < y0
+                || s2.y0.min(s2.y1) > y1
+            {
+                continue;
+            }
+            if segs_intersect((s1.x0, s1.y0), (s1.x1, s1.y1), (s2.x0, s2.y0), (s2.x1, s2.y1)) {
+                cnt += 1;
+            }
+        }
+    }
+    cnt
+}
+
+fn via_spot_clear(
+    x: f64,
+    y: f64,
+    net_id: u32,
+    vias: &[Via],
+    problem: &GpuRelaxProblem,
+    knobs: &Knobs,
+) -> bool {
+    let via_pad_req = 0.5 * knobs.route.via_diameter_mm + knobs.route.clearance_mm + 0.04;
+    let via_via_req = knobs.route.via_diameter_mm + knobs.route.clearance_mm + 0.10;
+    if x < problem.x0 as f64 + 0.5
+        || x > problem.x1 as f64 - 0.5
+        || y < problem.y0 as f64 + 0.5
+        || y > problem.y1 as f64 - 0.5
+    {
+        return false;
+    }
+    for v in vias {
+        if (x - v.x).hypot(y - v.y) < via_via_req {
+            return false;
+        }
+    }
+    for o in 0..problem.obs_x.len() {
+        if problem.obs_net[o] == net_id {
+            continue;
+        }
+        let dx = (x - problem.obs_x[o] as f64).abs() - problem.obs_hw[o] as f64;
+        let dy = (y - problem.obs_y[o] as f64).abs() - problem.obs_hh[o] as f64;
+        if dx.max(0.0).hypot(dy.max(0.0)) < via_pad_req && dx < via_pad_req && dy < via_pad_req {
+            return false;
+        }
+    }
+    true
+}
+
+fn untangle_crossings_with_bridges(
+    segs: &mut [TrackSegment],
+    vias: &mut Vec<Via>,
+    signal_layers: &[String],
+    problem: &GpuRelaxProblem,
+    knobs: &Knobs,
+) -> usize {
+    let mut bridges = 0usize;
+    for _pass in 0..2 {
+        let n = segs.len();
+        let mut xing_deg = vec![0usize; n];
+        for i in 0..n {
+            let s1 = &segs[i];
+            for j in (i + 1)..n {
+                let s2 = &segs[j];
+                if s1.layer != s2.layer || s1.net_id == s2.net_id {
+                    continue;
+                }
+                if segs_intersect((s1.x0, s1.y0), (s1.x1, s1.y1), (s2.x0, s2.y0), (s2.x1, s2.y1)) {
+                    xing_deg[i] += 1;
+                    xing_deg[j] += 1;
+                }
+            }
+        }
+        let mut order: Vec<usize> = (0..n).filter(|&i| xing_deg[i] > 0).collect();
+        if order.is_empty() {
+            break;
+        }
+        order.sort_by(|&a, &b| xing_deg[b].cmp(&xing_deg[a]));
+
+        let mut changed = false;
+        for idx in order {
+            let s = segs[idx].clone();
+            let cur_xings = segs
+                .iter()
+                .enumerate()
+                .filter(|&(j, other)| {
+                    j != idx
+                        && other.layer == s.layer
+                        && other.net_id != s.net_id
+                        && segs_intersect((s.x0, s.y0), (s.x1, s.y1), (other.x0, other.y0), (other.x1, other.y1))
+                })
+                .count();
+            if cur_xings == 0 {
+                continue;
+            }
+            // Check if both endpoints can host clean vias.
+            if !via_spot_clear(s.x0, s.y0, s.net_id, vias, problem, knobs)
+                || !via_spot_clear(s.x1, s.y1, s.net_id, vias, problem, knobs)
+            {
+                continue;
+            }
+            // Find best alternate signal layer with strictly fewer crossings.
+            let best_alt = signal_layers
+                .iter()
+                .filter(|l| **l != s.layer)
+                .map(|alt_layer| {
+                    let alt_xings = segs
+                        .iter()
+                        .enumerate()
+                        .filter(|&(j, other)| {
+                            j != idx
+                                && other.layer == *alt_layer
+                                && other.net_id != s.net_id
+                                && segs_intersect(
+                                    (s.x0, s.y0),
+                                    (s.x1, s.y1),
+                                    (other.x0, other.y0),
+                                    (other.x1, other.y1),
+                                )
+                        })
+                        .count();
+                    (alt_xings, alt_layer)
+                })
+                .min_by_key(|&(x, _)| x);
+
+            if let Some((alt_xings, alt_layer)) = best_alt
+                && alt_xings < cur_xings
+            {
+                segs[idx].layer = alt_layer.clone();
+                vias.push(Via {
+                    x: s.x0,
+                    y: s.y0,
+                    size: knobs.route.via_diameter_mm,
+                    drill: knobs.route.via_drill_mm,
+                    net_id: s.net_id,
+                });
+                vias.push(Via {
+                    x: s.x1,
+                    y: s.y1,
+                    size: knobs.route.via_diameter_mm,
+                    drill: knobs.route.via_drill_mm,
+                    net_id: s.net_id,
+                });
+                bridges += 1;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    bridges
 }

@@ -336,8 +336,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 );
                 if let Some(ref r) = out.relax {
                     println!(
-                        "GPU Relax [SDF+PBD]: {} verts, {} -> {} segs, {} vias, {} iters in {:.1} ms",
-                        r.vertices, r.segments_in, r.segments_out, r.vias, r.iterations, r.kernel_ms
+                        "GPU Relax [SDF+PBD]: {} verts, {} -> {} segs, {} vias, {} iters in {:.1} ms (crossings: {} -> {}, {} bridges)",
+                        r.vertices,
+                        r.segments_in,
+                        r.segments_out,
+                        r.vias,
+                        r.iterations,
+                        r.kernel_ms,
+                        r.crossings_before_bridge,
+                        r.crossings_after,
+                        r.bridges_inserted
                     );
                 }
                 if let Some(ref d) = out.drc {
