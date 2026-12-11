@@ -314,6 +314,10 @@ extern "C" __global__ void octi_wave_backtrace(
         cur_d = next_d;
     }
 
+    if (cur_x != slx || cur_y != sly) {
+        out_lens[k] = 0u;
+        return;
+    }
     out_lens[k] = len;
 }
 "#;

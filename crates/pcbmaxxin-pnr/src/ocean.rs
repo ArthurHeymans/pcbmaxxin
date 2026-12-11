@@ -1338,7 +1338,7 @@ where
                 }
             }
 
-            // Allow fine-grid pad-exit cells around each connection in this batch (unblocks 0.5mm QFPs!).
+            // Allow fine-grid pad-exit cells ONLY for the owning net (never `cell_owner = 0` in multi-net batches!).
             if fine_grid {
                 for &ci in chunk {
                     let conn = &conns[ci];
@@ -1354,8 +1354,13 @@ where
                                     if gx >= 0 && gx < nx as isize && gy >= 0 && gy < ny as isize {
                                         let idx = base + (gy as usize) * nx + (gx as usize);
                                         if !hard_blocked[idx] && cell_cost[idx] == u32::MAX && occ_count[idx] == 0 {
-                                            cell_cost[idx] = 35;
-                                            cell_owner[idx] = 0;
+                                            if chunk.len() == 1 {
+                                                cell_cost[idx] = 35;
+                                                cell_owner[idx] = conn.net_id;
+                                            } else if static_owner[idx] == conn.net_id {
+                                                cell_cost[idx] = 0;
+                                                cell_owner[idx] = conn.net_id;
+                                            }
                                         }
                                     }
                                 }
@@ -1365,17 +1370,23 @@ where
                 }
             }
 
-            let margin = if pass >= 4 { pad_cells * 2 } else { pad_cells };
+            let full_board_retry = pass >= 4;
             let gpu_conns: Vec<GpuWaveConn> = chunk
                 .iter()
                 .map(|&ci| {
                     let conn = &conns[ci];
                     let (sx, sy) = to_grid(conn.src_xy);
                     let (tx, ty) = to_grid(conn.dst_xy);
-                    let bx0 = sx.min(tx).saturating_sub(margin);
-                    let by0 = sy.min(ty).saturating_sub(margin);
-                    let bx1 = (sx.max(tx) + margin).min(nx - 1);
-                    let by1 = (sy.max(ty) + margin).min(ny - 1);
+                    let (bx0, by0, bx1, by1) = if full_board_retry {
+                        (0, 0, nx - 1, ny - 1)
+                    } else {
+                        (
+                            sx.min(tx).saturating_sub(pad_cells),
+                            sy.min(ty).saturating_sub(pad_cells),
+                            (sx.max(tx) + pad_cells).min(nx - 1),
+                            (sy.max(ty) + pad_cells).min(ny - 1),
+                        )
+                    };
                     GpuWaveConn {
                         net_id: conn.net_id,
                         sx: sx as u32,
