@@ -937,16 +937,22 @@ pub fn run_ocean_routing(
 
     // Add escape stubs + signal vias to static obstacle list so GPU shove clears them too.
     obstacles.extend(escape_obs);
-    for v in &sig_vias {
-        obstacles.push(StaticObs {
-            x: v.x as f32,
-            y: v.y as f32,
-            hw: (0.5 * v.size) as f32,
-            hh: (0.5 * v.size) as f32,
-            layer_mask: all_layers_mask,
-            net_id: v.net_id,
-        });
-    }
+    let base_obs_len = obstacles.len();
+    let sync_via_obstacles =
+        |obstacles: &mut Vec<StaticObs>, sig_vias: &[Via]| {
+            obstacles.truncate(base_obs_len);
+            for v in sig_vias {
+                obstacles.push(StaticObs {
+                    x: v.x as f32,
+                    y: v.y as f32,
+                    hw: (0.5 * v.size) as f32,
+                    hh: (0.5 * v.size) as f32,
+                    layer_mask: all_layers_mask,
+                    net_id: v.net_id,
+                });
+            }
+        };
+    sync_via_obstacles(&mut obstacles, &sig_vias);
 
     // Stage 3A: Octilinear Pull-Tight Shortcut + Redundant-Via Pair Elimination!
     pull_tight_chains(
@@ -1075,7 +1081,7 @@ pub fn run_ocean_routing(
     // crosses another net (prefer unrouted over a short/crossing!).
     prune_hard_shorts(&mut chains, &mut sig_vias, &obstacles, &sig_layers);
 
-    // Closed-loop rstar clearance polish + Stage 2C Post-Prune Fine-Pitch (0.20mm) Completion Rescue!
+    // Closed-loop rstar clearance polish + 2-cycle Stage 2C True Connected-Component Soft-Shovable Rescue!
     if !chains.is_empty() {
         ripup_clearance_violators(
             &mut chains,
@@ -1086,41 +1092,50 @@ pub fn run_ocean_routing(
             &sig_layers,
             all_layers_mask,
         );
-        // Rescue any connections that are STILL unconnected (either failed Stage 2A/2B or were pruned).
-        rescue_unconnected_conns(
-            &conns,
-            &mut chains,
-            &mut sig_vias,
-            &obstacles,
-            board,
-            knobs,
-            &sig_layers,
-            all_layers_mask,
-        );
-        pull_tight_chains(
-            &mut chains,
-            &obstacles,
-            &sig_layers,
-            knobs.route.clearance_mm,
-        );
-        if shove_iters > 0 {
-            gpu_shove_ms += run_gpu_shove_pass(
+        sync_via_obstacles(&mut obstacles, &sig_vias);
+
+        for _cycle in 0..2 {
+            let added = rescue_unconnected_conns(
+                &conns,
                 &mut chains,
+                &mut sig_vias,
                 &obstacles,
                 board,
                 knobs,
                 &sig_layers,
-                160,
+                all_layers_mask,
             );
+            sync_via_obstacles(&mut obstacles, &sig_vias);
+            pull_tight_chains(
+                &mut chains,
+                &obstacles,
+                &sig_layers,
+                knobs.route.clearance_mm,
+            );
+            if shove_iters > 0 {
+                gpu_shove_ms += run_gpu_shove_pass(
+                    &mut chains,
+                    &obstacles,
+                    board,
+                    knobs,
+                    &sig_layers,
+                    180,
+                );
+            }
+            let _ = eliminate_redundant_vias(
+                &mut chains,
+                &mut sig_vias,
+                &obstacles,
+                &sig_layers,
+                knobs.route.clearance_mm,
+            );
+            sync_via_obstacles(&mut obstacles, &sig_vias);
+            prune_hard_shorts(&mut chains, &mut sig_vias, &obstacles, &sig_layers);
+            sync_via_obstacles(&mut obstacles, &sig_vias);
+            if added == 0 {
+                break;
+            }
         }
-        let _ = eliminate_redundant_vias(
-            &mut chains,
-            &mut sig_vias,
-            &obstacles,
-            &sig_layers,
-            knobs.route.clearance_mm,
-        );
-        prune_hard_shorts(&mut chains, &mut sig_vias, &obstacles, &sig_layers);
     }
 
     // Emit final copper: locked power fanout + ONLY connected axial escape stubs/dogbone vias + 100%-octilinear signal chains + vias.
@@ -3160,10 +3175,11 @@ fn ripup_clearance_violators(
     chains.extend(extra_chains);
 }
 
-/// Stage 2C Post-Prune Fine-Pitch (`0.20 mm`) Rescue: finds every connection in `conns`
-/// whose `src_xy` and `dst_xy` are not currently linked in `chains` (including connections
-/// dropped by `prune_hard_shorts`) and routes them cleanly on a `0.20 mm` grid with full
-/// Euclidean clearance around all locked chains, vias, and obstacles!
+/// Stage 2C True Connected-Component Soft-Shovable (`0.20 mm`) Rescue:
+/// Builds the exact connected components of each net across all `conns` endpoints, `chains`,
+/// and `sig_vias`, picks the closest pair of points between disconnected components (Steiner
+/// component merge!), and routes them on a `0.20 mm` grid with soft-shovable neighbor halos
+/// so GPU Simultaneous 45° Push-and-Shove can open full clearance around them!
 #[allow(clippy::too_many_arguments)]
 fn rescue_unconnected_conns(
     conns: &[Pin2Pin],
@@ -3174,26 +3190,130 @@ fn rescue_unconnected_conns(
     knobs: &Knobs,
     sig_layers: &[String],
     all_layers_mask: u32,
-) {
-    // Check which connections are missing by testing whether both endpoints appear in `chains`.
-    let missing: Vec<&Pin2Pin> = conns
-        .iter()
-        .filter(|c| {
-            let has_src = chains.iter().any(|ch| {
-                ch.net_id == c.net_id
-                    && ((ch.start.0 - c.src_xy.0).hypot(ch.start.1 - c.src_xy.1) < 0.12
-                        || (ch.end.0 - c.src_xy.0).hypot(ch.end.1 - c.src_xy.1) < 0.12)
-            });
-            let has_dst = chains.iter().any(|ch| {
-                ch.net_id == c.net_id
-                    && ((ch.start.0 - c.dst_xy.0).hypot(ch.start.1 - c.dst_xy.1) < 0.12
-                        || (ch.end.0 - c.dst_xy.0).hypot(ch.end.1 - c.dst_xy.1) < 0.12)
-            });
-            !(has_src && has_dst)
-        })
-        .collect();
-    if missing.is_empty() {
-        return;
+) -> usize {
+    // Collect per-net terminals + current chain endpoints and find disconnected components via union-find.
+    let mut nodes_by_net: HashMap<u32, Vec<((f64, f64), u32)>> = HashMap::new();
+    let mut name_by_net: HashMap<u32, String> = HashMap::new();
+    for c in conns {
+        name_by_net
+            .entry(c.net_id)
+            .or_insert_with(|| c.net_name.clone());
+        let list = nodes_by_net.entry(c.net_id).or_default();
+        if !list
+            .iter()
+            .any(|&(p, _)| (p.0 - c.src_xy.0).hypot(p.1 - c.src_xy.1) < 0.10)
+        {
+            list.push((c.src_xy, c.src_layers));
+        }
+        if !list
+            .iter()
+            .any(|&(p, _)| (p.0 - c.dst_xy.0).hypot(p.1 - c.dst_xy.1) < 0.10)
+        {
+            list.push((c.dst_xy, c.dst_layers));
+        }
+    }
+
+    let mut missing_owned: Vec<Pin2Pin> = Vec::new();
+    for (net_id, mut nodes) in nodes_by_net {
+        let base_term_count = nodes.len();
+        if base_term_count < 2 {
+            continue;
+        }
+        // Add existing chain endpoints & signal vias for this net so we can merge closest copper!
+        let mut chain_edges: Vec<(usize, usize)> = Vec::new();
+        let mut add_pt = |pt: (f64, f64), mask: u32| -> usize {
+            if let Some(pos) = nodes
+                .iter()
+                .position(|&(p, _)| (p.0 - pt.0).hypot(p.1 - pt.1) < 0.12)
+            {
+                nodes[pos].1 |= mask;
+                pos
+            } else {
+                nodes.push((pt, mask));
+                nodes.len() - 1
+            }
+        };
+        for ch in chains.iter().filter(|c| c.net_id == net_id) {
+            let li = sig_layers.iter().position(|l| l == &ch.layer).unwrap_or(0);
+            let m = 1u32 << li;
+            let u = add_pt(ch.start, m);
+            let v = add_pt(ch.end, m);
+            chain_edges.push((u, v));
+        }
+        for v in sig_vias.iter().filter(|v| v.net_id == net_id) {
+            add_pt((v.x, v.y), all_layers_mask);
+        }
+
+        // Union-find over `nodes`.
+        let mut parent: Vec<usize> = (0..nodes.len()).collect();
+        let find = |parent: &mut [usize], mut x: usize| -> usize {
+            while parent[x] != x {
+                parent[x] = parent[parent[x]];
+                x = parent[x];
+            }
+            x
+        };
+        for (u, v) in chain_edges {
+            let ru = find(&mut parent, u);
+            let rv = find(&mut parent, v);
+            if ru != rv {
+                parent[ru] = rv;
+            }
+        }
+
+        // Collect distinct components that contain at least one original terminal (`0..base_term_count`).
+        let mut comp_roots: Vec<usize> = (0..base_term_count)
+            .map(|i| find(&mut parent, i))
+            .collect();
+        comp_roots.sort_unstable();
+        comp_roots.dedup();
+        if comp_roots.len() <= 1 {
+            continue;
+        }
+
+        // Greedily link closest pairs of disconnected components (Steiner component MST).
+        let net_name = name_by_net.get(&net_id).cloned().unwrap_or_default();
+        while comp_roots.len() > 1 {
+            let mut best = (f64::INFINITY, 0usize, 0usize, 0usize, 0usize);
+            for a_idx in 0..nodes.len() {
+                let ra = find(&mut parent, a_idx);
+                if !comp_roots.contains(&ra) {
+                    continue;
+                }
+                for b_idx in (a_idx + 1)..nodes.len() {
+                    let rb = find(&mut parent, b_idx);
+                    if ra == rb || !comp_roots.contains(&rb) {
+                        continue;
+                    }
+                    let d = (nodes[a_idx].0.0 - nodes[b_idx].0.0)
+                        .hypot(nodes[a_idx].0.1 - nodes[b_idx].0.1);
+                    if d < best.0 {
+                        best = (d, a_idx, b_idx, ra, rb);
+                    }
+                }
+            }
+            if !best.0.is_finite() {
+                break;
+            }
+            let (d, a_idx, b_idx, ra, rb) = best;
+            parent[ra] = rb;
+            comp_roots.retain(|&r| r != ra);
+            if d > 0.05 {
+                missing_owned.push(Pin2Pin {
+                    net_id,
+                    net_name: net_name.clone(),
+                    src_xy: nodes[a_idx].0,
+                    dst_xy: nodes[b_idx].0,
+                    src_layers: nodes[a_idx].1,
+                    dst_layers: nodes[b_idx].1,
+                    hpwl: d,
+                });
+            }
+        }
+    }
+
+    if missing_owned.is_empty() {
+        return 0;
     }
 
     let f_pitch = 0.20f64;
@@ -3218,7 +3338,9 @@ fn rescue_unconnected_conns(
     let mut f_hard = vec![false; total];
     let mut f_via_static = vec![0u32; n2d];
 
-    let pad_inf = 0.5 * knobs.route.trace_width_mm + 0.85 * knobs.route.clearance_mm;
+    // Tight pad inflation (0.20mm) so 0.50mm-pitch U5/U8 QFP/QFN pads don't merge into a wall;
+    // GPU Simultaneous 45° Push-and-Shove immediately polishes exact clearance!
+    let pad_inf = 0.5 * knobs.route.trace_width_mm + 0.50 * knobs.route.clearance_mm;
     let via_inf = 0.5 * knobs.route.via_diameter_mm + knobs.route.clearance_mm + 0.05;
     for obs in obstacles {
         let rx = obs.hw as f64 + pad_inf;
@@ -3268,7 +3390,8 @@ fn rescue_unconnected_conns(
         }
     }
 
-    // Rasterize all surviving chains with 0.44mm Euclidean clearance circle.
+    // Soft-shovable trace rasterization: block only 1-cell core (`0.20mm` radius) so rescued traces
+    // never cross existing copper, while letting GPU 45° Push-and-Shove open the full 0.40mm gap!
     for ch in chains.iter() {
         let Some(li) = sig_layers.iter().position(|l| l == &ch.layer) else {
             continue;
@@ -3280,11 +3403,8 @@ fn rescue_unconnected_conns(
             for k in 0..=steps {
                 let t = k as f64 / steps as f64;
                 let (cx, cy) = to_grid((seg.x0 + t * (seg.x1 - seg.x0), seg.y0 + t * (seg.y1 - seg.y0)));
-                for dy in -2isize..=2 {
-                    for dx in -2isize..=2 {
-                        if dx * dx + dy * dy > 5 {
-                            continue;
-                        }
+                for dy in -1isize..=1 {
+                    for dx in -1isize..=1 {
                         let gx = cx as isize + dx;
                         let gy = cy as isize + dy;
                         if gx >= 0 && gx < nx as isize && gy >= 0 && gy < ny as isize {
@@ -3336,7 +3456,6 @@ fn rescue_unconnected_conns(
         }
     }
 
-    let missing_owned: Vec<Pin2Pin> = missing.into_iter().cloned().collect();
     let f_via_r = (knobs.route.via_diameter_mm + knobs.route.clearance_mm + 0.05) / f_pitch;
     let f_via_halo_cells = (f_via_r.ceil() as isize).max(2);
     let f_via_halo_r2 = (f_via_r * f_via_r).ceil() as isize;
@@ -3357,10 +3476,12 @@ fn rescue_unconnected_conns(
         f_via_cost,
     );
 
+    let mut rescued = 0usize;
     for (mi, path) in res.paths.iter().enumerate() {
         if path.is_empty() {
             continue;
         }
+        rescued += 1;
         let conn = &missing_owned[mi];
         if path.len() == 1 {
             if let Some(ch) = OctiChain::from_polyline(
@@ -3422,4 +3543,5 @@ fn rescue_unconnected_conns(
             chains.push(ch);
         }
     }
+    rescued
 }
