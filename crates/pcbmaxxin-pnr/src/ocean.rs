@@ -12,6 +12,7 @@ use std::time::Instant;
 use pcbmaxxin_core::{Board, Knobs, TrackSegment, Via};
 use pcbmaxxin_gpu::{GpuOctiShoveProblem, run_gpu_octi_shove};
 use rayon::prelude::*;
+use rstar::{AABB, RTree, RTreeObject};
 use serde::Serialize;
 
 use crate::fanout::run_template_fanout;
@@ -900,6 +901,15 @@ pub fn run_ocean_routing(
         });
     }
 
+    // Stage 3A: Octilinear Pull-Tight Shortcut (collapses grid staircases into clean long 0/45/90 segments
+    // so GPU simultaneous 45-deg push-and-shove has long freely-slidable ribbons!).
+    pull_tight_chains(
+        &mut chains,
+        &obstacles,
+        &sig_layers,
+        knobs.route.clearance_mm,
+    );
+
     // Dynamic 45° bump insertion: whenever an interior or long segment passes over a
     // foreign static obstacle, insert a 45° bump so the GPU shover can hug around it!
     let mut bumps_inserted = 0usize;
@@ -968,72 +978,31 @@ pub fn run_ocean_routing(
         }
     }
 
-    // Run GPU Simultaneous 45° Offset Push-and-Shove!
+    // Stage 3B: 2-Pass GPU Simultaneous 45° Offset Push-and-Shove + Pull-Tight Polish!
     let mut gpu_shove_ms = 0.0;
     if shove_iters > 0 && !chains.is_empty() {
-        let mut prob = GpuOctiShoveProblem {
-            x0: board.outline.x0 as f32,
-            y0: board.outline.y0 as f32,
-            x1: board.outline.x1 as f32,
-            y1: board.outline.y1 as f32,
-            chain_seg_start: Vec::with_capacity(chains.len()),
-            chain_seg_count: Vec::with_capacity(chains.len()),
-            chain_sx: Vec::with_capacity(chains.len()),
-            chain_sy: Vec::with_capacity(chains.len()),
-            chain_ex: Vec::with_capacity(chains.len()),
-            chain_ey: Vec::with_capacity(chains.len()),
-            seg_chain: Vec::new(),
-            seg_heading: Vec::new(),
-            seg_sign: Vec::new(),
-            seg_pinned: Vec::new(),
-            seg_layer: Vec::new(),
-            seg_net: Vec::new(),
-            seg_width: Vec::new(),
-            seg_offset: Vec::new(),
-            obs_x: obstacles.iter().map(|o| o.x).collect(),
-            obs_y: obstacles.iter().map(|o| o.y).collect(),
-            obs_hw: obstacles.iter().map(|o| o.hw).collect(),
-            obs_hh: obstacles.iter().map(|o| o.hh).collect(),
-            obs_layer_mask: obstacles.iter().map(|o| o.layer_mask).collect(),
-            obs_net: obstacles.iter().map(|o| o.net_id).collect(),
-            clearance: knobs.route.clearance_mm as f32,
-            edge_clearance: 0.60,
-            iterations: shove_iters,
-        };
-
-        for (ci, ch) in chains.iter().enumerate() {
-            let li = layer_idx_of(&ch.layer).unwrap_or(0) as u32;
-            prob.chain_seg_start.push(prob.seg_offset.len() as u32);
-            prob.chain_seg_count.push(ch.segs.len() as u32);
-            prob.chain_sx.push(ch.start.0 as f32);
-            prob.chain_sy.push(ch.start.1 as f32);
-            prob.chain_ex.push(ch.end.0 as f32);
-            prob.chain_ey.push(ch.end.1 as f32);
-            for s in &ch.segs {
-                prob.seg_chain.push(ci as u32);
-                prob.seg_heading.push(s.heading as u32);
-                prob.seg_sign.push(s.sign as i32);
-                prob.seg_pinned.push(u32::from(s.pinned));
-                prob.seg_layer.push(li);
-                prob.seg_net.push(ch.net_id);
-                prob.seg_width.push(ch.width as f32);
-                prob.seg_offset.push(s.offset as f32);
-            }
-        }
-
-        if let Ok(res) = run_gpu_octi_shove(&prob) {
-            gpu_shove_ms = res.kernel_ms;
-            let mut cursor = 0usize;
-            for ch in &mut chains {
-                for s in &mut ch.segs {
-                    if !s.pinned {
-                        s.offset = res.seg_offset[cursor] as f64;
-                    }
-                    cursor += 1;
-                }
-                ch.cleanup();
-            }
-        }
+        gpu_shove_ms += run_gpu_shove_pass(
+            &mut chains,
+            &obstacles,
+            board,
+            knobs,
+            &sig_layers,
+            shove_iters,
+        );
+        pull_tight_chains(
+            &mut chains,
+            &obstacles,
+            &sig_layers,
+            knobs.route.clearance_mm,
+        );
+        gpu_shove_ms += run_gpu_shove_pass(
+            &mut chains,
+            &obstacles,
+            board,
+            knobs,
+            &sig_layers,
+            (shove_iters / 2).max(60),
+        );
     }
 
     // Emit final copper: locked power fanout + ONLY connected axial escape stubs + 100%-octilinear signal chains + vias.
@@ -1519,4 +1488,325 @@ fn octile_h(gx: usize, gy: usize, tx: usize, ty: usize) -> u32 {
     let dmin = dx.min(dy);
     let dmax = dx.max(dy);
     14 * dmin + 10 * (dmax - dmin)
+}
+
+fn run_gpu_shove_pass(
+    chains: &mut [OctiChain],
+    obstacles: &[StaticObs],
+    board: &Board,
+    knobs: &Knobs,
+    sig_layers: &[String],
+    shove_iters: u32,
+) -> f64 {
+    let mut prob = GpuOctiShoveProblem {
+        x0: board.outline.x0 as f32,
+        y0: board.outline.y0 as f32,
+        x1: board.outline.x1 as f32,
+        y1: board.outline.y1 as f32,
+        chain_seg_start: Vec::with_capacity(chains.len()),
+        chain_seg_count: Vec::with_capacity(chains.len()),
+        chain_sx: Vec::with_capacity(chains.len()),
+        chain_sy: Vec::with_capacity(chains.len()),
+        chain_ex: Vec::with_capacity(chains.len()),
+        chain_ey: Vec::with_capacity(chains.len()),
+        seg_chain: Vec::new(),
+        seg_heading: Vec::new(),
+        seg_sign: Vec::new(),
+        seg_pinned: Vec::new(),
+        seg_layer: Vec::new(),
+        seg_net: Vec::new(),
+        seg_width: Vec::new(),
+        seg_offset: Vec::new(),
+        obs_x: obstacles.iter().map(|o| o.x).collect(),
+        obs_y: obstacles.iter().map(|o| o.y).collect(),
+        obs_hw: obstacles.iter().map(|o| o.hw).collect(),
+        obs_hh: obstacles.iter().map(|o| o.hh).collect(),
+        obs_layer_mask: obstacles.iter().map(|o| o.layer_mask).collect(),
+        obs_net: obstacles.iter().map(|o| o.net_id).collect(),
+        clearance: knobs.route.clearance_mm as f32,
+        edge_clearance: 0.60,
+        iterations: shove_iters,
+    };
+
+    for (ci, ch) in chains.iter().enumerate() {
+        let li = sig_layers.iter().position(|l| l == &ch.layer).unwrap_or(0) as u32;
+        prob.chain_seg_start.push(prob.seg_offset.len() as u32);
+        prob.chain_seg_count.push(ch.segs.len() as u32);
+        prob.chain_sx.push(ch.start.0 as f32);
+        prob.chain_sy.push(ch.start.1 as f32);
+        prob.chain_ex.push(ch.end.0 as f32);
+        prob.chain_ey.push(ch.end.1 as f32);
+        for s in &ch.segs {
+            prob.seg_chain.push(ci as u32);
+            prob.seg_heading.push(s.heading as u32);
+            prob.seg_sign.push(s.sign as i32);
+            prob.seg_pinned.push(u32::from(s.pinned));
+            prob.seg_layer.push(li);
+            prob.seg_net.push(ch.net_id);
+            prob.seg_width.push(ch.width as f32);
+            prob.seg_offset.push(s.offset as f32);
+        }
+    }
+
+    if let Ok(res) = run_gpu_octi_shove(&prob) {
+        let mut cursor = 0usize;
+        for ch in chains.iter_mut() {
+            for s in &mut ch.segs {
+                if !s.pinned {
+                    s.offset = res.seg_offset[cursor] as f64;
+                }
+                cursor += 1;
+            }
+            ch.cleanup();
+        }
+        res.kernel_ms
+    } else {
+        0.0
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ObsTreeItem {
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    layer_mask: u32,
+    net_id: u32,
+}
+
+impl RTreeObject for ObsTreeItem {
+    type Envelope = AABB<[f64; 2]>;
+    fn envelope(&self) -> Self::Envelope {
+        AABB::from_corners([self.x0, self.y0], [self.x1, self.y1])
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SegTreeItem {
+    ax: f64,
+    ay: f64,
+    bx: f64,
+    by: f64,
+    half_w: f64,
+    layer: u32,
+    net_id: u32,
+    chain_id: usize,
+}
+
+impl RTreeObject for SegTreeItem {
+    type Envelope = AABB<[f64; 2]>;
+    fn envelope(&self) -> Self::Envelope {
+        AABB::from_corners(
+            [self.ax.min(self.bx) - self.half_w, self.ay.min(self.by) - self.half_w],
+            [self.ax.max(self.bx) + self.half_w, self.ay.max(self.by) + self.half_w],
+        )
+    }
+}
+
+/// Greedy octilinear pull-tight shortcutting: replaces grid staircases with clean, long
+/// 0°/45°/90° doglegs whenever strictly DRC-clean against all static obstacles & other nets.
+fn pull_tight_chains(
+    chains: &mut [OctiChain],
+    obstacles: &[StaticObs],
+    sig_layers: &[String],
+    clearance_mm: f64,
+) {
+    let obs_items: Vec<ObsTreeItem> = obstacles
+        .iter()
+        .map(|o| ObsTreeItem {
+            x0: (o.x - o.hw) as f64,
+            y0: (o.y - o.hh) as f64,
+            x1: (o.x + o.hw) as f64,
+            y1: (o.y + o.hh) as f64,
+            layer_mask: o.layer_mask,
+            net_id: o.net_id,
+        })
+        .collect();
+    let obs_tree = RTree::bulk_load(obs_items);
+
+    let mut seg_items: Vec<SegTreeItem> = Vec::new();
+    for (ci, ch) in chains.iter().enumerate() {
+        let li = sig_layers.iter().position(|l| l == &ch.layer).unwrap_or(0) as u32;
+        let verts = ch.vertices();
+        for w in verts.windows(2) {
+            seg_items.push(SegTreeItem {
+                ax: w[0].0,
+                ay: w[0].1,
+                bx: w[1].0,
+                by: w[1].1,
+                half_w: 0.5 * ch.width,
+                layer: li,
+                net_id: ch.net_id,
+                chain_id: ci,
+            });
+        }
+    }
+    let seg_tree = RTree::bulk_load(seg_items);
+
+    let clr_margin = clearance_mm + 0.03;
+
+    let seg_is_clean = |a: (f64, f64), b: (f64, f64), half_w: f64, li: u32, net_id: u32, ci: usize| -> bool {
+        let pad = half_w + clr_margin;
+        let env = AABB::from_corners(
+            [a.0.min(b.0) - pad, a.1.min(b.1) - pad],
+            [a.0.max(b.0) + pad, a.1.max(b.1) + pad],
+        );
+        let lbit = 1u32 << li;
+        for o in obs_tree.locate_in_envelope_intersecting(env) {
+            if (o.layer_mask & lbit) == 0 || o.net_id == net_id {
+                continue;
+            }
+            if seg_box_dist(a, b, o.x0, o.y0, o.x1, o.y1) < pad {
+                return false;
+            }
+        }
+        for s in seg_tree.locate_in_envelope_intersecting(env) {
+            if s.layer != li || s.net_id == net_id || s.chain_id == ci {
+                continue;
+            }
+            if seg_seg_dist(a, b, (s.ax, s.ay), (s.bx, s.by)) < half_w + s.half_w + clr_margin {
+                return false;
+            }
+        }
+        true
+    };
+
+    for (ci, ch) in chains.iter_mut().enumerate() {
+        let verts = ch.vertices();
+        if verts.len() <= 3 {
+            continue;
+        }
+        let li = sig_layers.iter().position(|l| l == &ch.layer).unwrap_or(0) as u32;
+        let hw = 0.5 * ch.width;
+        let mut out_pts: Vec<(f64, f64)> = Vec::with_capacity(verts.len());
+        let mut i = 0usize;
+        out_pts.push(verts[0]);
+        while i + 1 < verts.len() {
+            let mut jumped = false;
+            let max_j = (i + 10).min(verts.len() - 1);
+            for j in (i + 2..=max_j).rev() {
+                let a = verts[i];
+                let b = verts[j];
+                let dx = b.0 - a.0;
+                let dy = b.1 - a.1;
+                let adx = dx.abs();
+                let ady = dy.abs();
+                let diag = adx.min(ady);
+                // Two octilinear 2-segment dogleg candidates (axial-first vs diagonal-first).
+                let cand_mids = if adx < 1e-4 || ady < 1e-4 || (adx - ady).abs() < 1e-4 {
+                    [None, None]
+                } else if adx > ady {
+                    [
+                        Some((b.0 - diag * dx.signum(), a.1)),
+                        Some((a.0 + diag * dx.signum(), b.1)),
+                    ]
+                } else {
+                    [
+                        Some((a.0, b.1 - diag * dy.signum())),
+                        Some((b.0, a.1 + diag * dy.signum())),
+                    ]
+                };
+                if cand_mids[0].is_none() {
+                    if seg_is_clean(a, b, hw, li, ch.net_id, ci) {
+                        out_pts.push(b);
+                        i = j;
+                        jumped = true;
+                        break;
+                    }
+                } else {
+                    for mid in cand_mids.into_iter().flatten() {
+                        if seg_is_clean(a, mid, hw, li, ch.net_id, ci)
+                            && seg_is_clean(mid, b, hw, li, ch.net_id, ci)
+                        {
+                            out_pts.push(mid);
+                            out_pts.push(b);
+                            i = j;
+                            jumped = true;
+                            break;
+                        }
+                    }
+                    if jumped {
+                        break;
+                    }
+                }
+            }
+            if !jumped {
+                out_pts.push(verts[i + 1]);
+                i += 1;
+            }
+        }
+        if out_pts.len() < verts.len()
+            && let Some(new_ch) =
+                OctiChain::from_polyline(ch.net_id, ch.layer.clone(), ch.width, &out_pts, 0.30)
+        {
+            *ch = new_ch;
+        }
+    }
+}
+
+fn seg_box_dist(a: (f64, f64), b: (f64, f64), x0: f64, y0: f64, x1: f64, y1: f64) -> f64 {
+    // Check if either endpoint or closest point to box center is inside box, plus 4 box edges.
+    let cx = 0.5 * (x0 + x1);
+    let cy = 0.5 * (y0 + y1);
+    let vx = b.0 - a.0;
+    let vy = b.1 - a.1;
+    let l2 = vx * vx + vy * vy;
+    let u = if l2 > 1e-12 {
+        (((cx - a.0) * vx + (cy - a.1) * vy) / l2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let px = a.0 + u * vx;
+    let py = a.1 + u * vy;
+    if px >= x0 && px <= x1 && py >= y0 && py <= y1 {
+        return 0.0;
+    }
+    let edges = [
+        ((x0, y0), (x1, y0)),
+        ((x1, y0), (x1, y1)),
+        ((x1, y1), (x0, y1)),
+        ((x0, y1), (x0, y0)),
+    ];
+    let mut best = f64::INFINITY;
+    for (e0, e1) in edges {
+        best = best.min(seg_seg_dist(a, b, e0, e1));
+        if best == 0.0 {
+            return 0.0;
+        }
+    }
+    best
+}
+
+fn pt_seg_dist(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
+    let vx = b.0 - a.0;
+    let vy = b.1 - a.1;
+    let l2 = vx * vx + vy * vy;
+    let u = if l2 > 1e-12 {
+        (((p.0 - a.0) * vx + (p.1 - a.1) * vy) / l2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (p.0 - (a.0 + u * vx)).hypot(p.1 - (a.1 + u * vy))
+}
+
+fn seg_seg_dist(a: (f64, f64), b: (f64, f64), c: (f64, f64), d: (f64, f64)) -> f64 {
+    let rx = b.0 - a.0;
+    let ry = b.1 - a.1;
+    let sx = d.0 - c.0;
+    let sy = d.1 - c.1;
+    let rxs = rx * sy - ry * sx;
+    if rxs.abs() > 1e-12 {
+        let qpx = c.0 - a.0;
+        let qpy = c.1 - a.1;
+        let t = (qpx * sy - qpy * sx) / rxs;
+        let u = (qpx * ry - qpy * rx) / rxs;
+        if (0.0..=1.0).contains(&t) && (0.0..=1.0).contains(&u) {
+            return 0.0;
+        }
+    }
+    pt_seg_dist(a, c, d)
+        .min(pt_seg_dist(b, c, d))
+        .min(pt_seg_dist(c, a, b))
+        .min(pt_seg_dist(d, a, b))
 }
