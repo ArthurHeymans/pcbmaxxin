@@ -2428,7 +2428,7 @@ where
                     break;
                 }
                 expansions += 1;
-                let max_exp = if nx > 500 { 220_000 } else { 100_000 };
+                let max_exp = if nx > 500 { 400_000 } else { 100_000 };
                 if expansions > max_exp {
                     break;
                 }
@@ -5454,7 +5454,7 @@ fn local_micro_astar(
                     || (cx - dst_xy.0).hypot(cy - dst_xy.1) < 0.85;
                 let clr_mode_thresh = 0.5 * knobs.route.trace_width_mm + 0.90 * knobs.route.clearance_mm;
                 let near_cap = if pad_inf >= clr_mode_thresh {
-                    0.5 * knobs.route.trace_width_mm + 0.875 * knobs.route.clearance_mm
+                    pad_inf.min(0.275)
                 } else {
                     0.5 * knobs.route.trace_width_mm + 0.675 * knobs.route.clearance_mm
                 };
@@ -5669,6 +5669,7 @@ fn local_micro_astar(
     let mut out_vias = Vec::new();
     let mut run_start = 0usize;
     let clr_mode_thresh = 0.5 * knobs.route.trace_width_mm + 0.90 * knobs.route.clearance_mm;
+    let micro_chamfer = if pad_inf >= clr_mode_thresh { 0.0 } else { 0.15 };
     for k in 1..path.len() {
         if path[k].2 != path[k - 1].2 {
             let mut pts = Vec::new();
@@ -5686,7 +5687,7 @@ fn local_micro_astar(
                 sig_layers[path[run_start].2].clone(),
                 knobs.route.trace_width_mm,
                 &pts,
-                0.15,
+                micro_chamfer,
             ) {
                 out_chains.push(ch);
             }
@@ -5717,7 +5718,7 @@ fn local_micro_astar(
         sig_layers[path[run_start].2].clone(),
         knobs.route.trace_width_mm,
         &pts,
-        0.15,
+        micro_chamfer,
     ) {
         out_chains.push(ch);
     }
