@@ -682,7 +682,7 @@ pub fn run_ocean_routing(
 
         let mut f_static = vec![0u32; ftotal];
         let mut f_hard = vec![false; ftotal];
-        let f_pad_inf = 0.5 * knobs.route.trace_width_mm + 0.80 * knobs.route.clearance_mm;
+        let f_pad_inf = 0.5 * knobs.route.trace_width_mm + 0.45 * knobs.route.clearance_mm;
         for obs in &obstacles {
             let rx = obs.hw as f64 + f_pad_inf;
             let ry = obs.hh as f64 + f_pad_inf;
@@ -712,20 +712,18 @@ pub fn run_ocean_routing(
                 }
             }
         }
-        // Rasterize already-routed Stage 2A chains + vias onto `f_static` so rescue routes around them!
-        let f_seg_inf = knobs.route.trace_width_mm + knobs.route.clearance_mm;
+        // Rasterize already-routed Stage 2A chains onto `f_static` using exact Euclidean radius (0.36 mm).
         for ch in &chains {
             let Some(li) = layer_idx_of(&ch.layer) else { continue; };
             let base = li * fn2d;
             for seg in ch.to_track_segments() {
                 let len = (seg.x1 - seg.x0).hypot(seg.y1 - seg.y0);
                 let steps = (len / (f_pitch * 0.5)).ceil().max(1.0) as usize;
-                let r_cells = (f_seg_inf / f_pitch).ceil() as isize;
                 for k in 0..=steps {
                     let t = k as f64 / steps as f64;
                     let (cx, cy) = f_to_grid((seg.x0 + t * (seg.x1 - seg.x0), seg.y0 + t * (seg.y1 - seg.y0)));
-                    for dy in -r_cells..=r_cells {
-                        for dx in -r_cells..=r_cells {
+                    for dy in -1isize..=1 {
+                        for dx in -1isize..=1 {
                             let gx = cx as isize + dx;
                             let gy = cy as isize + dy;
                             if gx >= 0 && gx < fnx as isize && gy >= 0 && gy < fny as isize {

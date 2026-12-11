@@ -272,7 +272,7 @@ pub fn run_template_fanout(board: &Board, knobs: &Knobs) -> FanoutResult {
         let lbit = 1u32 << (fp_layer & 31);
         let rad = fp.rot_deg.to_radians();
 
-        for pad in &fp.pads {
+        for (pad_idx, pad) in fp.pads.iter().enumerate() {
             if pad.thru_hole || pad.net_id == 0 || plane_nets.contains(&pad.net_id) {
                 continue;
             }
@@ -280,7 +280,14 @@ pub fn run_template_fanout(board: &Board, knobs: &Knobs) -> FanoutResult {
             let (ux, uy) = outward_axial_dir(fp.x, fp.y, wx, wy, pad.size_x, pad.size_y, rad);
             let pad_long = pad.size_x.max(pad.size_y);
 
-            for extra in [0.60, 0.45, 0.30] {
+            // Stagger alternating pins on dense multi-pin ICs (QFP/QFN) so adjacent escape
+            // ports are separated diagonally by >= 0.85 mm instead of colliding at 0.50 mm pitch.
+            let extras: &[f64] = if fp.pads.len() >= 16 && pad_idx % 2 == 1 {
+                &[1.25, 0.95, 0.65, 0.35]
+            } else {
+                &[0.55, 0.40, 0.25]
+            };
+            for &extra in extras {
                 let len = 0.5 * pad_long + extra;
                 let ex = wx + ux * len;
                 let ey = wy + uy * len;
