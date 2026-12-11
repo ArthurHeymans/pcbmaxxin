@@ -607,7 +607,7 @@ pub fn run_ocean_routing(
         (r * r).ceil() as isize
     };
 
-    let base_via_cost_mm = knobs.route.via_cost.max(40.0) as f64;
+    let base_via_cost_mm = knobs.route.via_cost.max(28.0) as f64;
     let num_u = universes.max(1);
 
     let best_universe: UniverseResult = if use_gpu_wave {
@@ -616,7 +616,7 @@ pub fn run_ocean_routing(
         let gpu_u = num_u.min(3);
         (0..gpu_u)
             .map(|u_id| {
-                let u_via_mm = base_via_cost_mm + (u_id % 3) as f64 * 20.0;
+                let u_via_mm = base_via_cost_mm + (u_id % 3) as f64 * 8.0;
                 let u_via_steps = ((u_via_mm / pitch) * 10.0).round() as u32;
                 run_gpu_wave_universe(
                     u_id,
@@ -640,8 +640,8 @@ pub fn run_ocean_routing(
         (0..num_u)
             .into_par_iter()
             .map(|u_id| {
-                // Sweep via cost across universes (40, 60, 80, 100 mm) so low-via solutions win for free!
-                let u_via_mm = base_via_cost_mm + (u_id % 4) as f64 * 20.0;
+                // Sweep via cost across universes (28, 36, 44, 52 mm) so completion stays high and low-via wins!
+                let u_via_mm = base_via_cost_mm + (u_id % 4) as f64 * 8.0;
                 let u_via_steps = ((u_via_mm / pitch) * 10.0).round() as u32;
                 run_single_universe(
                     u_id,
@@ -1365,6 +1365,16 @@ pub fn run_ocean_routing(
         );
         if post_added > 0 || blocker_rescued > 0 {
             sync_via_obstacles(&mut obstacles, &sig_vias);
+            ripup_clearance_violators(
+                &mut chains,
+                &mut sig_vias,
+                &obstacles,
+                board,
+                knobs,
+                &sig_layers,
+                all_layers_mask,
+            );
+            sync_via_obstacles(&mut obstacles, &sig_vias);
             let _ = eliminate_vias_single_layer_astar(
                 &mut chains,
                 &mut sig_vias,
@@ -1383,9 +1393,11 @@ pub fn run_ocean_routing(
                     board,
                     knobs,
                     &sig_layers,
-                    200,
+                    220,
                 );
             }
+            prune_hard_shorts(&mut chains, &mut sig_vias, &obstacles, &sig_layers, &raw_pad_pts);
+            sync_via_obstacles(&mut obstacles, &sig_vias);
         }
     }
 
@@ -4442,7 +4454,7 @@ fn prepend_append_axial_pad_exits(
         .find(|&&(nid, px, py, _, _)| nid == net_id && (px - pts[0].0).hypot(py - pts[0].1) < 0.06)
     {
         let vert = hh > hw;
-        let exit_dist = (if vert { hh } else { hw }) + 0.34;
+        let exit_dist = (if vert { hh } else { hw }) + 0.20;
         // Pick the first point beyond `exit_dist` (or the last point) to determine exit direction.
         let target_idx = pts
             .iter()
@@ -4489,7 +4501,7 @@ fn prepend_append_axial_pad_exits(
             .find(|&&(nid, px, py, _, _)| nid == net_id && (px - pts[last].0).hypot(py - pts[last].1) < 0.06)
         {
             let vert = hh > hw;
-            let exit_dist = (if vert { hh } else { hw }) + 0.34;
+            let exit_dist = (if vert { hh } else { hw }) + 0.20;
             let target_idx = pts
                 .iter()
                 .enumerate()
