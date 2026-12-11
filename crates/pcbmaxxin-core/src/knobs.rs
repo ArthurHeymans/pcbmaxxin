@@ -65,7 +65,7 @@ impl Default for RouteKnobs {
             clearance_mm: 0.20,
             via_diameter_mm: 0.60,
             via_drill_mm: 0.30,
-            via_cost: 6.0,
+            via_cost: 15.0,
             max_iterations: 50,
             ignore_nets: vec!["GND".into(), "GNDD".into(), "GNDA".into()],
             locked_nets: Vec::new(),

@@ -428,9 +428,11 @@ dependencies = [
 name = "pcbmaxxin-pnr"
 version = "0.1.0"
 dependencies = [
+ "kiutils_sexpr",
  "pcbmaxxin-core",
  "pcbmaxxin-gpu",
  "rayon",
+ "rstar",
  "serde",
  "serde_json",
  "spade",

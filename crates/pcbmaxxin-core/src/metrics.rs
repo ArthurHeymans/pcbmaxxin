@@ -19,6 +19,11 @@ pub struct LayoutMetrics {
     pub routed_segment_count: usize,
     pub routed_length_mm: f64,
     pub via_count: usize,
+    pub signal_via_count: usize,
+    pub power_via_count: usize,
+    pub vias_per_signal_net: f64,
+    pub octilinear_length_pct: f64,
+    pub off_axis_pad_exits: usize,
     pub peak_congestion: f32,
 }
 
@@ -206,6 +211,92 @@ pub fn evaluate_board(board: &Board, knobs: &Knobs) -> (LayoutMetrics, Congestio
         .iter()
         .map(|s| (s.x1 - s.x0).hypot(s.y1 - s.y0))
         .sum();
+    let octilinear_length_mm: f64 = board
+        .segments
+        .iter()
+        .filter_map(|s| {
+            let dx = s.x1 - s.x0;
+            let dy = s.y1 - s.y0;
+            let len = dx.hypot(dy);
+            if len < 1e-5 {
+                return None;
+            }
+            let deg = dy.atan2(dx).to_degrees().rem_euclid(45.0);
+            let dist_to_45 = deg.min(45.0 - deg);
+            (dist_to_45 <= 1.5).then_some(len)
+        })
+        .sum();
+    let octilinear_length_pct = if routed_length_mm > 1e-6 {
+        100.0 * octilinear_length_mm / routed_length_mm
+    } else {
+        100.0
+    };
+
+    // Separate power/zone stitching vias from signal layer-change vias.
+    let mut power_via_count = 0usize;
+    let mut signal_via_count = 0usize;
+    for via in &board.vias {
+        let is_power_zone = board.zone_layers_by_net.contains_key(&via.net_id)
+            || board
+                .net_name_by_id
+                .get(&via.net_id)
+                .is_some_and(|n| ignored.contains(n.as_str()));
+        if is_power_zone {
+            power_via_count += 1;
+        } else {
+            signal_via_count += 1;
+        }
+    }
+    let vias_per_signal_net = if signal_net_count > 0 {
+        signal_via_count as f64 / signal_net_count as f64
+    } else {
+        0.0
+    };
+
+    // Count SMD pad exits departing > 12 deg off the pad's long axis.
+    let mut off_axis_pad_exits = 0usize;
+    for fp in &board.footprints {
+        if fp.pads.len() < 4 {
+            continue;
+        }
+        let rad = fp.rot_deg.to_radians();
+        for pad in &fp.pads {
+            if pad.thru_hole || pad.net_id == 0 {
+                continue;
+            }
+            // Only rectangular/oblong SMD pads have a well-defined long axis.
+            if (pad.size_x - pad.size_y).abs() < 0.05 {
+                continue;
+            }
+            let (wx, wy) = fp.pad_world_pos(pad);
+            let (lx, ly) = if pad.size_x > pad.size_y {
+                (rad.cos(), -rad.sin())
+            } else {
+                (rad.sin(), rad.cos())
+            };
+            for seg in &board.segments {
+                if seg.net_id != pad.net_id {
+                    continue;
+                }
+                let (dx, dy) = if (seg.x0 - wx).hypot(seg.y0 - wy) < 0.05 {
+                    (seg.x1 - seg.x0, seg.y1 - seg.y0)
+                } else if (seg.x1 - wx).hypot(seg.y1 - wy) < 0.05 {
+                    (seg.x0 - seg.x1, seg.y0 - seg.y1)
+                } else {
+                    continue;
+                };
+                let len = dx.hypot(dy);
+                if len < 0.05 {
+                    continue;
+                }
+                let cos_a = ((dx * lx + dy * ly) / len).abs().clamp(0.0, 1.0);
+                if cos_a.acos().to_degrees() > 12.0 {
+                    off_axis_pad_exits += 1;
+                }
+            }
+        }
+    }
+
     let peak_congestion = congestion.iter().copied().fold(0.0f32, f32::max);
 
     let metrics = LayoutMetrics {
@@ -221,6 +312,11 @@ pub fn evaluate_board(board: &Board, knobs: &Knobs) -> (LayoutMetrics, Congestio
         routed_segment_count: board.segments.len(),
         routed_length_mm,
         via_count: board.vias.len(),
+        signal_via_count,
+        power_via_count,
+        vias_per_signal_net,
+        octilinear_length_pct,
+        off_axis_pad_exits,
         peak_congestion,
     };
 

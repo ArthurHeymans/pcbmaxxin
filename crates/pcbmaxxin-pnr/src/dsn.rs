@@ -1,0 +1,384 @@
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
+use std::process::Command;
+
+use kiutils_sexpr::{Atom, Node, parse_one};
+use pcbmaxxin_core::{Board, Knobs, Side, TrackSegment, Via};
+
+use crate::PnrError;
+
+/// Export a KiCad `Board` to Specctra `.dsn` format for Freerouting / external routers.
+/// Uses `um` (micrometers) integer resolution and Y-up Specctra coordinates (negating KiCad Y).
+pub fn export_specctra_dsn(board: &Board, knobs: &Knobs, path: &Path) -> Result<(), PnrError> {
+    let mut out = String::with_capacity(64 * 1024);
+    let to_um = |mm: f64| -> i64 { (mm * 1000.0).round() as i64 };
+    let y_um = |mm: f64| -> i64 { -(mm * 1000.0).round() as i64 };
+
+    out.push_str("(pcb \"pcbmaxxin.dsn\"\n");
+    out.push_str("  (parser\n    (string_quote \")\n    (space_in_quoted_tokens on)\n    (host_cad \"pcbmaxxin\")\n    (host_version \"0.1\")\n  )\n");
+    out.push_str("  (resolution um 10)\n  (unit um)\n");
+
+    // Structure: layers, boundary, via, default rule.
+    out.push_str("  (structure\n");
+    let signal_layers: Vec<&str> = board
+        .copper_layers
+        .iter()
+        .filter(|l| l.kind != "power")
+        .map(|l| l.name.as_str())
+        .collect();
+    let layers = if signal_layers.is_empty() {
+        vec!["F.Cu", "B.Cu"]
+    } else {
+        signal_layers
+    };
+    for (idx, lname) in layers.iter().enumerate() {
+        let dir = if idx % 2 == 0 { "horizontal" } else { "vertical" };
+        out.push_str(&format!(
+            "    (layer \"{lname}\"\n      (type signal)\n      (property (index {idx}))\n      (direction {dir})\n    )\n"
+        ));
+    }
+
+    let bx0 = to_um(board.outline.x0);
+    let bx1 = to_um(board.outline.x1);
+    let by0 = y_um(board.outline.y0);
+    let by1 = y_um(board.outline.y1);
+    out.push_str(&format!(
+        "    (boundary\n      (path pcb 0 {bx0} {by0} {bx1} {by0} {bx1} {by1} {bx0} {by1} {bx0} {by0})\n    )\n"
+    ));
+
+    // Keepout zones.
+    for ko in &board.keepouts {
+        if !ko.no_tracks {
+            continue;
+        }
+        let kx0 = to_um(ko.rect.x0);
+        let kx1 = to_um(ko.rect.x1);
+        let ky0 = y_um(ko.rect.y0);
+        let ky1 = y_um(ko.rect.y1);
+        for lname in &layers {
+            if ko.layers.is_empty() || ko.layers.iter().any(|l| l == lname || l == "*.Cu") {
+                out.push_str(&format!(
+                    "    (keepout \"\" (polygon \"{lname}\" 0 {kx0} {ky0} {kx1} {ky0} {kx1} {ky1} {kx0} {ky1}))\n"
+                ));
+            }
+        }
+    }
+
+    let via_d = to_um(knobs.route.via_diameter_mm);
+    let tw = to_um(knobs.route.trace_width_mm);
+    let clr = to_um(knobs.route.clearance_mm);
+    out.push_str(&format!("    (via \"Via_{via_d}\")\n"));
+    out.push_str(&format!(
+        "    (rule\n      (width {tw})\n      (clearance {clr})\n    )\n  )\n"
+    ));
+
+    // Placement: one image per footprint at world origin so pad world coords are exact.
+    out.push_str("  (placement\n");
+    for fp in &board.footprints {
+        let side = match fp.side {
+            Side::Front => "front",
+            Side::Back => "back",
+        };
+        let img = format!("IMG_{}", fp.index);
+        out.push_str(&format!(
+            "    (component \"{img}\"\n      (place \"{}\" 0 0 {side} 0)\n    )\n",
+            escape_dsn(&fp.refdes)
+        ));
+    }
+    out.push_str("  )\n");
+
+    // Library: padstacks + images.
+    out.push_str("  (library\n");
+    let mut padstacks: BTreeMap<String, String> = BTreeMap::new();
+    for fp in &board.footprints {
+        let img = format!("IMG_{}", fp.index);
+        out.push_str(&format!("    (image \"{img}\"\n"));
+        let fp_layer = match fp.side {
+            Side::Front => layers[0],
+            Side::Back => layers[layers.len() - 1],
+        };
+        let rad = fp.rot_deg.to_radians();
+        let c_r = rad.cos().abs();
+        let s_r = rad.sin().abs();
+
+        for (p_idx, pad) in fp.pads.iter().enumerate() {
+            let (wx, wy) = fp.pad_world_pos(pad);
+            let hw = to_um(0.5 * (pad.size_x * c_r + pad.size_y * s_r)).max(50);
+            let hh = to_um(0.5 * (pad.size_x * s_r + pad.size_y * c_r)).max(50);
+            let ps_name = if pad.thru_hole {
+                format!("TH_{hw}_{hh}")
+            } else {
+                format!("SMD_{fp_layer}_{hw}_{hh}")
+            };
+            padstacks.entry(ps_name.clone()).or_insert_with(|| {
+                let mut s = format!("    (padstack \"{ps_name}\"\n");
+                if pad.thru_hole {
+                    for lname in &layers {
+                        s.push_str(&format!(
+                            "      (shape (rect \"{lname}\" {} {} {} {}))\n",
+                            -hw, -hh, hw, hh
+                        ));
+                    }
+                } else {
+                    s.push_str(&format!(
+                        "      (shape (rect \"{fp_layer}\" {} {} {} {}))\n",
+                        -hw, -hh, hw, hh
+                    ));
+                }
+                s.push_str("      (attach off)\n    )\n");
+                s
+            });
+            let pin_id = if pad.name.is_empty() {
+                format!("P{p_idx}")
+            } else {
+                format!("{}_{}", pad.name, p_idx)
+            };
+            out.push_str(&format!(
+                "      (pin \"{ps_name}\" \"{}\" {} {})\n",
+                escape_dsn(&pin_id),
+                to_um(wx),
+                y_um(wy)
+            ));
+        }
+        out.push_str("    )\n");
+    }
+
+    // Via padstack.
+    out.push_str(&format!("    (padstack \"Via_{via_d}\"\n"));
+    for lname in &layers {
+        out.push_str(&format!("      (shape (circle \"{lname}\" {via_d}))\n"));
+    }
+    out.push_str("      (attach off)\n    )\n");
+    for ps in padstacks.values() {
+        out.push_str(ps);
+    }
+    out.push_str("  )\n");
+
+    // Network: signal nets (skip internal-plane poured nets).
+    let mut plane_nets: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    for (&net_id, zl) in &board.zone_layers_by_net {
+        if zl.iter().any(|l| l.starts_with("In")) || zl.len() >= 2 {
+            plane_nets.insert(net_id);
+        }
+    }
+    let mut net_pins: BTreeMap<u32, Vec<String>> = BTreeMap::new();
+    for fp in &board.footprints {
+        for (p_idx, pad) in fp.pads.iter().enumerate() {
+            if pad.net_id == 0 || plane_nets.contains(&pad.net_id) {
+                continue;
+            }
+            let pin_id = if pad.name.is_empty() {
+                format!("P{p_idx}")
+            } else {
+                format!("{}_{}", pad.name, p_idx)
+            };
+            net_pins
+                .entry(pad.net_id)
+                .or_default()
+                .push(format!("\"{}\"-\"{}\"", escape_dsn(&fp.refdes), escape_dsn(&pin_id)));
+        }
+    }
+
+    out.push_str("  (network\n");
+    let mut class_nets = Vec::new();
+    for (net_id, pins) in &net_pins {
+        if pins.len() < 2 {
+            continue;
+        }
+        let nname = board
+            .net_name_by_id
+            .get(net_id)
+            .cloned()
+            .unwrap_or_else(|| format!("NET_{net_id}"));
+        let qn = format!("\"{}\"", escape_dsn(&nname));
+        out.push_str(&format!("    (net {qn}\n      (pins {})\n    )\n", pins.join(" ")));
+        class_nets.push(qn);
+    }
+    out.push_str(&format!(
+        "    (class kicad_default {}\n      (circuit (use_via \"Via_{via_d}\"))\n      (rule (width {tw}) (clearance {clr}))\n    )\n  )\n",
+        class_nets.join(" ")
+    ));
+    out.push_str("  (wiring)\n)\n");
+
+    std::fs::write(path, out).map_err(|e| PnrError::Drc(format!("failed writing DSN: {e}")))?;
+    Ok(())
+}
+
+/// Import routed segments & vias from a Specctra `.ses` session file into `board`.
+pub fn import_specctra_ses(board: &mut Board, knobs: &Knobs, ses_path: &Path) -> Result<(usize, usize), PnrError> {
+    let text = std::fs::read_to_string(ses_path)
+        .map_err(|e| PnrError::Drc(format!("failed reading SES: {e}")))?;
+    let cst = parse_one(&text).map_err(|e| PnrError::Drc(format!("SES parse error: {e}")))?;
+    let Some(root) = cst.nodes.first() else {
+        return Err(PnrError::Drc("empty SES file".into()));
+    };
+
+    let net_id_by_name: HashMap<&str, u32> = board
+        .nets
+        .iter()
+        .map(|n| (n.name.as_str(), n.id))
+        .collect();
+
+    // Find `(routes (resolution um <mul>) (network_out (net ...)))`.
+    let mut res_scale = 1.0 / 1000.0; // default um -> mm
+    let mut segments = Vec::new();
+    let mut vias = Vec::new();
+
+    if let Some(routes) = find_child(root, "routes") {
+        if let Some(res_node) = find_child(routes, "resolution")
+            && let Node::List { items, .. } = res_node
+        {
+            let unit = items.get(1).and_then(atom_str).unwrap_or("um");
+            let mul = items
+                .get(2)
+                .and_then(atom_str)
+                .and_then(|s| s.parse::<f64>().ok())
+                .unwrap_or(10.0);
+            res_scale = match unit {
+                "um" => 1.0 / (1000.0 * mul),
+                "mm" => 1.0 / mul,
+                "mil" => 0.0254 / mul,
+                _ => 1.0 / (1000.0 * mul),
+            };
+        }
+        if let Some(net_out) = find_child(routes, "network_out")
+            && let Node::List { items: net_nodes, .. } = net_out
+        {
+            for net_node in net_nodes {
+                if list_head(net_node) != Some("net") {
+                    continue;
+                }
+                let Node::List { items: n_items, .. } = net_node else {
+                    continue;
+                };
+                let Some(nname) = n_items.get(1).and_then(atom_str) else {
+                    continue;
+                };
+                let net_id = *net_id_by_name.get(nname).unwrap_or(&0);
+                if net_id == 0 {
+                    continue;
+                }
+                for child in n_items.iter().skip(2) {
+                    match list_head(child) {
+                        Some("wire") => {
+                            if let Some(path_node) = find_child(child, "path")
+                                && let Node::List { items: p_items, .. } = path_node
+                                && let Some(layer) = p_items.get(1).and_then(atom_str)
+                                && let Some(w_raw) =
+                                    p_items.get(2).and_then(atom_str).and_then(|s| s.parse::<f64>().ok())
+                            {
+                                let width = (w_raw * res_scale).max(0.10);
+                                let coords: Vec<f64> = p_items
+                                    .iter()
+                                    .skip(3)
+                                    .filter_map(atom_str)
+                                    .filter_map(|s| s.parse::<f64>().ok())
+                                    .collect();
+                                let (pairs, _) = coords.as_chunks::<2>();
+                                for pair in pairs.windows(2) {
+                                    let x0 = pair[0][0] * res_scale;
+                                    let y0 = -pair[0][1] * res_scale;
+                                    let x1 = pair[1][0] * res_scale;
+                                    let y1 = -pair[1][1] * res_scale;
+                                    if (x1 - x0).hypot(y1 - y0) > 1e-4 {
+                                        segments.push(TrackSegment {
+                                            x0,
+                                            y0,
+                                            x1,
+                                            y1,
+                                            width,
+                                            layer: layer.to_owned(),
+                                            net_id,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        Some("via") => {
+                            if let Node::List { items: v_items, .. } = child
+                                && let (Some(x), Some(y)) = (
+                                    v_items.get(2).and_then(atom_str).and_then(|s| s.parse::<f64>().ok()),
+                                    v_items.get(3).and_then(atom_str).and_then(|s| s.parse::<f64>().ok()),
+                                )
+                            {
+                                vias.push(Via {
+                                    x: x * res_scale,
+                                    y: -y * res_scale,
+                                    size: knobs.route.via_diameter_mm,
+                                    drill: knobs.route.via_drill_mm,
+                                    net_id,
+                                });
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    let n_segs = segments.len();
+    let n_vias = vias.len();
+    board.append_routes(segments, vias);
+    Ok((n_segs, n_vias))
+}
+
+/// Run Freerouting headless via `freerouting` (or `nix-shell -p freerouting`) on a DSN file.
+pub fn run_freerouting_cli(dsn_path: &Path, ses_path: &Path, max_passes: usize) -> Result<(), PnrError> {
+    let mp = max_passes.to_string();
+    let direct = Command::new("freerouting")
+        .args(["-de"])
+        .arg(dsn_path)
+        .args(["-do"])
+        .arg(ses_path)
+        .args(["-mp", &mp, "--gui.enabled=false"])
+        .output();
+
+    let output = match direct {
+        Ok(o) if o.status.success() && ses_path.exists() => o,
+        _ => Command::new("nix-shell")
+            .args(["-p", "freerouting", "--run"])
+            .arg(format!(
+                "freerouting -de '{}' -do '{}' -mp {} --gui.enabled=false",
+                dsn_path.display(),
+                ses_path.display(),
+                mp
+            ))
+            .output()
+            .map_err(|e| PnrError::Drc(format!("failed running freerouting: {e}")))?,
+    };
+
+    if !ses_path.exists() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(PnrError::Drc(format!("freerouting produced no SES: {stderr}")));
+    }
+    Ok(())
+}
+
+fn escape_dsn(s: &str) -> String {
+    s.replace('"', "")
+}
+
+fn atom_str(node: &Node) -> Option<&str> {
+    match node {
+        Node::Atom {
+            atom: Atom::Symbol(s) | Atom::Quoted(s),
+            ..
+        } => Some(s.as_str()),
+        _ => None,
+    }
+}
+
+fn list_head(node: &Node) -> Option<&str> {
+    match node {
+        Node::List { items, .. } => items.first().and_then(atom_str),
+        _ => None,
+    }
+}
+
+fn find_child<'a>(node: &'a Node, name: &str) -> Option<&'a Node> {
+    let Node::List { items, .. } = node else {
+        return None;
+    };
+    items.iter().find(|c| list_head(c) == Some(name))
+}

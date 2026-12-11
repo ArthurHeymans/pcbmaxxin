@@ -387,9 +387,8 @@ pub fn run_delaunay_routing(board: &mut Board, knobs: &Knobs) -> Result<RouteSum
         }
     }
 
-    // Add via transitions between adjacent layers at cleared triangle centroids.
-    // Keep via cost low enough that PathFinder prefers layer changes over planar crossings.
-    let via_cost = (knobs.route.via_cost.min(2.5) * 100.0).round() as u32;
+    // Add via transitions between adjacent layers at cleared triangle centroids (unclamped!).
+    let via_cost = (knobs.route.via_cost * 100.0).round() as u32;
     for (f, &ok) in face_via_ok.iter().enumerate() {
         if !ok {
             continue;

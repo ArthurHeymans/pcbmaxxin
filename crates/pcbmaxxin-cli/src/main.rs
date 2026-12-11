@@ -5,8 +5,9 @@ use clap::{Parser, Subcommand};
 use pcbmaxxin_core::{Board, Knobs, LayoutMetrics, evaluate_board, render_board_png};
 use pcbmaxxin_gpu::gpu_available;
 use pcbmaxxin_pnr::{
-    DrcReport, PlaceSummary, RelaxSummary, RouteSummary, run_delaunay_routing, run_kicad_drc,
-    run_placement, run_routing, run_trace_relaxation,
+    DrcReport, PlaceSummary, RelaxSummary, RouteSummary, export_specctra_dsn, import_specctra_ses,
+    run_delaunay_routing, run_freerouting_cli, run_kicad_drc, run_placement, run_routing,
+    run_template_fanout, run_trace_relaxation,
 };
 use serde::Serialize;
 
@@ -84,6 +85,34 @@ enum Cmd {
         width: u32,
         #[arg(long)]
         no_congestion: bool,
+    },
+    /// Run deterministic Stage-1 template fanout (axial QFP/header escapes + power stitching)
+    Fanout {
+        board: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(long)]
+        knobs: Option<PathBuf>,
+        #[arg(long)]
+        strip: bool,
+        #[arg(long)]
+        drc: bool,
+        #[arg(long)]
+        render: Option<PathBuf>,
+    },
+    /// Run Freerouting baseline via Specctra DSN/SES + power stitching + KiCad DRC
+    Freeroute {
+        board: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(long)]
+        knobs: Option<PathBuf>,
+        #[arg(long, default_value_t = 20)]
+        passes: usize,
+        #[arg(long)]
+        drc: bool,
+        #[arg(long)]
+        render: Option<PathBuf>,
     },
     /// Run kicad-cli DRC and report structured violation counts
     Drc { board: PathBuf },
@@ -205,13 +234,20 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     out.metrics.hpwl_mm
                 );
                 println!(
-                    "Overlaps: {} pairs ({:.2} mm^2) | OOB: {} | Segments: {} ({:.1} mm) | Vias: {}",
+                    "Overlaps: {} pairs ({:.2} mm^2) | OOB: {} | Segments: {} ({:.1} mm) | Vias: {} ({} sig / {} pwr, {:.2}/net)",
                     out.metrics.overlapping_pairs,
                     out.metrics.overlap_area_mm2,
                     out.metrics.out_of_bounds_count,
                     out.metrics.routed_segment_count,
                     out.metrics.routed_length_mm,
-                    out.metrics.via_count
+                    out.metrics.via_count,
+                    out.metrics.signal_via_count,
+                    out.metrics.power_via_count,
+                    out.metrics.vias_per_signal_net
+                );
+                println!(
+                    "Humanness: octilinear {:.1}% | off-axis IC pad exits: {}",
+                    out.metrics.octilinear_length_pct, out.metrics.off_axis_pad_exits
                 );
             }
         }
@@ -388,6 +424,105 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             render_board_png(&board, &knobs, cg, &output, width)?;
             if !cli.json {
                 println!("Rendered {}", output.display());
+            }
+        }
+
+        Cmd::Fanout {
+            board: board_path,
+            output,
+            knobs: knobs_path,
+            strip,
+            drc,
+            render,
+        } => {
+            let mut board = Board::load(&board_path)?;
+            let knobs = load_knobs(knobs_path.as_ref())?;
+            if strip {
+                board.strip_routes();
+            }
+            let res = run_template_fanout(&board, &knobs);
+            board.append_routes(res.segments, res.vias);
+            board.save(&output)?;
+            let (metrics, _) = evaluate_board(&board, &knobs);
+            if let Some(png_path) = render {
+                render_board_png(&board, &knobs, None, &png_path, 1600)?;
+            }
+            println!(
+                "Fanout: {} power stubs ({} vias), {} axial signal escapes | octilinear {:.1}%, off-axis exits: {}",
+                res.summary.power_stubs,
+                res.summary.power_vias,
+                res.summary.signal_escapes,
+                metrics.octilinear_length_pct,
+                metrics.off_axis_pad_exits
+            );
+            if drc {
+                let r = run_kicad_drc(&output)?;
+                println!(
+                    "KiCad DRC: {} violations, {} unconnected",
+                    r.violation_count, r.unconnected_count
+                );
+                for (k, v) in &r.by_type {
+                    println!("  {k}: {v}");
+                }
+            }
+        }
+
+        Cmd::Freeroute {
+            board: board_path,
+            output,
+            knobs: knobs_path,
+            passes,
+            drc,
+            render,
+        } => {
+            let t0 = std::time::Instant::now();
+            let mut board = Board::load(&board_path)?;
+            let knobs = load_knobs(knobs_path.as_ref())?;
+            board.strip_routes();
+
+            let tmp = std::env::temp_dir().join("pcbmaxxin-freeroute");
+            let _ = std::fs::create_dir_all(&tmp);
+            let dsn_path = tmp.join("board.dsn");
+            let ses_path = tmp.join("board.ses");
+            let _ = std::fs::remove_file(&ses_path);
+
+            // Add frozen power/GND stitching vias first, then let Freerouting route signal nets.
+            let fan = run_template_fanout(&board, &knobs);
+            let pwr_segs: Vec<_> = fan
+                .segments
+                .into_iter()
+                .take(fan.summary.power_stubs)
+                .collect();
+            let pwr_vias = fan.vias;
+
+            export_specctra_dsn(&board, &knobs, &dsn_path)?;
+            run_freerouting_cli(&dsn_path, &ses_path, passes)?;
+            let (fr_segs, fr_vias) = import_specctra_ses(&mut board, &knobs, &ses_path)?;
+            board.append_routes(pwr_segs, pwr_vias);
+            board.save(&output)?;
+
+            let (metrics, _) = evaluate_board(&board, &knobs);
+            if let Some(png_path) = render {
+                render_board_png(&board, &knobs, None, &png_path, 1600)?;
+            }
+            println!(
+                "Freerouting ({passes} passes) in {:.1} s: {} segs, {} sig vias (+ {} pwr vias) | octilinear {:.1}%, off-axis exits: {}",
+                t0.elapsed().as_secs_f64(),
+                fr_segs,
+                fr_vias,
+                metrics.power_via_count,
+                metrics.octilinear_length_pct,
+                metrics.off_axis_pad_exits
+            );
+            if drc {
+                let r = run_kicad_drc(&output)?;
+                println!(
+                    "KiCad DRC: {} violations, {} unconnected",
+                    r.violation_count, r.unconnected_count
+                );
+                for (k, v) in &r.by_type {
+                    println!("  {k}: {v}");
+                }
             }
         }
 
