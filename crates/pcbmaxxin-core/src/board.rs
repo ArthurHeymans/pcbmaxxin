@@ -146,8 +146,10 @@ pub struct Board {
     pub copper_layers: Vec<CopperLayer>,
     pub nets: Vec<Net>,
     pub net_name_by_id: HashMap<u32, String>,
-    /// Copper zone pour layers per net ID (non-keepout zones).
+    /// Copper zone pour layers per net ID (non-keepout, non-teardrop zones).
     pub zone_layers_by_net: HashMap<u32, Vec<String>>,
+    /// Copper zone bounding boxes `(layer, Rect)` per net ID (non-keepout, non-teardrop zones).
+    pub zone_bboxes_by_net: HashMap<u32, Vec<(String, Rect)>>,
     /// Board-level and footprint-level keepout zones (world coordinates).
     pub keepouts: Vec<KeepoutZone>,
     pub footprints: Vec<Footprint>,
@@ -292,7 +294,7 @@ impl Board {
 
         let net_name_by_id: HashMap<u32, String> =
             nets.iter().map(|n| (n.id, n.name.clone())).collect();
-        let zone_layers_by_net =
+        let (zone_layers_by_net, zone_bboxes_by_net) =
             extract_zone_layers_from_cst(doc.cst().nodes.first(), &net_id_by_name);
         let keepouts = extract_keepouts_from_cst(doc.cst().nodes.first(), &footprints);
 
@@ -351,6 +353,7 @@ impl Board {
             nets,
             net_name_by_id,
             zone_layers_by_net,
+            zone_bboxes_by_net,
             keepouts,
             footprints,
             segments,
@@ -726,7 +729,7 @@ fn is_teardrop_zone(node: &Node) -> bool {
     })
 }
 
-fn zone_bbox_dims(z_items: &[Node]) -> Option<(f64, f64)> {
+fn zone_bbox_rect(z_items: &[Node]) -> Option<Rect> {
     let mut x0 = f64::INFINITY;
     let mut y0 = f64::INFINITY;
     let mut x1 = f64::NEG_INFINITY;
@@ -763,16 +766,19 @@ fn zone_bbox_dims(z_items: &[Node]) -> Option<(f64, f64)> {
             }
         }
     }
-    (x0.is_finite() && x1 >= x0 && y1 >= y0).then_some((x1 - x0, y1 - y0))
+    (x0.is_finite() && x1 >= x0 && y1 >= y0).then_some(Rect { x0, y0, x1, y1 })
 }
+
+type ZoneMap = (HashMap<u32, Vec<String>>, HashMap<u32, Vec<(String, Rect)>>);
 
 fn extract_zone_layers_from_cst(
     root: Option<&Node>,
     net_id_by_name: &HashMap<String, u32>,
-) -> HashMap<u32, Vec<String>> {
+) -> ZoneMap {
     let mut map: HashMap<u32, Vec<String>> = HashMap::new();
+    let mut bboxes: HashMap<u32, Vec<(String, Rect)>> = HashMap::new();
     let Some(Node::List { items, .. }) = root else {
-        return map;
+        return (map, bboxes);
     };
     for node in items {
         if list_head(node) != Some("zone") {
@@ -786,9 +792,10 @@ fn extract_zone_layers_from_cst(
             continue;
         }
         // Skip tiny local copper islands (< 6mm x 6mm) so pad heatsinks aren't mistaken for power planes.
-        if let Some((zw, zh)) = zone_bbox_dims(z_items)
-            && zw < 6.0
-            && zh < 6.0
+        let zrect = zone_bbox_rect(z_items);
+        if let Some(r) = zrect
+            && (r.x1 - r.x0) < 6.0
+            && (r.y1 - r.y0) < 6.0
         {
             continue;
         }
@@ -835,11 +842,14 @@ fn extract_zone_layers_from_cst(
                     if !entry.iter().any(|l| l == lname) {
                         entry.push(lname.to_owned());
                     }
+                    if let Some(r) = zrect {
+                        bboxes.entry(net_id).or_default().push((lname.to_owned(), r));
+                    }
                 }
             }
         }
     }
-    map
+    (map, bboxes)
 }
 
 fn extract_pad_nets_from_cst(root: Option<&Node>) -> Vec<Vec<Option<String>>> {

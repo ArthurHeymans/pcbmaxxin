@@ -5004,7 +5004,7 @@ fn align_pad_exits(
             .find(|&&(nid, px, py, _, _)| nid == ch.net_id && (px - pts[0].0).hypot(py - pts[0].1) < 0.06)
         {
             let vert_axis = hh > hw;
-            let tip_reach = if vert_axis { hh + 0.12 } else { hw + 0.12 };
+            let tip_reach = (if vert_axis { hh } else { hw }) + 0.5 * ch.width + eff_clr + 0.02;
             // Find first vertex outside the pad's long-axis reach.
             let first_out = pts
                 .iter()
@@ -5056,7 +5056,7 @@ fn align_pad_exits(
             .find(|&&(nid, px, py, _, _)| nid == ch.net_id && (px - pts[last].0).hypot(py - pts[last].1) < 0.06)
         {
             let vert_axis = hh > hw;
-            let tip_reach = if vert_axis { hh + 0.12 } else { hw + 0.12 };
+            let tip_reach = (if vert_axis { hh } else { hw }) + 0.5 * ch.width + eff_clr + 0.02;
             let first_out = pts
                 .iter()
                 .enumerate()

@@ -299,11 +299,27 @@ pub fn run_template_fanout(board: &Board, knobs: &Knobs) -> FanoutResult {
                 (-ux, -uy),
             ];
             let mut placed = false;
+            let pad_layer_name = &layers[fp_layer];
+            let zone_hit_other_layer = |x: f64, y: f64| -> bool {
+                board
+                    .zone_bboxes_by_net
+                    .get(&pad.net_id)
+                    .is_some_and(|zs| {
+                        zs.iter().any(|(zl, r)| {
+                            zl != pad_layer_name
+                                && x >= r.x0 + 0.25
+                                && x <= r.x1 - 0.25
+                                && y >= r.y0 + 0.25
+                                && y <= r.y1 - 0.25
+                        })
+                    })
+            };
             'search: for &(dx, dy) in &dirs {
                 for dist in [0.56, 0.65, 0.90, 1.15, 1.45, 1.80] {
                     let vx = wx + dx * dist;
                     let vy = wy + dy * dist;
-                    if via_clear(vx, vy, pad.net_id, &vias, &segments)
+                    if zone_hit_other_layer(vx, vy)
+                        && via_clear(vx, vy, pad.net_id, &vias, &segments)
                         && seg_clear_with_vias(wx, wy, vx, vy, pad.net_id, lbit, &vias)
                     {
                         segments.push(TrackSegment {
