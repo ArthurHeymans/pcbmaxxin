@@ -1,0 +1,692 @@
+use std::collections::HashMap;
+use std::path::Path;
+
+use kiutils_kicad::{PcbDocument, PcbFile};
+use kiutils_sexpr::{Atom, Node, Span};
+use serde::{Deserialize, Serialize};
+
+use crate::CoreError;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Side {
+    Front,
+    Back,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct Rect {
+    pub x0: f64,
+    pub y0: f64,
+    pub x1: f64,
+    pub y1: f64,
+}
+
+impl Rect {
+    pub fn width(self) -> f64 {
+        (self.x1 - self.x0).max(0.0)
+    }
+
+    pub fn height(self) -> f64 {
+        (self.y1 - self.y0).max(0.0)
+    }
+
+    pub fn center(self) -> (f64, f64) {
+        (0.5 * (self.x0 + self.x1), 0.5 * (self.y0 + self.y1))
+    }
+
+    pub fn overlap_area(self, other: Self) -> f64 {
+        let ox = (self.x1.min(other.x1) - self.x0.max(other.x0)).max(0.0);
+        let oy = (self.y1.min(other.y1) - self.y0.max(other.y0)).max(0.0);
+        ox * oy
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CopperLayer {
+    pub id: i32,
+    pub name: String,
+    pub kind: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Net {
+    pub id: u32,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Pad {
+    pub name: String,
+    pub local_x: f64,
+    pub local_y: f64,
+    pub size_x: f64,
+    pub size_y: f64,
+    pub net_id: u32,
+    pub thru_hole: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Footprint {
+    pub index: usize,
+    pub refdes: String,
+    pub value: String,
+    pub lib_id: String,
+    pub side: Side,
+    pub x: f64,
+    pub y: f64,
+    pub rot_deg: f64,
+    /// Half-extents in footprint-local frame (from courtyard CST or pad extents).
+    pub half_w: f64,
+    pub half_h: f64,
+    pub pads: Vec<Pad>,
+}
+
+impl Footprint {
+    /// World-space AABB accounting for rotation and optional courtyard margin.
+    pub fn world_bbox(&self, margin_mm: f64) -> Rect {
+        let rad = self.rot_deg.to_radians();
+        let c = rad.cos().abs();
+        let s = rad.sin().abs();
+        let hw = self.half_w * c + self.half_h * s + margin_mm;
+        let hh = self.half_w * s + self.half_h * c + margin_mm;
+        Rect {
+            x0: self.x - hw,
+            y0: self.y - hh,
+            x1: self.x + hw,
+            y1: self.y + hh,
+        }
+    }
+
+    /// World-space coordinates of a pad on this footprint (KiCad Y-down, CCW positive).
+    pub fn pad_world_pos(&self, pad: &Pad) -> (f64, f64) {
+        let rad = self.rot_deg.to_radians();
+        let c = rad.cos();
+        let s = rad.sin();
+        let wx = self.x + pad.local_x * c + pad.local_y * s;
+        let wy = self.y - pad.local_x * s + pad.local_y * c;
+        (wx, wy)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrackSegment {
+    pub x0: f64,
+    pub y0: f64,
+    pub x1: f64,
+    pub y1: f64,
+    pub width: f64,
+    pub layer: String,
+    pub net_id: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Via {
+    pub x: f64,
+    pub y: f64,
+    pub size: f64,
+    pub drill: f64,
+    pub net_id: u32,
+}
+
+/// Extracted PCB IR backed by a lossless `kiutils_kicad::PcbDocument`.
+#[derive(Debug, Clone)]
+pub struct Board {
+    pub doc: PcbDocument,
+    pub outline: Rect,
+    pub copper_layers: Vec<CopperLayer>,
+    pub nets: Vec<Net>,
+    pub net_name_by_id: HashMap<u32, String>,
+    pub footprints: Vec<Footprint>,
+    pub segments: Vec<TrackSegment>,
+    pub vias: Vec<Via>,
+    strip_existing_routes: bool,
+    appended_segments: Vec<TrackSegment>,
+    appended_vias: Vec<Via>,
+}
+
+impl Board {
+    pub fn load(path: &Path) -> Result<Self, CoreError> {
+        let doc = PcbFile::read(path)?;
+        Self::from_doc(doc)
+    }
+
+    pub fn from_doc(doc: PcbDocument) -> Result<Self, CoreError> {
+        let ast = doc.ast();
+
+        let copper_layers: Vec<CopperLayer> = ast
+            .layers
+            .iter()
+            .filter_map(|l| {
+                let name = l.name.as_deref()?;
+                if !name.ends_with(".Cu") {
+                    return None;
+                }
+                Some(CopperLayer {
+                    id: l.ordinal.unwrap_or(0),
+                    name: name.to_owned(),
+                    kind: l.layer_type.clone().unwrap_or_else(|| "signal".into()),
+                })
+            })
+            .collect();
+
+        let mut nets: Vec<Net> = ast
+            .nets
+            .iter()
+            .filter_map(|n| {
+                Some(Net {
+                    id: n.code? as u32,
+                    name: n.name.clone().unwrap_or_default(),
+                })
+            })
+            .collect();
+        let mut net_id_by_name: HashMap<String, u32> = nets
+            .iter()
+            .filter(|n| !n.name.is_empty())
+            .map(|n| (n.name.clone(), n.id))
+            .collect();
+        let mut next_net_id: u32 = nets.iter().map(|n| n.id).max().unwrap_or(0) + 1;
+        let mut intern_net = |name: &str| -> u32 {
+            if name.is_empty() {
+                return 0;
+            }
+            if let Some(&id) = net_id_by_name.get(name) {
+                return id;
+            }
+            let id = next_net_id;
+            next_net_id += 1;
+            net_id_by_name.insert(name.to_owned(), id);
+            nets.push(Net {
+                id,
+                name: name.to_owned(),
+            });
+            id
+        };
+
+        // Extract per-footprint courtyard extents and KiCad 10 string pad nets from the lossless CST.
+        let cst_courtyards = extract_courtyards_from_cst(doc.cst().nodes.first());
+        let cst_pad_nets = extract_pad_nets_from_cst(doc.cst().nodes.first());
+
+        let footprints: Vec<Footprint> = ast
+            .footprints
+            .iter()
+            .enumerate()
+            .map(|(index, fp)| {
+                let [x, y] = fp.at.unwrap_or([0.0, 0.0]);
+                let rot_deg = fp.rotation.unwrap_or(0.0);
+                let side = match fp.layer.as_deref() {
+                    Some("B.Cu") => Side::Back,
+                    _ => Side::Front,
+                };
+                let fp_cst_nets = cst_pad_nets.get(index);
+                let pads: Vec<Pad> = fp
+                    .pads
+                    .iter()
+                    .enumerate()
+                    .map(|(pad_idx, p)| {
+                        let [local_x, local_y] = p.at.unwrap_or([0.0, 0.0]);
+                        let [size_x, size_y] = p.size.unwrap_or([0.5, 0.5]);
+                        let thru_hole = matches!(
+                            p.pad_type.as_deref(),
+                            Some("thru_hole") | Some("np_thru_hole")
+                        );
+                        let net_id = if let Some(code) = p.net.as_ref().and_then(|n| n.code) {
+                            code as u32
+                        } else if let Some(name) = p.net.as_ref().and_then(|n| n.name.as_deref()) {
+                            intern_net(name)
+                        } else if let Some(Some(name)) = fp_cst_nets.and_then(|v| v.get(pad_idx)) {
+                            intern_net(name)
+                        } else {
+                            0
+                        };
+                        Pad {
+                            name: p.number.clone().unwrap_or_default(),
+                            local_x,
+                            local_y,
+                            size_x,
+                            size_y,
+                            net_id,
+                            thru_hole,
+                        }
+                    })
+                    .collect();
+
+                let (half_w, half_h) = cst_courtyards
+                    .get(index)
+                    .copied()
+                    .flatten()
+                    .unwrap_or_else(|| pad_half_extents(&pads));
+
+                Footprint {
+                    index,
+                    refdes: fp
+                        .reference
+                        .clone()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| format!("FP{index}")),
+                    value: fp.value.clone().unwrap_or_default(),
+                    lib_id: fp.lib_id.clone().unwrap_or_default(),
+                    side,
+                    x,
+                    y,
+                    rot_deg,
+                    half_w,
+                    half_h,
+                    pads,
+                }
+            })
+            .collect();
+
+        let net_name_by_id: HashMap<u32, String> =
+            nets.iter().map(|n| (n.id, n.name.clone())).collect();
+
+        let segments: Vec<TrackSegment> = ast
+            .segments
+            .iter()
+            .filter_map(|s| {
+                let [x0, y0] = s.start?;
+                let [x1, y1] = s.end?;
+                Some(TrackSegment {
+                    x0,
+                    y0,
+                    x1,
+                    y1,
+                    width: s.width.unwrap_or(0.15),
+                    layer: s.layer.clone().unwrap_or_else(|| "F.Cu".into()),
+                    net_id: s.net.unwrap_or(0) as u32,
+                })
+            })
+            .collect();
+
+        let vias: Vec<Via> = ast
+            .vias
+            .iter()
+            .filter_map(|v| {
+                let [x, y] = v.at?;
+                Some(Via {
+                    x,
+                    y,
+                    size: v.size.unwrap_or(0.5),
+                    drill: v.drill.unwrap_or(0.25),
+                    net_id: v.net.unwrap_or(0) as u32,
+                })
+            })
+            .collect();
+
+        let outline = extract_outline(ast)
+            .or_else(|| extract_outline_from_cst(doc.cst().nodes.first()))
+            .unwrap_or_else(|| fallback_outline(&footprints));
+
+        Ok(Self {
+            doc,
+            outline,
+            copper_layers,
+            nets,
+            net_name_by_id,
+            footprints,
+            segments,
+            vias,
+            strip_existing_routes: false,
+            appended_segments: Vec::new(),
+            appended_vias: Vec::new(),
+        })
+    }
+
+    /// Mark existing `(segment ...)` and `(via ...)` nodes for removal on save.
+    pub fn strip_routes(&mut self) {
+        self.segments.clear();
+        self.vias.clear();
+        self.appended_segments.clear();
+        self.appended_vias.clear();
+        self.strip_existing_routes = true;
+    }
+
+    /// Append routed segments and vias.
+    pub fn append_routes(&mut self, segments: Vec<TrackSegment>, vias: Vec<Via>) {
+        self.segments.extend(segments.iter().cloned());
+        self.vias.extend(vias.iter().cloned());
+        self.appended_segments.extend(segments);
+        self.appended_vias.extend(vias);
+    }
+
+    /// Write a lossless, minimal-diff `.kicad_pcb` by applying surgical byte-span edits
+    /// to the original `kiutils_sexpr::CstDocument` buffer.
+    pub fn save(&self, path: &Path) -> Result<(), CoreError> {
+        let raw = self.doc.cst().to_lossless_string();
+        let Some(root) = self.doc.cst().nodes.first() else {
+            return Err(CoreError::Board("empty CST document".into()));
+        };
+        let Node::List { items, span: root_span } = root else {
+            return Err(CoreError::Board("root CST node is not a list".into()));
+        };
+
+        // Collect disjoint byte-span replacements: (start, end, replacement).
+        let mut edits: Vec<(usize, usize, String)> = Vec::new();
+        let mut fp_idx = 0usize;
+
+        for node in items {
+            match list_head(node) {
+                Some("footprint") => {
+                    if let Some(fp) = self.footprints.get(fp_idx)
+                        && let Some(at_span) = find_child_span(node, "at")
+                    {
+                        let replacement = if fp.rot_deg.abs() > 1e-6 {
+                            format!(
+                                "(at {} {} {})",
+                                format_mm(fp.x),
+                                format_mm(fp.y),
+                                format_mm(fp.rot_deg)
+                            )
+                        } else {
+                            format!("(at {} {})", format_mm(fp.x), format_mm(fp.y))
+                        };
+                        edits.push((at_span.start, at_span.end, replacement));
+                    }
+                    fp_idx += 1;
+                }
+                Some("segment" | "via") if self.strip_existing_routes => {
+                    let s = node_span(node);
+                    edits.push((s.start, s.end, String::new()));
+                }
+                _ => {}
+            }
+        }
+
+        // Insert newly routed segments & vias right before the closing `)` of `(kicad_pcb ...)`.
+        if !self.appended_segments.is_empty() || !self.appended_vias.is_empty() {
+            let start_layer = self
+                .copper_layers
+                .first()
+                .map(|l| l.name.as_str())
+                .unwrap_or("F.Cu");
+            let end_layer = self
+                .copper_layers
+                .last()
+                .map(|l| l.name.as_str())
+                .unwrap_or("B.Cu");
+
+            let kicad10_string_nets = self.doc.ast().version.unwrap_or(0) >= 2026_0000;
+            let fmt_net = |net_id: u32| -> String {
+                if kicad10_string_nets
+                    && let Some(name) = self.net_name_by_id.get(&net_id)
+                {
+                    format!("(net \"{}\")", name.replace('"', "\\\""))
+                } else {
+                    format!("(net {net_id})")
+                }
+            };
+
+            let mut inserted = String::new();
+            for seg in &self.appended_segments {
+                inserted.push_str(&format!(
+                    "\n\t(segment (start {} {}) (end {} {}) (width {}) (layer \"{}\") {})",
+                    format_mm(seg.x0),
+                    format_mm(seg.y0),
+                    format_mm(seg.x1),
+                    format_mm(seg.y1),
+                    format_mm(seg.width),
+                    seg.layer,
+                    fmt_net(seg.net_id),
+                ));
+            }
+            for via in &self.appended_vias {
+                inserted.push_str(&format!(
+                    "\n\t(via (at {} {}) (size {}) (drill {}) (layers \"{}\" \"{}\") {})",
+                    format_mm(via.x),
+                    format_mm(via.y),
+                    format_mm(via.size),
+                    format_mm(via.drill),
+                    start_layer,
+                    end_layer,
+                    fmt_net(via.net_id),
+                ));
+            }
+            inserted.push('\n');
+            let insert_pos = root_span.end.saturating_sub(1);
+            edits.push((insert_pos, insert_pos, inserted));
+        }
+
+        // Apply edits in descending byte order so offsets remain valid.
+        edits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        let mut out = raw.to_owned();
+        for (start, end, repl) in edits {
+            out.replace_range(start..end, &repl);
+        }
+
+        std::fs::write(path, out)?;
+        Ok(())
+    }
+
+    pub fn footprint_index_by_refdes(&self) -> HashMap<&str, usize> {
+        self.footprints
+            .iter()
+            .enumerate()
+            .map(|(i, fp)| (fp.refdes.as_str(), i))
+            .collect()
+    }
+}
+
+fn format_mm(v: f64) -> String {
+    let rounded = (v * 10_000.0).round() / 10_000.0;
+    if rounded.abs() < 1e-9 {
+        "0".into()
+    } else {
+        format!("{rounded}")
+    }
+}
+
+fn node_span(node: &Node) -> Span {
+    match node {
+        Node::List { span, .. } | Node::Atom { span, .. } => *span,
+    }
+}
+
+fn atom_str(node: &Node) -> Option<&str> {
+    match node {
+        Node::Atom {
+            atom: Atom::Symbol(s) | Atom::Quoted(s),
+            ..
+        } => Some(s.as_str()),
+        _ => None,
+    }
+}
+
+fn list_head(node: &Node) -> Option<&str> {
+    match node {
+        Node::List { items, .. } => items.first().and_then(atom_str),
+        _ => None,
+    }
+}
+
+fn find_child_span(node: &Node, name: &str) -> Option<Span> {
+    let Node::List { items, .. } = node else {
+        return None;
+    };
+    items
+        .iter()
+        .find(|child| list_head(child) == Some(name))
+        .map(node_span)
+}
+
+fn node_xy(node: &Node) -> Option<(f64, f64)> {
+    let Node::List { items, .. } = node else {
+        return None;
+    };
+    let x = items.get(1).and_then(atom_str)?.parse::<f64>().ok()?;
+    let y = items.get(2).and_then(atom_str)?.parse::<f64>().ok()?;
+    Some((x, y))
+}
+
+fn extract_courtyards_from_cst(root: Option<&Node>) -> Vec<Option<(f64, f64)>> {
+    let Some(Node::List { items, .. }) = root else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter(|n| list_head(n) == Some("footprint"))
+        .map(|fp_node| {
+            let Node::List { items: children, .. } = fp_node else {
+                return None;
+            };
+            let mut max_x = 0.0f64;
+            let mut max_y = 0.0f64;
+            for child in children {
+                if !matches!(list_head(child), Some("fp_line" | "fp_rect")) {
+                    continue;
+                }
+                let Node::List { items: g_items, .. } = child else {
+                    continue;
+                };
+                let is_crtyd = g_items.iter().any(|sub| {
+                    list_head(sub) == Some("layer")
+                        && matches!(sub, Node::List { items, .. } if items.get(1).and_then(atom_str).is_some_and(|l| l.ends_with(".CrtYd")))
+                });
+                if !is_crtyd {
+                    continue;
+                }
+                for sub in g_items {
+                    if matches!(list_head(sub), Some("start" | "end"))
+                        && let Some((x, y)) = node_xy(sub)
+                    {
+                        max_x = max_x.max(x.abs());
+                        max_y = max_y.max(y.abs());
+                    }
+                }
+            }
+            (max_x > 1e-3 && max_y > 1e-3).then_some((max_x, max_y))
+        })
+        .collect()
+}
+
+fn extract_pad_nets_from_cst(root: Option<&Node>) -> Vec<Vec<Option<String>>> {
+    let Some(Node::List { items, .. }) = root else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter(|n| list_head(n) == Some("footprint"))
+        .map(|fp_node| {
+            let Node::List { items: children, .. } = fp_node else {
+                return Vec::new();
+            };
+            children
+                .iter()
+                .filter(|c| list_head(c) == Some("pad"))
+                .map(|pad_node| {
+                    let Node::List { items: p_items, .. } = pad_node else {
+                        return None;
+                    };
+                    p_items.iter().find_map(|sub| {
+                        if list_head(sub) != Some("net") {
+                            return None;
+                        }
+                        let Node::List { items: n_items, .. } = sub else {
+                            return None;
+                        };
+                        // KiCad 10: (net "NetName"); KiCad 8/9: (net 3 "NetName")
+                        if n_items.len() == 2 {
+                            atom_str(&n_items[1]).map(str::to_owned)
+                        } else if n_items.len() >= 3 {
+                            atom_str(&n_items[2]).map(str::to_owned)
+                        } else {
+                            None
+                        }
+                    })
+                })
+                .collect()
+        })
+        .collect()
+}
+
+fn pad_half_extents(pads: &[Pad]) -> (f64, f64) {
+    let (mx, my) = pads.iter().fold((0.5f64, 0.5f64), |(mx, my), p| {
+        (
+            mx.max(p.local_x.abs() + 0.5 * p.size_x),
+            my.max(p.local_y.abs() + 0.5 * p.size_y),
+        )
+    });
+    (mx, my)
+}
+
+fn extract_outline(ast: &kiutils_kicad::PcbAst) -> Option<Rect> {
+    let mut x0 = f64::INFINITY;
+    let mut y0 = f64::INFINITY;
+    let mut x1 = f64::NEG_INFINITY;
+    let mut y1 = f64::NEG_INFINITY;
+
+    for g in &ast.graphics {
+        if g.layer.as_deref() != Some("Edge.Cuts") {
+            continue;
+        }
+        for pt in [g.start, g.end, g.center].into_iter().flatten() {
+            x0 = x0.min(pt[0]);
+            y0 = y0.min(pt[1]);
+            x1 = x1.max(pt[0]);
+            y1 = y1.max(pt[1]);
+        }
+    }
+
+    (x0.is_finite() && x1 > x0 && y1 > y0).then_some(Rect { x0, y0, x1, y1 })
+}
+
+fn extract_outline_from_cst(root: Option<&Node>) -> Option<Rect> {
+    let Node::List { items, .. } = root? else {
+        return None;
+    };
+    let mut x0 = f64::INFINITY;
+    let mut y0 = f64::INFINITY;
+    let mut x1 = f64::NEG_INFINITY;
+    let mut y1 = f64::NEG_INFINITY;
+
+    for node in items {
+        if list_head(node) != Some("gr_poly") {
+            continue;
+        }
+        let Node::List { items: g_items, .. } = node else {
+            continue;
+        };
+        let is_edge = g_items.iter().any(|sub| {
+            list_head(sub) == Some("layer")
+                && matches!(sub, Node::List { items, .. } if items.get(1).and_then(atom_str) == Some("Edge.Cuts"))
+        });
+        if !is_edge {
+            continue;
+        }
+        for sub in g_items {
+            if list_head(sub) == Some("pts")
+                && let Node::List { items: pts, .. } = sub
+            {
+                for pt in pts {
+                    if list_head(pt) == Some("xy")
+                        && let Some((x, y)) = node_xy(pt)
+                    {
+                        x0 = x0.min(x);
+                        y0 = y0.min(y);
+                        x1 = x1.max(x);
+                        y1 = y1.max(y);
+                    }
+                }
+            }
+        }
+    }
+
+    (x0.is_finite() && x1 > x0 && y1 > y0).then_some(Rect { x0, y0, x1, y1 })
+}
+
+fn fallback_outline(footprints: &[Footprint]) -> Rect {
+    if footprints.is_empty() {
+        return Rect {
+            x0: 0.0,
+            y0: 0.0,
+            x1: 100.0,
+            y1: 100.0,
+        };
+    }
+    let (x0, y0, x1, y1) = footprints.iter().fold(
+        (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY),
+        |(x0, y0, x1, y1), fp| {
+            let b = fp.world_bbox(2.0);
+            (x0.min(b.x0), y0.min(b.y0), x1.max(b.x1), y1.max(b.y1))
+        },
+    );
+    Rect { x0, y0, x1, y1 }
+}

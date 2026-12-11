@@ -1,0 +1,20 @@
+[package]
+name = "pcbmaxxin-pnr"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+gpu = ["pcbmaxxin-gpu/gpu"]
+
+[dependencies]
+pcbmaxxin-core = { path = "../pcbmaxxin-core" }
+pcbmaxxin-gpu = { path = "../pcbmaxxin-gpu" }
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

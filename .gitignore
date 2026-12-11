@@ -1,0 +1,6 @@
+/target
+/benchmarks/boards
+**/*.rs.bk
+*.png
+*.json
+!**/fixtures/**/*.json

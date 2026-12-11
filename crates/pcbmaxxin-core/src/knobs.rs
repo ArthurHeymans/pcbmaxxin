@@ -1,0 +1,284 @@
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+use crate::{Board, CoreError};
+
+/// Declarative AI/human steering knobs for placement and routing.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Knobs {
+    pub place: PlaceKnobs,
+    pub route: RouteKnobs,
+    pub anchors: Vec<Anchor>,
+    pub clusters: Vec<Cluster>,
+    pub pin_bindings: Vec<PinBinding>,
+    pub repulsions: Vec<Repulsion>,
+    pub keepouts: Vec<Keepout>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PlaceKnobs {
+    pub iterations: usize,
+    pub wirelength_weight: f64,
+    pub overlap_weight: f64,
+    pub boundary_weight: f64,
+    pub learning_rate: f64,
+    pub courtyard_margin_mm: f64,
+    pub allow_side_flip: bool,
+}
+
+impl Default for PlaceKnobs {
+    fn default() -> Self {
+        Self {
+            iterations: 400,
+            wirelength_weight: 1.0,
+            overlap_weight: 8.0,
+            boundary_weight: 25.0,
+            learning_rate: 0.15,
+            courtyard_margin_mm: 0.25,
+            allow_side_flip: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RouteKnobs {
+    pub grid_pitch_mm: f64,
+    pub trace_width_mm: f64,
+    pub clearance_mm: f64,
+    pub via_diameter_mm: f64,
+    pub via_drill_mm: f64,
+    pub via_cost: f32,
+    pub max_iterations: usize,
+    pub ignore_nets: Vec<String>,
+    pub locked_nets: Vec<String>,
+}
+
+impl Default for RouteKnobs {
+    fn default() -> Self {
+        Self {
+            grid_pitch_mm: 0.30,
+            trace_width_mm: 0.15,
+            clearance_mm: 0.15,
+            via_diameter_mm: 0.5,
+            via_drill_mm: 0.25,
+            via_cost: 6.0,
+            max_iterations: 25,
+            ignore_nets: vec!["GND".into(), "GNDD".into(), "GNDA".into()],
+            locked_nets: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Anchor {
+    pub refdes: String,
+    pub x_mm: Option<f64>,
+    pub y_mm: Option<f64>,
+    pub rot_deg: Option<f64>,
+    pub edge: Option<BoardEdge>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BoardEdge {
+    Top,
+    Bottom,
+    Left,
+    Right,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Cluster {
+    pub name: String,
+    pub members: Vec<String>,
+    #[serde(default = "default_cluster_weight")]
+    pub weight: f64,
+}
+
+fn default_cluster_weight() -> f64 {
+    2.0
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PinBinding {
+    pub part: String,
+    pub target_part: String,
+    pub target_pin: Option<String>,
+    #[serde(default = "default_pin_max_dist")]
+    pub max_dist_mm: f64,
+    #[serde(default = "default_pin_weight")]
+    pub weight: f64,
+}
+
+fn default_pin_max_dist() -> f64 {
+    2.5
+}
+
+fn default_pin_weight() -> f64 {
+    6.0
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Repulsion {
+    pub group_a: String,
+    pub group_b: String,
+    pub min_dist_mm: f64,
+    #[serde(default = "default_repulsion_weight")]
+    pub weight: f64,
+}
+
+fn default_repulsion_weight() -> f64 {
+    5.0
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Keepout {
+    pub name: String,
+    pub x0_mm: f64,
+    pub y0_mm: f64,
+    pub x1_mm: f64,
+    pub y1_mm: f64,
+}
+
+impl Knobs {
+    pub fn load(path: &Path) -> Result<Self, CoreError> {
+        let text = std::fs::read_to_string(path)?;
+        toml::from_str(&text).map_err(|e| CoreError::Knobs(e.to_string()))
+    }
+
+    pub fn save(&self, path: &Path) -> Result<(), CoreError> {
+        let text = toml::to_string_pretty(self).map_err(|e| CoreError::Knobs(e.to_string()))?;
+        std::fs::write(path, text)?;
+        Ok(())
+    }
+
+    /// Generate a sensible starter knobs template from a board:
+    /// - anchors connectors/mounting holes/buttons/USB at their current positions,
+    /// - infers crystal + load-cap clusters,
+    /// - infers decoupling cap -> nearest IC power-pin bindings.
+    pub fn starter_from_board(board: &Board) -> Self {
+        let anchors: Vec<Anchor> = board
+            .footprints
+            .iter()
+            .filter(|fp| {
+                let r = fp.refdes.to_uppercase();
+                r.starts_with('J')
+                    || r.starts_with('H')
+                    || r.starts_with("SW")
+                    || r.starts_with("USB")
+                    || r.starts_with("CON")
+            })
+            .map(|fp| Anchor {
+                refdes: fp.refdes.clone(),
+                x_mm: Some(fp.x),
+                y_mm: Some(fp.y),
+                rot_deg: Some(fp.rot_deg),
+                edge: None,
+            })
+            .collect();
+
+        // Infer decoupling cap -> nearest IC power-pin bindings.
+        let is_gnd = |net_id: u32| -> bool {
+            board
+                .net_name_by_id
+                .get(&net_id)
+                .is_some_and(|n| {
+                    let u = n.to_uppercase();
+                    u == "GND" || u == "GNDD" || u == "GNDA" || u.ends_with("/GND")
+                })
+        };
+        let ics: Vec<&crate::Footprint> = board
+            .footprints
+            .iter()
+            .filter(|fp| fp.refdes.to_uppercase().starts_with('U') && fp.pads.len() >= 4)
+            .collect();
+
+        let mut pin_bindings = Vec::new();
+        for fp in &board.footprints {
+            if !fp.refdes.to_uppercase().starts_with('C') || fp.pads.len() != 2 {
+                continue;
+            }
+            let n0 = fp.pads[0].net_id;
+            let n1 = fp.pads[1].net_id;
+            let rail = if is_gnd(n0) && n1 != 0 && !is_gnd(n1) {
+                n1
+            } else if is_gnd(n1) && n0 != 0 && !is_gnd(n0) {
+                n0
+            } else {
+                continue;
+            };
+            // Bind to nearest IC pad on the same power rail within 15 mm.
+            let mut best: Option<(f64, &str, &str)> = None;
+            for ic in &ics {
+                for pad in &ic.pads {
+                    if pad.net_id != rail {
+                        continue;
+                    }
+                    let (px, py) = ic.pad_world_pos(pad);
+                    let d = (fp.x - px).hypot(fp.y - py);
+                    if d < 15.0 && best.is_none_or(|(bd, _, _)| d < bd) {
+                        best = Some((d, ic.refdes.as_str(), pad.name.as_str()));
+                    }
+                }
+            }
+            if let Some((_, ic_ref, pin_name)) = best {
+                pin_bindings.push(PinBinding {
+                    part: fp.refdes.clone(),
+                    target_part: ic_ref.to_owned(),
+                    target_pin: Some(pin_name.to_owned()),
+                    max_dist_mm: 3.0,
+                    weight: 6.0,
+                });
+            }
+        }
+
+        // Infer crystal clusters (Y* / X* + directly connected caps & IC).
+        let mut clusters = Vec::new();
+        for fp in &board.footprints {
+            let r = fp.refdes.to_uppercase();
+            if !(r.starts_with('Y') || r.starts_with('X')) {
+                continue;
+            }
+            let xtal_nets: Vec<u32> = fp
+                .pads
+                .iter()
+                .map(|p| p.net_id)
+                .filter(|&n| n != 0 && !is_gnd(n))
+                .collect();
+            if xtal_nets.is_empty() {
+                continue;
+            }
+            let mut members = vec![fp.refdes.clone()];
+            for other in &board.footprints {
+                if other.index == fp.index {
+                    continue;
+                }
+                if other
+                    .pads
+                    .iter()
+                    .any(|p| xtal_nets.contains(&p.net_id))
+                {
+                    members.push(other.refdes.clone());
+                }
+            }
+            if members.len() >= 2 {
+                clusters.push(Cluster {
+                    name: format!("xtal_{}", fp.refdes),
+                    members,
+                    weight: 4.0,
+                });
+            }
+        }
+
+        Self {
+            anchors,
+            clusters,
+            pin_bindings,
+            ..Self::default()
+        }
+    }
+}

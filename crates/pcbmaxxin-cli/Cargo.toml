@@ -1,0 +1,24 @@
+[package]
+name = "pcbmaxxin-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "pcbmaxxin"
+path = "src/main.rs"
+
+[features]
+default = []
+gpu = ["pcbmaxxin-pnr/gpu", "pcbmaxxin-gpu/gpu"]
+
+[dependencies]
+clap.workspace = true
+pcbmaxxin-core = { path = "../pcbmaxxin-core" }
+pcbmaxxin-gpu = { path = "../pcbmaxxin-gpu" }
+pcbmaxxin-pnr = { path = "../pcbmaxxin-pnr" }
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

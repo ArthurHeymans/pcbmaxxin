@@ -1,0 +1,16 @@
+[package]
+name = "pcbmaxxin-gpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+gpu = ["dep:cudarc"]
+
+[dependencies]
+cudarc = { workspace = true, optional = true }
+thiserror.workspace = true
+
+[lints]
+workspace = true
