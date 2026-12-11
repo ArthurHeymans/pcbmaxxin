@@ -6,7 +6,7 @@
 //!            CUDA Simultaneous 45° Offset Push-and-Shove (`run_gpu_octi_shove`).
 
 use std::cmp::{Ordering, Reverse};
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::time::Instant;
 
 use pcbmaxxin_core::{Board, Knobs, TrackSegment, Via};
@@ -553,7 +553,7 @@ pub fn run_ocean_routing(
     // Precompute via-clearance static owner per 2D cell using exact cell-center rounded-box distance!
     // Include `escape_obs` so Stage 2A never drops a via on top of a foreign Stage-1 escape stub!
     let mut via_static_owner = vec![0u32; n2d];
-    let via_inflate = 0.5 * knobs.route.via_diameter_mm + knobs.route.clearance_mm + 0.02;
+    let via_inflate = 0.5 * knobs.route.via_diameter_mm + knobs.route.clearance_mm + 0.05;
     for obs in obstacles.iter().chain(escape_obs.iter()) {
         let ox = obs.x as f64;
         let oy = obs.y as f64;
@@ -607,7 +607,7 @@ pub fn run_ocean_routing(
         (r * r).ceil() as isize
     };
 
-    let via_cost_steps = ((knobs.route.via_cost.max(32.0) as f64 / pitch) * 10.0).round() as u32;
+    let base_via_cost_mm = knobs.route.via_cost.max(32.0) as f64;
     let num_u = universes.max(1);
 
     let best_universe: UniverseResult = if use_gpu_wave {
@@ -616,6 +616,8 @@ pub fn run_ocean_routing(
         let gpu_u = num_u.min(3);
         (0..gpu_u)
             .map(|u_id| {
+                let u_via_mm = base_via_cost_mm + (u_id % 3) as f64 * 16.0;
+                let u_via_steps = ((u_via_mm / pitch) * 10.0).round() as u32;
                 run_gpu_wave_universe(
                     u_id,
                     nx,
@@ -629,15 +631,18 @@ pub fn run_ocean_routing(
                     via_halo_r2,
                     &conns,
                     &to_grid,
-                    via_cost_steps,
+                    u_via_steps,
                 )
             })
-            .min_by_key(|r| (r.unrouted, r.congested, r.vias, r.length_steps))
+            .min_by_key(|r| (r.unrouted, r.congested, r.vias, r.length_steps, r.universe_id))
             .unwrap()
     } else {
         (0..num_u)
             .into_par_iter()
             .map(|u_id| {
+                // Sweep via cost across universes (32, 48, 64, 80 mm) so low-via solutions win for free!
+                let u_via_mm = base_via_cost_mm + (u_id % 4) as f64 * 16.0;
+                let u_via_steps = ((u_via_mm / pitch) * 10.0).round() as u32;
                 run_single_universe(
                     u_id,
                     nx,
@@ -652,14 +657,34 @@ pub fn run_ocean_routing(
                     via_trace_r2,
                     &conns,
                     to_grid,
-                    via_cost_steps,
+                    u_via_steps,
                 )
             })
-            .min_by_key(|r| (r.unrouted, r.congested, r.vias, r.length_steps))
+            .min_by_key(|r| (r.unrouted, r.congested, r.vias, r.length_steps, r.universe_id))
             .unwrap()
     };
 
     let stage2_ms = t_s2.elapsed().as_secs_f64() * 1000.0;
+
+    // Precompute rectangular SMD pad extents `(net_id, px, py, hw, hh)` so EVERY trace leaves
+    // fine-pitch pads dead-center along the pad's long axis past the adjacent pad tip!
+    let mut pad_extents: Vec<(u32, f64, f64, f64, f64)> = Vec::new();
+    for fp in &board.footprints {
+        let rad = fp.rot_deg.to_radians();
+        let rc = rad.cos().abs();
+        let rs = rad.sin().abs();
+        for pad in &fp.pads {
+            if pad.thru_hole || pad.net_id == 0 {
+                continue;
+            }
+            let pw = pad.size_x * rc + pad.size_y * rs;
+            let ph = pad.size_x * rs + pad.size_y * rc;
+            if (ph - pw).abs() > 0.05 {
+                let (px, py) = fp.pad_world_pos(pad);
+                pad_extents.push((pad.net_id, px, py, 0.5 * pw, 0.5 * ph));
+            }
+        }
+    }
 
     // Stage 3: Extract single-layer OctiChains + signal vias from Stage 2A, then run
     // Stage 2B fine-pitch (0.25 mm) rescue for any connections that failed on the coarse grid!
@@ -700,6 +725,7 @@ pub fn run_ocean_routing(
                 for &(gx, gy, _) in &path[run_start..k] {
                     pts.push(to_world(gx, gy));
                 }
+                prepend_append_axial_pad_exits(&mut pts, conn.net_id, &pad_extents);
                 let layer_name = sig_layers[path[run_start].2].clone();
                 if let Some(ch) = OctiChain::from_polyline(
                     conn.net_id,
@@ -734,6 +760,7 @@ pub fn run_ocean_routing(
             pts.push(to_world(gx, gy));
         }
         pts.push(conn.dst_xy);
+        prepend_append_axial_pad_exits(&mut pts, conn.net_id, &pad_extents);
         let layer_name = sig_layers[path[run_start].2].clone();
         if let Some(ch) = OctiChain::from_polyline(
             conn.net_id,
@@ -936,6 +963,7 @@ pub fn run_ocean_routing(
                     for &(gx, gy, _) in &path[run_start..k] {
                         pts.push(f_to_world(gx, gy));
                     }
+                    prepend_append_axial_pad_exits(&mut pts, conn.net_id, &pad_extents);
                     let layer_name = sig_layers[path[run_start].2].clone();
                     if let Some(ch) = OctiChain::from_polyline(
                         conn.net_id,
@@ -968,6 +996,7 @@ pub fn run_ocean_routing(
                 pts.push(f_to_world(gx, gy));
             }
             pts.push(conn.dst_xy);
+            prepend_append_axial_pad_exits(&mut pts, conn.net_id, &pad_extents);
             let layer_name = sig_layers[path[run_start].2].clone();
             if let Some(ch) = OctiChain::from_polyline(
                 conn.net_id,
@@ -1251,25 +1280,6 @@ pub fn run_ocean_routing(
             prune_hard_shorts(&mut chains, &mut sig_vias, &obstacles, &sig_layers, &raw_pad_pts);
             sync_via_obstacles(&mut obstacles, &sig_vias);
         }
-        // Atomic 1-2 blocker ripup & reroute at 0.125mm: strictly reduces unconnected with 0 shorts!
-        let blocker_rescued = atomic_blocker_rescue(
-            &conns,
-            &port_to_raw,
-            &mut chains,
-            &mut sig_vias,
-            &obstacles,
-            pad_obs_len,
-            base_obs_len,
-            board,
-            knobs,
-            &sig_layers,
-            all_layers_mask,
-            &raw_pad_pts,
-        );
-        if blocker_rescued > 0 {
-            sync_via_obstacles(&mut obstacles, &sig_vias);
-            pull_tight_chains(&mut chains, &obstacles, &sig_layers, eff_clr);
-        }
         // Straighten off-grid pad-snap exits along each SMD pad's exact long axis (fixes 0.195mm U8/U5/J7 clearance!).
         align_pad_exits(&mut chains, board, &obstacles, &sig_layers, eff_clr);
         // Final monotonic same-layer clearance polish + 45-deg bump insertion + 2-pass single-layer A* via minimizer!
@@ -1321,6 +1331,34 @@ pub fn run_ocean_routing(
         }
         prune_hard_shorts(&mut chains, &mut sig_vias, &obstacles, &sig_layers, &raw_pad_pts);
         sync_via_obstacles(&mut obstacles, &sig_vias);
+        // Post-prune atomic 1-2 blocker ripup & reroute at 0.125mm: strictly reduces unconnected with 0 shorts!
+        let blocker_rescued = atomic_blocker_rescue(
+            &conns,
+            &port_to_raw,
+            &mut chains,
+            &mut sig_vias,
+            &obstacles,
+            pad_obs_len,
+            base_obs_len,
+            board,
+            knobs,
+            &sig_layers,
+            all_layers_mask,
+            &raw_pad_pts,
+        );
+        if blocker_rescued > 0 {
+            sync_via_obstacles(&mut obstacles, &sig_vias);
+            if shove_iters > 0 {
+                gpu_shove_ms += run_gpu_shove_pass(
+                    &mut chains,
+                    &obstacles,
+                    board,
+                    knobs,
+                    &sig_layers,
+                    180,
+                );
+            }
+        }
     }
 
     // Emit final copper: locked power fanout + ONLY connected axial escape stubs/dogbone vias + 100%-octilinear signal chains + vias.
@@ -3907,7 +3945,7 @@ fn rescue_unconnected_conns(
     f_pitch: f64,
 ) -> usize {
     // Collect per-net terminals + current chain endpoints and find disconnected components via union-find.
-    let mut nodes_by_net: HashMap<u32, Vec<((f64, f64), u32)>> = HashMap::new();
+    let mut nodes_by_net: BTreeMap<u32, Vec<((f64, f64), u32)>> = BTreeMap::new();
     let mut name_by_net: HashMap<u32, String> = HashMap::new();
     let resolve_unrouted_term = |net_id: u32, pt: (f64, f64), mask: u32| -> ((f64, f64), u32) {
         let already_touched = chains.iter().any(|ch| {
@@ -4277,6 +4315,23 @@ fn rescue_unconnected_conns(
             }
             continue;
         }
+        let mut pad_extents: Vec<(u32, f64, f64, f64, f64)> = Vec::new();
+        for fp in &board.footprints {
+            let rad = fp.rot_deg.to_radians();
+            let rc = rad.cos().abs();
+            let rs = rad.sin().abs();
+            for pad in &fp.pads {
+                if pad.thru_hole || pad.net_id != conn.net_id {
+                    continue;
+                }
+                let pw = pad.size_x * rc + pad.size_y * rs;
+                let ph = pad.size_x * rs + pad.size_y * rc;
+                if (ph - pw).abs() > 0.05 {
+                    let (px, py) = fp.pad_world_pos(pad);
+                    pad_extents.push((pad.net_id, px, py, 0.5 * pw, 0.5 * ph));
+                }
+            }
+        }
         let mut run_start = 0usize;
         for k in 1..path.len() {
             if path[k].2 != path[k - 1].2 {
@@ -4287,6 +4342,7 @@ fn rescue_unconnected_conns(
                 for &(gx, gy, _) in &path[run_start..k] {
                     pts.push(to_world(gx, gy));
                 }
+                prepend_append_axial_pad_exits(&mut pts, conn.net_id, &pad_extents);
                 if let Some(ch) = OctiChain::from_polyline(
                     conn.net_id,
                     sig_layers[path[run_start].2].clone(),
@@ -4315,6 +4371,7 @@ fn rescue_unconnected_conns(
             pts.push(to_world(gx, gy));
         }
         pts.push(conn.dst_xy);
+        prepend_append_axial_pad_exits(&mut pts, conn.net_id, &pad_extents);
         if let Some(ch) = OctiChain::from_polyline(
             conn.net_id,
             sig_layers[path[run_start].2].clone(),
@@ -4326,6 +4383,110 @@ fn rescue_unconnected_conns(
         }
     }
     rescued
+}
+
+/// Insert an axial pad-center exit stub past the pad tip (`half_len + 0.22 mm`) whenever a
+/// polyline starts or ends at a rectangular SMD pad, preventing off-grid sideways snaps from
+/// clipping adjacent `0.50 mm`-pitch pads (U5/U8/J7/U1)!
+fn prepend_append_axial_pad_exits(
+    pts: &mut Vec<(f64, f64)>,
+    net_id: u32,
+    pad_extents: &[(u32, f64, f64, f64, f64)],
+) {
+    if pts.len() < 2 || pad_extents.is_empty() {
+        return;
+    }
+    // Start endpoint
+    if let Some(&(_, px, py, hw, hh)) = pad_extents
+        .iter()
+        .find(|&&(nid, px, py, _, _)| nid == net_id && (px - pts[0].0).hypot(py - pts[0].1) < 0.06)
+    {
+        let vert = hh > hw;
+        let exit_dist = (if vert { hh } else { hw }) + 0.20;
+        // Pick the first point beyond `exit_dist` (or the last point) to determine exit direction.
+        let target_idx = pts
+            .iter()
+            .enumerate()
+            .skip(1)
+            .find(|&(_, &p)| (p.0 - px).hypot(p.1 - py) >= exit_dist)
+            .map(|(i, _)| i);
+        if let Some(ti) = target_idx {
+            let t = pts[ti];
+            let sgn = if vert {
+                if (t.1 - py).abs() > 1e-3 { (t.1 - py).signum() } else { 0.0 }
+            } else if (t.0 - px).abs() > 1e-3 {
+                (t.0 - px).signum()
+            } else {
+                0.0
+            };
+            if sgn != 0.0 {
+                let p_tip = if vert {
+                    (px, py + sgn * exit_dist)
+                } else {
+                    (px + sgn * exit_dist, py)
+                };
+                // Only insert if the existing path doesn't already travel cleanly along the pad centerline.
+                let off_axis = if vert {
+                    (pts[1].0 - px).abs() > 0.02
+                } else {
+                    (pts[1].1 - py).abs() > 0.02
+                };
+                if off_axis {
+                    let mut next = Vec::with_capacity(pts.len() + 2);
+                    next.push(pts[0]);
+                    next.push(p_tip);
+                    next.extend_from_slice(&pts[ti..]);
+                    *pts = next;
+                }
+            }
+        }
+    }
+    // End endpoint
+    if pts.len() >= 2 {
+        let last = pts.len() - 1;
+        if let Some(&(_, px, py, hw, hh)) = pad_extents
+            .iter()
+            .find(|&&(nid, px, py, _, _)| nid == net_id && (px - pts[last].0).hypot(py - pts[last].1) < 0.06)
+        {
+            let vert = hh > hw;
+            let exit_dist = (if vert { hh } else { hw }) + 0.20;
+            let target_idx = pts
+                .iter()
+                .enumerate()
+                .rev()
+                .skip(1)
+                .find(|&(_, &p)| (p.0 - px).hypot(p.1 - py) >= exit_dist)
+                .map(|(i, _)| i);
+            if let Some(ti) = target_idx {
+                let t = pts[ti];
+                let sgn = if vert {
+                    if (t.1 - py).abs() > 1e-3 { (t.1 - py).signum() } else { 0.0 }
+                } else if (t.0 - px).abs() > 1e-3 {
+                    (t.0 - px).signum()
+                } else {
+                    0.0
+                };
+                if sgn != 0.0 {
+                    let p_tip = if vert {
+                        (px, py + sgn * exit_dist)
+                    } else {
+                        (px + sgn * exit_dist, py)
+                    };
+                    let off_axis = if vert {
+                        (pts[last - 1].0 - px).abs() > 0.02
+                    } else {
+                        (pts[last - 1].1 - py).abs() > 0.02
+                    };
+                    if off_axis {
+                        let end_pt = pts[last];
+                        pts.truncate(ti + 1);
+                        pts.push(p_tip);
+                        pts.push(end_pt);
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Straighten off-grid `< 0.30 mm` pad-snap segments along each rectangular SMD pad's exact long axis
@@ -4507,7 +4668,7 @@ fn find_unconnected_pairs(
     chains: &[OctiChain],
     sig_vias: &[Via],
 ) -> Vec<(u32, (f64, f64), (f64, f64))> {
-    let mut net_conns: HashMap<u32, Vec<&Pin2Pin>> = HashMap::new();
+    let mut net_conns: BTreeMap<u32, Vec<&Pin2Pin>> = BTreeMap::new();
     for c in conns {
         net_conns.entry(c.net_id).or_default().push(c);
     }
