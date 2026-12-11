@@ -405,8 +405,8 @@ pub fn run_ocean_routing(
     // Separate `hard_blocked` tracks keepouts & board edges that even pad-exit moves cannot cross.
     let mut static_owner = vec![0u32; total_cells];
     let mut hard_blocked = vec![false; total_cells];
-    // Use slightly tighter pad inflation during coarse Stage 2 (Stage 3 GPU shove enforces full clearance).
-    let pad_inflate = 0.5 * knobs.route.trace_width_mm + 0.45 * knobs.route.clearance_mm;
+    // Use near-full pad inflation in Stage 2 so Pad-Track clearance is already ~0.20mm before GPU shove.
+    let pad_inflate = 0.5 * knobs.route.trace_width_mm + 0.85 * knobs.route.clearance_mm;
     for obs in &obstacles {
         let rx = obs.hw as f64 + pad_inflate;
         let ry = obs.hh as f64 + pad_inflate;
@@ -486,9 +486,13 @@ pub fn run_ocean_routing(
             }
         }
     }
+    let via_halo_r2 = {
+        let r = (knobs.route.via_diameter_mm + knobs.route.clearance_mm + 0.05) / pitch;
+        (r * r).ceil() as isize
+    };
     let via_halo_cells = (((knobs.route.via_diameter_mm + knobs.route.clearance_mm + 0.05) / pitch).ceil() as isize).max(2);
 
-    let via_cost_steps = ((knobs.route.via_cost.max(12.0) as f64 / pitch) * 10.0).round() as u32;
+    let via_cost_steps = ((knobs.route.via_cost.max(18.0) as f64 / pitch) * 10.0).round() as u32;
     let num_u = universes.max(1);
 
     let best_universe: UniverseResult = (0..num_u)
@@ -503,6 +507,7 @@ pub fn run_ocean_routing(
                 &hard_blocked,
                 &via_static_owner,
                 via_halo_cells,
+                via_halo_r2,
                 &conns,
                 to_grid,
                 via_cost_steps,
@@ -792,6 +797,7 @@ fn run_single_universe<F>(
     hard_blocked: &[bool],
     via_static_owner: &[u32],
     via_halo_cells: isize,
+    via_halo_r2: isize,
     conns: &[Pin2Pin],
     to_grid: F,
     via_cost_steps: u32,
@@ -893,16 +899,14 @@ where
                     if via_occ_count[v2] == 0 {
                         via_occ_owner[v2] = 0;
                     }
-                    for dy in -1isize..=1 {
-                        for dx in -1isize..=1 {
-                            let hx = vx as isize + dx;
-                            let hy = vy as isize + dy;
-                            if hx >= 0 && hx < nx as isize && hy >= 0 && hy < ny as isize {
-                                let h2 = (hy as usize) * nx + (hx as usize);
-                                via_trace_halo[h2] = via_trace_halo[h2].saturating_sub(1);
-                                if via_trace_halo[h2] == 0 {
-                                    via_trace_owner[h2] = 0;
-                                }
+                    for &(dx, dy) in &[(0isize, 0isize), (1, 0), (-1, 0), (0, 1), (0, -1)] {
+                        let hx = vx as isize + dx;
+                        let hy = vy as isize + dy;
+                        if hx >= 0 && hx < nx as isize && hy >= 0 && hy < ny as isize {
+                            let h2 = (hy as usize) * nx + (hx as usize);
+                            via_trace_halo[h2] = via_trace_halo[h2].saturating_sub(1);
+                            if via_trace_halo[h2] == 0 {
+                                via_trace_owner[h2] = 0;
                             }
                         }
                     }
@@ -1065,35 +1069,35 @@ where
                     let vown = via_static_owner[v2];
                     let mut via_ok = vown == 0 || vown == conn.net_id;
                     if via_ok {
-                        // Check via-to-via halo against ALL already placed signal vias (even same net!).
+                        // Euclidean circle check for via-to-via halo against ALL placed signal vias.
                         let x_lo = (gx as isize - via_halo_cells).max(0) as usize;
                         let x_hi = (gx as isize + via_halo_cells).min(nx as isize - 1) as usize;
                         let y_lo = (gy as isize - via_halo_cells).max(0) as usize;
                         let y_hi = (gy as isize + via_halo_cells).min(ny as isize - 1) as usize;
                         'halo: for hy in y_lo..=y_hi {
+                            let ddy = hy as isize - gy as isize;
                             let hrow = hy * nx;
                             for hx in x_lo..=x_hi {
-                                if via_occ_count[hrow + hx] > 0 {
+                                let ddx = hx as isize - gx as isize;
+                                if ddx * ddx + ddy * ddy <= via_halo_r2 && via_occ_count[hrow + hx] > 0 {
                                     via_ok = false;
                                     break 'halo;
                                 }
                             }
                         }
                     }
-                    // Also check 1-cell neighbor traces on all layers so we don't drop a via beside a foreign trace!
+                    // Also check 5-cell orthogonal cross for foreign traces on all layers!
                     if via_ok && hard_planar {
                         'vtrace: for nl in 0..nlayers {
                             let lbase = nl * n2d;
-                            for dy in -1isize..=1 {
-                                for dx in -1isize..=1 {
-                                    let hx = gx as isize + dx;
-                                    let hy = gy as isize + dy;
-                                    if hx >= 0 && hx < nx as isize && hy >= 0 && hy < ny as isize {
-                                        let idx = lbase + (hy as usize) * nx + (hx as usize);
-                                        if occ_count[idx] > 0 && occ_owner[idx] != conn.net_id {
-                                            via_ok = false;
-                                            break 'vtrace;
-                                        }
+                            for &(dx, dy) in &[(0isize, 0isize), (1, 0), (-1, 0), (0, 1), (0, -1)] {
+                                let hx = gx as isize + dx;
+                                let hy = gy as isize + dy;
+                                if hx >= 0 && hx < nx as isize && hy >= 0 && hy < ny as isize {
+                                    let idx = lbase + (hy as usize) * nx + (hx as usize);
+                                    if occ_count[idx] > 0 && occ_owner[idx] != conn.net_id {
+                                        via_ok = false;
+                                        break 'vtrace;
                                     }
                                 }
                             }
@@ -1153,16 +1157,14 @@ where
                         if via_occ_count[v2] == 1 {
                             via_occ_owner[v2] = conn.net_id;
                         }
-                        for dy in -1isize..=1 {
-                            for dx in -1isize..=1 {
-                                let hx = vx as isize + dx;
-                                let hy = vy as isize + dy;
-                                if hx >= 0 && hx < nx as isize && hy >= 0 && hy < ny as isize {
-                                    let h2 = (hy as usize) * nx + (hx as usize);
-                                    via_trace_halo[h2] = via_trace_halo[h2].saturating_add(1);
-                                    if via_trace_halo[h2] == 1 {
-                                        via_trace_owner[h2] = conn.net_id;
-                                    }
+                        for &(dx, dy) in &[(0isize, 0isize), (1, 0), (-1, 0), (0, 1), (0, -1)] {
+                            let hx = vx as isize + dx;
+                            let hy = vy as isize + dy;
+                            if hx >= 0 && hx < nx as isize && hy >= 0 && hy < ny as isize {
+                                let h2 = (hy as usize) * nx + (hx as usize);
+                                via_trace_halo[h2] = via_trace_halo[h2].saturating_add(1);
+                                if via_trace_halo[h2] == 1 {
+                                    via_trace_owner[h2] = conn.net_id;
                                 }
                             }
                         }
