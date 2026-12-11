@@ -1,0 +1,927 @@
+//! Ocean-boiling GPU-native octilinear PCB router:
+//!   Stage 1: Deterministic power/GND plane stitching (`fanout.rs`) locked as obstacles.
+//!   Stage 2: Parallel-universe coarse 8-direction planar PathFinder (high via cost,
+//!            diagonal-crossing prevention, diverse net orderings & layer biases).
+//!   Stage 3: Exact `OctiChain` embedding + dynamic 45° bump insertion +
+//!            CUDA Simultaneous 45° Offset Push-and-Shove (`run_gpu_octi_shove`).
+
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::time::Instant;
+
+use pcbmaxxin_core::{Board, Knobs, TrackSegment, Via};
+use pcbmaxxin_gpu::{GpuOctiShoveProblem, run_gpu_octi_shove};
+use rayon::prelude::*;
+use serde::Serialize;
+
+use crate::fanout::run_template_fanout;
+use crate::octilinear::{OctiChain, all_octilinear};
+
+#[derive(Debug, Clone, Serialize)]
+pub struct OceanSummary {
+    pub universes: usize,
+    pub best_universe: usize,
+    pub coarse_pitch_mm: f64,
+    pub routed_connections: usize,
+    pub failed_connections: usize,
+    pub signal_vias: usize,
+    pub power_vias: usize,
+    pub total_segments: usize,
+    pub bumps_inserted: usize,
+    pub all_octilinear: bool,
+    pub stage2_ms: f64,
+    pub gpu_shove_ms: f64,
+    pub total_ms: f64,
+}
+
+#[derive(Clone, Copy)]
+struct StaticObs {
+    x: f32,
+    y: f32,
+    hw: f32,
+    hh: f32,
+    layer_mask: u32,
+    net_id: u32,
+}
+
+#[derive(Clone)]
+struct Pin2Pin {
+    net_id: u32,
+    net_name: String,
+    src_xy: (f64, f64),
+    dst_xy: (f64, f64),
+    src_layers: u32,
+    dst_layers: u32,
+    hpwl: f64,
+}
+
+#[derive(Clone)]
+struct UniverseResult {
+    universe_id: usize,
+    paths: Vec<Vec<(usize, usize, usize)>>,
+    unrouted: usize,
+    congested: usize,
+    vias: usize,
+    length_steps: usize,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct HeapItem {
+    f: u32,
+    g: u32,
+    idx: u32,
+}
+
+impl Ord for HeapItem {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other.f.cmp(&self.f).then_with(|| other.g.cmp(&self.g))
+    }
+}
+
+impl PartialOrd for HeapItem {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Run the full Ocean GPU octilinear routing pipeline on `board`.
+pub fn run_ocean_routing(
+    board: &mut Board,
+    knobs: &Knobs,
+    universes: usize,
+    coarse_pitch_mm: f64,
+    shove_iters: u32,
+) -> OceanSummary {
+    let t_total = Instant::now();
+
+    // Stage 1: Strip existing routes and place deterministic 0-DRC power stitching vias.
+    board.strip_routes();
+    let fan = run_template_fanout(board, knobs);
+    let plane_nets: HashSet<u32> = board
+        .zone_layers_by_net
+        .keys()
+        .copied()
+        .filter(|&id| id != 0)
+        .collect();
+    let locked_vias: Vec<Via> = fan.vias;
+    let locked_segs: Vec<TrackSegment> = fan
+        .segments
+        .into_iter()
+        .take(fan.summary.power_stubs)
+        .collect();
+    let power_vias = locked_vias.len();
+
+    // Determine signal routing layers (exclude dedicated internal power/GND planes).
+    let plane_layers: HashSet<String> = board
+        .zone_layers_by_net
+        .values()
+        .flatten()
+        .filter(|l| l.as_str() != "F.Cu" && l.as_str() != "B.Cu")
+        .cloned()
+        .collect();
+    let mut sig_layers: Vec<String> = board
+        .copper_layers
+        .iter()
+        .filter(|l| !plane_layers.contains(&l.name))
+        .map(|l| l.name.clone())
+        .collect();
+    if sig_layers.is_empty() {
+        sig_layers = vec!["F.Cu".into(), "B.Cu".into()];
+    }
+    let nlayers = sig_layers.len().min(8);
+    let layer_idx_of = |name: &str| -> Option<usize> {
+        sig_layers.iter().take(nlayers).position(|l| l == name)
+    };
+    let all_layers_mask: u32 = (1u32 << nlayers) - 1;
+
+    // Build static obstacle list (pads, drills, keepouts, locked power vias/stubs).
+    let mut obstacles: Vec<StaticObs> = Vec::new();
+    for fp in &board.footprints {
+        let rad = fp.rot_deg.to_radians();
+        let rc = rad.cos().abs();
+        let rs = rad.sin().abs();
+        let smd_mask = 1u32
+            << if fp.side == pcbmaxxin_core::Side::Front {
+                0
+            } else {
+                nlayers - 1
+            };
+        for pad in &fp.pads {
+            let (px, py) = fp.pad_world_pos(pad);
+            let pw = pad.size_x * rc + pad.size_y * rs;
+            let ph = pad.size_x * rs + pad.size_y * rc;
+            let mask = if pad.thru_hole { all_layers_mask } else { smd_mask };
+            obstacles.push(StaticObs {
+                x: px as f32,
+                y: py as f32,
+                hw: (0.5 * pw) as f32,
+                hh: (0.5 * ph) as f32,
+                layer_mask: mask,
+                net_id: pad.net_id,
+            });
+        }
+    }
+    for ko in &board.keepouts {
+        if !ko.no_tracks {
+            continue;
+        }
+        let mut mask = 0u32;
+        if ko.layers.is_empty() {
+            mask = all_layers_mask;
+        } else {
+            for l in &ko.layers {
+                if l == "*.Cu" {
+                    mask = all_layers_mask;
+                } else if let Some(li) = layer_idx_of(l) {
+                    mask |= 1u32 << li;
+                }
+            }
+        }
+        if mask != 0 {
+            obstacles.push(StaticObs {
+                x: (0.5 * (ko.rect.x0 + ko.rect.x1)) as f32,
+                y: (0.5 * (ko.rect.y0 + ko.rect.y1)) as f32,
+                hw: (0.5 * (ko.rect.x1 - ko.rect.x0)) as f32,
+                hh: (0.5 * (ko.rect.y1 - ko.rect.y0)) as f32,
+                layer_mask: mask,
+                net_id: 0,
+            });
+        }
+    }
+    for v in &locked_vias {
+        obstacles.push(StaticObs {
+            x: v.x as f32,
+            y: v.y as f32,
+            hw: (0.5 * v.size) as f32,
+            hh: (0.5 * v.size) as f32,
+            layer_mask: all_layers_mask,
+            net_id: v.net_id,
+        });
+    }
+
+    // Build MST pin-to-pin connections for all non-plane, non-ignored signal nets.
+    let ignore_upper: HashSet<String> = knobs
+        .route
+        .ignore_nets
+        .iter()
+        .map(|s| s.to_uppercase())
+        .collect();
+    let mut pads_by_net: HashMap<u32, Vec<((f64, f64), u32)>> = HashMap::new();
+    for fp in &board.footprints {
+        let smd_mask = 1u32
+            << if fp.side == pcbmaxxin_core::Side::Front {
+                0
+            } else {
+                nlayers - 1
+            };
+        for pad in &fp.pads {
+            if pad.net_id == 0 || plane_nets.contains(&pad.net_id) {
+                continue;
+            }
+            if let Some(name) = board.net_name_by_id.get(&pad.net_id) {
+                let up = name.to_uppercase();
+                if ignore_upper.contains(&up) || up == "GND" || up.ends_with("/GND") {
+                    continue;
+                }
+            }
+            let pos = fp.pad_world_pos(pad);
+            let mask = if pad.thru_hole { all_layers_mask } else { smd_mask };
+            pads_by_net.entry(pad.net_id).or_default().push((pos, mask));
+        }
+    }
+
+    let mut conns: Vec<Pin2Pin> = Vec::new();
+    for (net_id, pins) in &pads_by_net {
+        if pins.len() < 2 {
+            continue;
+        }
+        let net_name = board
+            .net_name_by_id
+            .get(net_id)
+            .cloned()
+            .unwrap_or_default();
+        // Prim's MST over pads of this net.
+        let mut in_tree = vec![false; pins.len()];
+        in_tree[0] = true;
+        for _ in 1..pins.len() {
+            let mut best = (f64::INFINITY, 0usize, 0usize);
+            for (u, &in_u) in in_tree.iter().enumerate() {
+                if !in_u {
+                    continue;
+                }
+                for (v, &in_v) in in_tree.iter().enumerate() {
+                    if in_v {
+                        continue;
+                    }
+                    let d = (pins[u].0.0 - pins[v].0.0).hypot(pins[u].0.1 - pins[v].0.1);
+                    if d < best.0 {
+                        best = (d, u, v);
+                    }
+                }
+            }
+            if best.0.is_finite() {
+                in_tree[best.2] = true;
+                if best.0 > 0.05 {
+                    conns.push(Pin2Pin {
+                        net_id: *net_id,
+                        net_name: net_name.clone(),
+                        src_xy: pins[best.1].0,
+                        dst_xy: pins[best.2].0,
+                        src_layers: pins[best.1].1,
+                        dst_layers: pins[best.2].1,
+                        hpwl: best.0,
+                    });
+                }
+            }
+        }
+    }
+
+    // Stage 2: Parallel-Universe Coarse 8-Direction Planar PathFinder.
+    let t_s2 = Instant::now();
+    let pitch = coarse_pitch_mm.clamp(0.20, 0.80);
+    let x0 = board.outline.x0;
+    let y0 = board.outline.y0;
+    let nx = ((board.outline.width() / pitch).ceil() as usize).max(4);
+    let ny = ((board.outline.height() / pitch).ceil() as usize).max(4);
+    let n2d = nx * ny;
+    let total_cells = n2d * nlayers;
+
+    let to_grid = |xy: (f64, f64)| -> (usize, usize) {
+        let gx = (((xy.0 - x0) / pitch).round() as isize).clamp(0, (nx - 1) as isize) as usize;
+        let gy = (((xy.1 - y0) / pitch).round() as isize).clamp(0, (ny - 1) as isize) as usize;
+        (gx, gy)
+    };
+    let to_world = |gx: usize, gy: usize| -> (f64, f64) {
+        (x0 + gx as f64 * pitch, y0 + gy as f64 * pitch)
+    };
+
+    // Static obstacle owner grid: 0 = open, u32::MAX = keepout/multi-net blocked, net_id = owned by that net.
+    let mut static_owner = vec![0u32; total_cells];
+    let pad_inflate = 0.5 * knobs.route.trace_width_mm + knobs.route.clearance_mm;
+    for obs in &obstacles {
+        let rx = obs.hw as f64 + pad_inflate;
+        let ry = obs.hh as f64 + pad_inflate;
+        let gx0 = (((obs.x as f64 - rx - x0) / pitch).floor() as isize).clamp(0, (nx - 1) as isize) as usize;
+        let gx1 = (((obs.x as f64 + rx - x0) / pitch).ceil() as isize).clamp(0, (nx - 1) as isize) as usize;
+        let gy0 = (((obs.y as f64 - ry - y0) / pitch).floor() as isize).clamp(0, (ny - 1) as isize) as usize;
+        let gy1 = (((obs.y as f64 + ry - y0) / pitch).ceil() as isize).clamp(0, (ny - 1) as isize) as usize;
+        for l in 0..nlayers {
+            if (obs.layer_mask & (1u32 << l)) == 0 {
+                continue;
+            }
+            let base = l * n2d;
+            for gy in gy0..=gy1 {
+                let row = base + gy * nx;
+                for gx in gx0..=gx1 {
+                    let cur = static_owner[row + gx];
+                    let next = if obs.net_id == 0 {
+                        u32::MAX
+                    } else if cur == 0 || cur == obs.net_id {
+                        obs.net_id
+                    } else {
+                        u32::MAX
+                    };
+                    static_owner[row + gx] = next;
+                }
+            }
+        }
+    }
+    // Block board edge border cells (`0.4 mm` edge clearance).
+    let edge_cells = ((0.4 / pitch).floor() as usize).max(1);
+    for l in 0..nlayers {
+        let base = l * n2d;
+        for gy in 0..ny {
+            for gx in 0..nx {
+                if gx < edge_cells || gx + edge_cells >= nx || gy < edge_cells || gy + edge_cells >= ny {
+                    static_owner[base + gy * nx + gx] = u32::MAX;
+                }
+            }
+        }
+    }
+
+    let via_cost_steps = ((knobs.route.via_cost.max(10.0) as f64 / pitch) * 10.0).round() as u32;
+    let num_u = universes.max(1);
+
+    let best_universe: UniverseResult = (0..num_u)
+        .into_par_iter()
+        .map(|u_id| {
+            run_single_universe(
+                u_id,
+                nx,
+                ny,
+                nlayers,
+                &static_owner,
+                &conns,
+                to_grid,
+                via_cost_steps,
+            )
+        })
+        .min_by_key(|r| (r.unrouted, r.congested, r.vias, r.length_steps))
+        .unwrap();
+
+    let stage2_ms = t_s2.elapsed().as_secs_f64() * 1000.0;
+
+    // Stage 3: Extract single-layer OctiChains + signal vias, insert 45° bumps, run GPU shove!
+    let mut chains: Vec<OctiChain> = Vec::new();
+    let mut sig_vias: Vec<Via> = Vec::new();
+    let mut seen_vias: HashSet<(u32, i32, i32)> = HashSet::new();
+
+    for (ci, path) in best_universe.paths.iter().enumerate() {
+        if path.len() < 2 {
+            continue;
+        }
+        let conn = &conns[ci];
+        // Split path at layer transitions (vias).
+        let mut run_start = 0usize;
+        for k in 1..path.len() {
+            if path[k].2 != path[k - 1].2 {
+                // Emit chain for `run_start..=k-1` on layer `path[run_start].2`.
+                let mut pts = Vec::with_capacity(k - run_start + 2);
+                if run_start == 0 {
+                    pts.push(conn.src_xy);
+                }
+                for &(gx, gy, _) in &path[run_start..k] {
+                    pts.push(to_world(gx, gy));
+                }
+                let layer_name = sig_layers[path[run_start].2].clone();
+                if let Some(ch) = OctiChain::from_polyline(
+                    conn.net_id,
+                    layer_name,
+                    knobs.route.trace_width_mm,
+                    &pts,
+                    0.35,
+                ) {
+                    chains.push(ch);
+                }
+                // Place signal via at `path[k - 1]`.
+                let (vx, vy) = to_world(path[k - 1].0, path[k - 1].1);
+                let vkey = (conn.net_id, (vx * 100.0).round() as i32, (vy * 100.0).round() as i32);
+                if seen_vias.insert(vkey) {
+                    sig_vias.push(Via {
+                        x: vx,
+                        y: vy,
+                        size: knobs.route.via_diameter_mm,
+                        drill: knobs.route.via_drill_mm,
+                        net_id: conn.net_id,
+                    });
+                }
+                run_start = k;
+            }
+        }
+        // Final layer run ending at exact `conn.dst_xy`.
+        let mut pts = Vec::with_capacity(path.len() - run_start + 2);
+        if run_start == 0 {
+            pts.push(conn.src_xy);
+        }
+        for &(gx, gy, _) in &path[run_start..] {
+            pts.push(to_world(gx, gy));
+        }
+        pts.push(conn.dst_xy);
+        let layer_name = sig_layers[path[run_start].2].clone();
+        if let Some(ch) = OctiChain::from_polyline(
+            conn.net_id,
+            layer_name,
+            knobs.route.trace_width_mm,
+            &pts,
+            0.35,
+        ) {
+            chains.push(ch);
+        }
+    }
+
+    // Add signal vias to static obstacle list so traces shove cleanly around them.
+    for v in &sig_vias {
+        obstacles.push(StaticObs {
+            x: v.x as f32,
+            y: v.y as f32,
+            hw: (0.5 * v.size) as f32,
+            hh: (0.5 * v.size) as f32,
+            layer_mask: all_layers_mask,
+            net_id: v.net_id,
+        });
+    }
+
+    // Dynamic 45° bump insertion: whenever an interior or long segment passes over a
+    // foreign static obstacle, insert a 45° bump so the GPU shover can hug around it!
+    let mut bumps_inserted = 0usize;
+    let clr_req = 0.5 * knobs.route.trace_width_mm + knobs.route.clearance_mm;
+    for chain in &mut chains {
+        let Some(li) = layer_idx_of(&chain.layer) else {
+            continue;
+        };
+        let lbit = 1u32 << li;
+        let mut s_idx = 0usize;
+        let mut chain_bumps = 0usize;
+        while s_idx < chain.segs.len() && chain_bumps < 4 {
+            let verts = chain.vertices();
+            let a = verts[s_idx];
+            let b = verts[s_idx + 1];
+            let seg_len = (b.0 - a.0).hypot(b.1 - a.1);
+            if seg_len < 1.2 {
+                s_idx += 1;
+                continue;
+            }
+            let min_x = a.0.min(b.0);
+            let max_x = a.0.max(b.0);
+            let min_y = a.1.min(b.1);
+            let max_y = a.1.max(b.1);
+            let mut hit_obs: Option<((f64, f64), f64, f64)> = None;
+            for obs in &obstacles {
+                if (obs.layer_mask & lbit) == 0 || obs.net_id == chain.net_id {
+                    continue;
+                }
+                let ox = obs.x as f64;
+                let oy = obs.y as f64;
+                let r = obs.hw.max(obs.hh) as f64 + clr_req;
+                if ox + r < min_x || ox - r > max_x || oy + r < min_y || oy - r > max_y {
+                    continue;
+                }
+                // Point-to-segment distance.
+                let vx = b.0 - a.0;
+                let vy = b.1 - a.1;
+                let u = (((ox - a.0) * vx + (oy - a.1) * vy) / (seg_len * seg_len)).clamp(0.0, 1.0);
+                if u < 0.12 || u > 0.88 {
+                    continue;
+                }
+                let cx = a.0 + u * vx;
+                let cy = a.1 + u * vy;
+                let dist = (ox - cx).hypot(oy - cy);
+                if dist < r {
+                    let (nx, ny) = chain.segs[s_idx].heading.normal();
+                    let side = if (cx - ox) * nx + (cy - oy) * ny >= 0.0 {
+                        1.0
+                    } else {
+                        -1.0
+                    };
+                    hit_obs = Some(((ox, oy), r.clamp(0.25, 0.7), side));
+                    break;
+                }
+            }
+            if let Some((center, span, side)) = hit_obs
+                && chain.insert_45_bump(s_idx, center, span, side).is_some()
+            {
+                bumps_inserted += 1;
+                chain_bumps += 1;
+                s_idx += 4;
+                continue;
+            }
+            s_idx += 1;
+        }
+    }
+
+    // Run GPU Simultaneous 45° Offset Push-and-Shove!
+    let mut gpu_shove_ms = 0.0;
+    if shove_iters > 0 && !chains.is_empty() {
+        let mut prob = GpuOctiShoveProblem {
+            x0: board.outline.x0 as f32,
+            y0: board.outline.y0 as f32,
+            x1: board.outline.x1 as f32,
+            y1: board.outline.y1 as f32,
+            chain_seg_start: Vec::with_capacity(chains.len()),
+            chain_seg_count: Vec::with_capacity(chains.len()),
+            chain_sx: Vec::with_capacity(chains.len()),
+            chain_sy: Vec::with_capacity(chains.len()),
+            chain_ex: Vec::with_capacity(chains.len()),
+            chain_ey: Vec::with_capacity(chains.len()),
+            seg_chain: Vec::new(),
+            seg_heading: Vec::new(),
+            seg_sign: Vec::new(),
+            seg_pinned: Vec::new(),
+            seg_layer: Vec::new(),
+            seg_net: Vec::new(),
+            seg_width: Vec::new(),
+            seg_offset: Vec::new(),
+            obs_x: obstacles.iter().map(|o| o.x).collect(),
+            obs_y: obstacles.iter().map(|o| o.y).collect(),
+            obs_hw: obstacles.iter().map(|o| o.hw).collect(),
+            obs_hh: obstacles.iter().map(|o| o.hh).collect(),
+            obs_layer_mask: obstacles.iter().map(|o| o.layer_mask).collect(),
+            obs_net: obstacles.iter().map(|o| o.net_id).collect(),
+            clearance: knobs.route.clearance_mm as f32,
+            edge_clearance: 0.45,
+            iterations: shove_iters,
+        };
+
+        for (ci, ch) in chains.iter().enumerate() {
+            let li = layer_idx_of(&ch.layer).unwrap_or(0) as u32;
+            prob.chain_seg_start.push(prob.seg_offset.len() as u32);
+            prob.chain_seg_count.push(ch.segs.len() as u32);
+            prob.chain_sx.push(ch.start.0 as f32);
+            prob.chain_sy.push(ch.start.1 as f32);
+            prob.chain_ex.push(ch.end.0 as f32);
+            prob.chain_ey.push(ch.end.1 as f32);
+            for s in &ch.segs {
+                prob.seg_chain.push(ci as u32);
+                prob.seg_heading.push(s.heading as u32);
+                prob.seg_sign.push(s.sign as i32);
+                prob.seg_pinned.push(u32::from(s.pinned));
+                prob.seg_layer.push(li);
+                prob.seg_net.push(ch.net_id);
+                prob.seg_width.push(ch.width as f32);
+                prob.seg_offset.push(s.offset as f32);
+            }
+        }
+
+        if let Ok(res) = run_gpu_octi_shove(&prob) {
+            gpu_shove_ms = res.kernel_ms;
+            let mut cursor = 0usize;
+            for ch in &mut chains {
+                for s in &mut ch.segs {
+                    if !s.pinned {
+                        s.offset = res.seg_offset[cursor] as f64;
+                    }
+                    cursor += 1;
+                }
+                ch.cleanup();
+            }
+        }
+    }
+
+    // Emit final copper: locked power fanout + 100%-octilinear signal chains + vias.
+    let mut final_segs = locked_segs;
+    let mut sig_segs = Vec::new();
+    for ch in &chains {
+        sig_segs.extend(ch.to_track_segments());
+    }
+    let octi_ok = all_octilinear(&sig_segs, 0.05);
+    final_segs.extend(sig_segs);
+
+    let mut final_vias = locked_vias;
+    let signal_vias = sig_vias.len();
+    final_vias.extend(sig_vias);
+
+    let total_segments = final_segs.len();
+    board.segments = final_segs;
+    board.vias = final_vias;
+
+    let routed_connections = best_universe
+        .paths
+        .iter()
+        .filter(|p| p.len() >= 2)
+        .count();
+    let failed_connections = conns.len().saturating_sub(routed_connections);
+
+    OceanSummary {
+        universes: num_u,
+        best_universe: best_universe.universe_id,
+        coarse_pitch_mm: pitch,
+        routed_connections,
+        failed_connections,
+        signal_vias,
+        power_vias,
+        total_segments,
+        bumps_inserted,
+        all_octilinear: octi_ok,
+        stage2_ms,
+        gpu_shove_ms,
+        total_ms: t_total.elapsed().as_secs_f64() * 1000.0,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_single_universe<F>(
+    universe_id: usize,
+    nx: usize,
+    ny: usize,
+    nlayers: usize,
+    static_owner: &[u32],
+    conns: &[Pin2Pin],
+    to_grid: F,
+    via_cost_steps: u32,
+) -> UniverseResult
+where
+    F: Fn((f64, f64)) -> (usize, usize),
+{
+    let n2d = nx * ny;
+    let total = n2d * nlayers;
+    let mut order: Vec<usize> = (0..conns.len()).collect();
+    match universe_id % 4 {
+        0 => order.sort_by(|&a, &b| conns[a].hpwl.total_cmp(&conns[b].hpwl)),
+        1 => order.sort_by(|&a, &b| conns[b].hpwl.total_cmp(&conns[a].hpwl)),
+        2 => order.sort_by(|&a, &b| {
+            conns[a]
+                .net_name
+                .cmp(&conns[b].net_name)
+                .then_with(|| conns[a].hpwl.total_cmp(&conns[b].hpwl))
+        }),
+        _ => {
+            // Deterministic LCG shuffle per universe.
+            let mut rng = (universe_id as u64 + 1).wrapping_mul(6364136223846793005);
+            for i in (1..order.len()).rev() {
+                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let j = ((rng >> 33) as usize) % (i + 1);
+                order.swap(i, j);
+            }
+        }
+    }
+
+    // Layer directional bias varies per universe: 0 = H/V, 1 = V/H, 2 = isotropic.
+    let hv_mode = universe_id % 3;
+
+    // Occupancy: count of distinct nets using each cell + owner net (for same-net sharing).
+    let mut occ_count = vec![0u16; total];
+    let mut occ_owner = vec![0u32; total];
+    let mut hist = vec![0u32; total];
+    let mut paths: Vec<Vec<(usize, usize, usize)>> = vec![Vec::new(); conns.len()];
+
+    // Scratch buffers for A* (epoch-stamped to avoid clearing every net!).
+    let mut g_score = vec![u32::MAX; total];
+    let mut parent = vec![u32::MAX; total];
+    let mut stamp = vec![0u32; total];
+    let mut epoch = 0u32;
+    let mut heap: BinaryHeap<HeapItem> = BinaryHeap::with_capacity(4096);
+
+    const DIRS: [(isize, isize, u32); 8] = [
+        (1, 0, 10),
+        (-1, 0, 10),
+        (0, 1, 10),
+        (0, -1, 10),
+        (1, 1, 14),
+        (1, -1, 14),
+        (-1, 1, 14),
+        (-1, -1, 14),
+    ];
+
+    let passes = 12usize;
+    for pass in 0..passes {
+        let present_pen = 35u32 + (pass as u32) * 30;
+        let mut any_congested = false;
+
+        for &ci in &order {
+            let conn = &conns[ci];
+            // On pass > 0, only rip-up & reroute nets that are unrouted or hit a congested cell.
+            if pass > 0 && !paths[ci].is_empty() {
+                let congested = paths[ci]
+                    .iter()
+                    .any(|&(gx, gy, l)| occ_count[l * n2d + gy * nx + gx] > 1);
+                if !congested {
+                    continue;
+                }
+            }
+            // Rip up old path.
+            for &(gx, gy, l) in &paths[ci] {
+                let idx = l * n2d + gy * nx + gx;
+                occ_count[idx] = occ_count[idx].saturating_sub(1);
+                if occ_count[idx] == 0 {
+                    occ_owner[idx] = 0;
+                }
+            }
+            paths[ci].clear();
+
+            let (sx, sy) = to_grid(conn.src_xy);
+            let (tx, ty) = to_grid(conn.dst_xy);
+
+            epoch = epoch.wrapping_add(1);
+            if epoch == 0 {
+                stamp.fill(0);
+                epoch = 1;
+            }
+            heap.clear();
+
+            for l in 0..nlayers {
+                if (conn.src_layers & (1u32 << l)) != 0 {
+                    let sidx = l * n2d + sy * nx + sx;
+                    stamp[sidx] = epoch;
+                    g_score[sidx] = 0;
+                    parent[sidx] = u32::MAX;
+                    let h = octile_h(sx, sy, tx, ty);
+                    heap.push(HeapItem {
+                        f: h,
+                        g: 0,
+                        idx: sidx as u32,
+                    });
+                }
+            }
+
+            let mut found: Option<usize> = None;
+            let mut expansions = 0usize;
+            while let Some(cur) = heap.pop() {
+                let u = cur.idx as usize;
+                if cur.g > g_score[u] {
+                    continue;
+                }
+                let l = u / n2d;
+                let rem = u - l * n2d;
+                let gy = rem / nx;
+                let gx = rem - gy * nx;
+
+                if gx == tx && gy == ty && (conn.dst_layers & (1u32 << l)) != 0 {
+                    found = Some(u);
+                    break;
+                }
+                expansions += 1;
+                if expansions > 40_000 {
+                    break;
+                }
+
+                // 8-direction planar moves.
+                for &(dx, dy, base_step) in &DIRS {
+                    let ngx = gx as isize + dx;
+                    let ngy = gy as isize + dy;
+                    if ngx < 0 || ngx >= nx as isize || ngy < 0 || ngy >= ny as isize {
+                        continue;
+                    }
+                    let ngx = ngx as usize;
+                    let ngy = ngy as usize;
+                    let v = l * n2d + ngy * nx + ngx;
+
+                    let is_dst = ngx == tx && ngy == ty;
+                    let owner = static_owner[v];
+                    if !is_dst && owner != 0 && owner != conn.net_id {
+                        continue;
+                    }
+
+                    // Prevent 45° diagonal crossing over another net's orthogonal/diagonal edge!
+                    let mut diag_pen = 0u32;
+                    if dx != 0 && dy != 0 {
+                        let c1 = l * n2d + gy * nx + ngx;
+                        let c2 = l * n2d + ngy * nx + gx;
+                        if occ_count[c1] > 0
+                            && occ_count[c2] > 0
+                            && occ_owner[c1] == occ_owner[c2]
+                            && occ_owner[c1] != conn.net_id
+                        {
+                            diag_pen = present_pen * 3;
+                        }
+                    }
+
+                    // Preferred layer direction bias.
+                    let step = match hv_mode {
+                        0 => {
+                            if (l % 2 == 0 && dy == 0) || (l % 2 == 1 && dx == 0) {
+                                base_step.saturating_sub(1)
+                            } else {
+                                base_step + 1
+                            }
+                        }
+                        1 => {
+                            if (l % 2 == 0 && dx == 0) || (l % 2 == 1 && dy == 0) {
+                                base_step.saturating_sub(1)
+                            } else {
+                                base_step + 1
+                            }
+                        }
+                        _ => base_step,
+                    };
+
+                    let mut cong = hist[v] + diag_pen;
+                    if occ_count[v] > 0 && occ_owner[v] != conn.net_id {
+                        cong += present_pen * (occ_count[v] as u32);
+                    }
+                    let ng = cur.g.saturating_add(step).saturating_add(cong);
+                    if stamp[v] != epoch || ng < g_score[v] {
+                        stamp[v] = epoch;
+                        g_score[v] = ng;
+                        parent[v] = u as u32;
+                        let h = octile_h(ngx, ngy, tx, ty);
+                        heap.push(HeapItem {
+                            f: ng.saturating_add(h),
+                            g: ng,
+                            idx: v as u32,
+                        });
+                    }
+                }
+
+                // Via layer transition (high unclamped via cost!).
+                if nlayers > 1 {
+                    // Vias cannot be placed on top of a foreign static obstacle on any layer.
+                    let via_ok = (0..nlayers).all(|nl| {
+                        let nv = nl * n2d + gy * nx + gx;
+                        let own = static_owner[nv];
+                        own == 0 || own == conn.net_id
+                    });
+                    if via_ok {
+                        for nl in 0..nlayers {
+                            if nl == l {
+                                continue;
+                            }
+                            let v = nl * n2d + gy * nx + gx;
+                            let mut cong = hist[v];
+                            if occ_count[v] > 0 && occ_owner[v] != conn.net_id {
+                                cong += present_pen * (occ_count[v] as u32);
+                            }
+                            let ng = cur.g.saturating_add(via_cost_steps).saturating_add(cong);
+                            if stamp[v] != epoch || ng < g_score[v] {
+                                stamp[v] = epoch;
+                                g_score[v] = ng;
+                                parent[v] = u as u32;
+                                let h = octile_h(gx, gy, tx, ty);
+                                heap.push(HeapItem {
+                                    f: ng.saturating_add(h),
+                                    g: ng,
+                                    idx: v as u32,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some(goal) = found {
+                let mut rev = Vec::new();
+                let mut cur = goal;
+                while cur != u32::MAX as usize {
+                    let l = cur / n2d;
+                    let rem = cur - l * n2d;
+                    let gy = rem / nx;
+                    let gx = rem - gy * nx;
+                    rev.push((gx, gy, l));
+                    let p = parent[cur];
+                    if p == u32::MAX {
+                        break;
+                    }
+                    cur = p as usize;
+                }
+                rev.reverse();
+                for &(gx, gy, l) in &rev {
+                    let idx = l * n2d + gy * nx + gx;
+                    occ_count[idx] = occ_count[idx].saturating_add(1);
+                    if occ_count[idx] == 1 {
+                        occ_owner[idx] = conn.net_id;
+                    } else {
+                        any_congested = true;
+                    }
+                }
+                paths[ci] = rev;
+            }
+        }
+
+        // Update history cost on congested cells.
+        let mut congested_cells = 0usize;
+        for idx in 0..total {
+            if occ_count[idx] > 1 {
+                hist[idx] = hist[idx].saturating_add(20 * (occ_count[idx] as u32 - 1));
+                congested_cells += 1;
+            }
+        }
+        if !any_congested && congested_cells == 0 {
+            break;
+        }
+    }
+
+    let unrouted = paths.iter().filter(|p| p.len() < 2).count();
+    let congested = occ_count.iter().filter(|&&c| c > 1).count();
+    let vias: usize = paths
+        .iter()
+        .map(|p| p.windows(2).filter(|w| w[0].2 != w[1].2).count())
+        .sum();
+    let length_steps: usize = paths.iter().map(|p| p.len()).sum();
+
+    UniverseResult {
+        universe_id,
+        paths,
+        unrouted,
+        congested,
+        vias,
+        length_steps,
+    }
+}
+
+#[inline]
+fn octile_h(gx: usize, gy: usize, tx: usize, ty: usize) -> u32 {
+    let dx = gx.abs_diff(tx) as u32;
+    let dy = gy.abs_diff(ty) as u32;
+    let dmin = dx.min(dy);
+    let dmax = dx.max(dy);
+    14 * dmin + 10 * (dmax - dmin)
+}

@@ -5,9 +5,10 @@ use clap::{Parser, Subcommand};
 use pcbmaxxin_core::{Board, Knobs, LayoutMetrics, evaluate_board, render_board_png};
 use pcbmaxxin_gpu::gpu_available;
 use pcbmaxxin_pnr::{
-    DrcReport, PlaceSummary, RelaxSummary, RouteSummary, export_specctra_dsn, import_specctra_ses,
-    run_delaunay_routing, run_freerouting_cli, run_kicad_drc, run_placement, run_routing,
-    run_template_fanout, run_trace_relaxation, run_viahop_inprocess,
+    DrcReport, OceanSummary, PlaceSummary, RelaxSummary, RouteSummary, export_specctra_dsn,
+    import_specctra_ses, run_delaunay_routing, run_freerouting_cli, run_kicad_drc,
+    run_ocean_routing, run_placement, run_routing, run_template_fanout, run_trace_relaxation,
+    run_viahop_inprocess,
 };
 use serde::Serialize;
 
@@ -115,6 +116,24 @@ enum Cmd {
         /// Use pure-Rust `viahop` in-process instead of Java `freerouting`
         #[arg(long)]
         viahop: bool,
+        #[arg(long)]
+        drc: bool,
+        #[arg(long)]
+        render: Option<PathBuf>,
+    },
+    /// Run Ocean GPU octilinear router (parallel-universe coarse PathFinder + CUDA 45-deg push-and-shove)
+    Ocean {
+        board: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(long)]
+        knobs: Option<PathBuf>,
+        #[arg(long, default_value_t = 16)]
+        universes: usize,
+        #[arg(long, default_value_t = 0.40)]
+        pitch: f64,
+        #[arg(long, default_value_t = 180)]
+        shove_iters: u32,
         #[arg(long)]
         drc: bool,
         #[arg(long)]
@@ -539,6 +558,53 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 metrics.power_via_count,
                 metrics.octilinear_length_pct,
                 metrics.off_axis_pad_exits
+            );
+            if drc {
+                let r = run_kicad_drc(&output)?;
+                println!(
+                    "KiCad DRC: {} violations, {} unconnected",
+                    r.violation_count, r.unconnected_count
+                );
+                for (k, v) in &r.by_type {
+                    println!("  {k}: {v}");
+                }
+            }
+        }
+
+        Cmd::Ocean {
+            board: board_path,
+            output,
+            knobs: knobs_path,
+            universes,
+            pitch,
+            shove_iters,
+            drc,
+            render,
+        } => {
+            let mut board = Board::load(&board_path)?;
+            let knobs = load_knobs(knobs_path.as_ref())?;
+            let summary: OceanSummary =
+                run_ocean_routing(&mut board, &knobs, universes, pitch, shove_iters);
+            board.save(&output)?;
+            let (metrics, _) = evaluate_board(&board, &knobs);
+            if let Some(png_path) = render {
+                render_board_png(&board, &knobs, None, &png_path, 1600)?;
+            }
+            println!(
+                "Ocean ({} universes, best #{}, pitch {:.2} mm): {}/{} routed | {} sig vias (+ {} pwr vias) | {} segs ({} bumps) | octilinear {:.1}% | s2 {:.0} ms, GPU shove {:.1} ms, total {:.0} ms",
+                summary.universes,
+                summary.best_universe,
+                summary.coarse_pitch_mm,
+                summary.routed_connections,
+                summary.routed_connections + summary.failed_connections,
+                summary.signal_vias,
+                summary.power_vias,
+                summary.total_segments,
+                summary.bumps_inserted,
+                metrics.octilinear_length_pct,
+                summary.stage2_ms,
+                summary.gpu_shove_ms,
+                summary.total_ms,
             );
             if drc {
                 let r = run_kicad_drc(&output)?;
