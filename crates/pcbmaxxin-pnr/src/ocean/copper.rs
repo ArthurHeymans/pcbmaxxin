@@ -282,12 +282,11 @@ impl<'a> Circuit<'a> {
             clearance: 0.0,
         };
         for fp in &board.footprints {
-            let mask = this.mask(if fp.side == Side::Front {
-                "F.Cu"
-            } else {
-                "B.Cu"
-            });
             for pad in &fp.pads {
+                let mask = this.mask(match pad.copper_side.unwrap_or(fp.side) {
+                    Side::Front => "F.Cu",
+                    Side::Back => "B.Cu",
+                });
                 let a = fp.pad_world_pos(pad);
                 let (sin, cos) = pad.rot_deg.to_radians().sin_cos();
                 let r = pad.corner_radius;
@@ -547,16 +546,13 @@ impl<'a> Circuit<'a> {
         &self,
         board: &Board,
         fills: &[(String, pcbmaxxin_core::board::Pour)],
-        opens: &[Vec<crate::drc::DrcItem>],
+        opens: &BTreeMap<String, Vec<[crate::drc::Endpoint; 2]>>,
     ) -> Vec<Vec<Pin2Pin>> {
         let nets: std::collections::BTreeSet<_> = board
             .pours
             .keys()
             .copied()
-            .filter(|n| {
-                let tag = format!("[{}]", self.names[n]);
-                opens.iter().flatten().any(|d| d.description.contains(&tag))
-            })
+            .filter(|n| opens.contains_key(&self.names[n]))
             .collect();
         if nets.is_empty() {
             return vec![];
@@ -568,68 +564,83 @@ impl<'a> Circuit<'a> {
         let mut pairs = Vec::new();
         for net in nets {
             let groups: Vec<_> = state.sites.values().filter(|v| v[0].net == net).collect();
-            let tag = format!("[{}]", self.names[&net]);
-            let group = |item: &crate::drc::DrcItem| {
-                let p = item.pos.as_ref()?;
-                if !item.description.contains(&tag) || item.description.starts_with("Zone ") {
+            let group = |item: &crate::drc::Endpoint| {
+                let &crate::drc::Endpoint::Contact(x, y) = item else {
                     return None;
-                }
-                let key = Terminal::new(net, (p.x, p.y), 0).nm;
-                let mut hits = groups
+                };
+                groups
                     .iter()
                     .enumerate()
-                    .filter(|(_, sites)| sites.iter().any(|t| t.nm == key));
-                let (idx, _) = hits.next()?;
-                hits.next().is_none().then_some(idx)
+                    .flat_map(|(i, sites)| {
+                        sites.iter().map(move |t| {
+                            let (u, v) = t.xy();
+                            (i, (x - u).hypot(y - v))
+                        })
+                    })
+                    .filter(|&(_, d)| d <= 0.002)
+                    .min_by(|a, b| a.1.total_cmp(&b.1))
+                    .map(|(i, _)| i)
             };
             let mut seen = std::collections::BTreeSet::new();
-            for open in opens {
-                let [src, dst] = open.as_slice() else {
-                    continue;
-                };
-                let (Some(i), Some(j)) = (group(src), group(dst)) else {
-                    continue;
-                };
-                if i == j || !seen.insert((i.min(j), i.max(j))) {
-                    continue;
-                }
-                let (a, b) = (groups[i], groups[j]);
-                let mut closest = vec![None; self.layers.len()];
-                for &s in a.iter() {
-                    for &t in b.iter() {
-                        let common = s.layers & t.layers;
-                        if common == 0 {
+            let mut reports: Vec<_> = opens[&self.names[&net]]
+                .iter()
+                .map(|[src, dst]| (group(src), group(dst)))
+                .collect();
+            // Reserve specific pairs before the less precise zone fallback.
+            reports.sort_by_key(|(a, b)| usize::from(a.is_none()) + usize::from(b.is_none()));
+            for (a, b) in reports {
+                // A zone has no reliable point. Keep the known endpoint
+                // when available, and try nearby components on this net.
+                let mut alternatives = Vec::new();
+                for i in 0..groups.len() {
+                    if a.is_some_and(|k| k != i) {
+                        continue;
+                    }
+                    for j in 0..groups.len() {
+                        if b.is_some_and(|k| k != j) || i == j || !seen.insert((i.min(j), i.max(j)))
+                        {
                             continue;
                         }
-                        let (x, y) = s.xy();
-                        let (u, v) = t.xy();
-                        let d = (x - u).hypot(y - v);
-                        for (idx, choice) in closest.iter_mut().enumerate() {
-                            if common & (1 << idx) != 0
-                                && choice.as_ref().is_none_or(|p: &Pin2Pin| d < p.hpwl)
-                            {
-                                *choice = Some(Pin2Pin {
-                                    net_id: net,
-                                    net_name: String::new(),
-                                    src_xy: (x, y),
-                                    dst_xy: (u, v),
-                                    src_layers: 1 << idx,
-                                    dst_layers: 1 << idx,
-                                    hpwl: d,
-                                });
-                            }
-                        }
+                        alternatives.extend(self.closest_bridges(groups[i], groups[j]));
                     }
                 }
-                let mut options: Vec<_> = closest.into_iter().flatten().collect();
-                options.sort_by(|a, b| a.hpwl.total_cmp(&b.hpwl));
-                if !options.is_empty() {
-                    pairs.push(options);
+                alternatives.sort_by(|a, b| a.hpwl.total_cmp(&b.hpwl));
+                alternatives.truncate(12);
+                if !alternatives.is_empty() {
+                    pairs.push(alternatives);
                 }
             }
         }
         pairs.sort_by(|a, b| a[0].hpwl.total_cmp(&b[0].hpwl));
         pairs
+    }
+
+    fn closest_bridges(&self, a: &[Terminal], b: &[Terminal]) -> impl Iterator<Item = Pin2Pin> {
+        let mut closest = vec![None; self.layers.len()];
+        for &s in a {
+            for &t in b {
+                let mut common = s.layers & t.layers;
+                let (x, y) = s.xy();
+                let (u, v) = t.xy();
+                let d = (x - u).hypot(y - v);
+                while common != 0 {
+                    let idx = common.trailing_zeros() as usize;
+                    common &= common - 1;
+                    if closest[idx].as_ref().is_none_or(|p: &Pin2Pin| d < p.hpwl) {
+                        closest[idx] = Some(Pin2Pin {
+                            net_id: s.net,
+                            net_name: String::new(),
+                            src_xy: (x, y),
+                            dst_xy: (u, v),
+                            src_layers: 1 << idx,
+                            dst_layers: 1 << idx,
+                            hpwl: d,
+                        });
+                    }
+                }
+            }
+        }
+        closest.into_iter().flatten()
     }
 
     /// Route between copper components rather than retracing full pad pairs.

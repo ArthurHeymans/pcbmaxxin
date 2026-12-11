@@ -33,15 +33,37 @@ struct RawItem {
 }
 
 #[derive(Deserialize)]
-pub(crate) struct DrcItem {
-    pub description: String,
-    pub pos: Option<Position>,
+struct DrcItem {
+    description: String,
+    pos: Option<Position>,
+}
+
+pub(crate) enum Endpoint {
+    Contact(f64, f64),
+    Zone,
+    Unknown,
+}
+
+impl DrcItem {
+    fn net(&self) -> Option<&str> {
+        let (_, tail) = self.description.split_once('[')?;
+        Some(tail.rsplit_once(']')?.0)
+    }
+
+    fn endpoint(&self) -> Endpoint {
+        // Zone positions are outline corners, not points on the island.
+        match &self.pos {
+            _ if self.description.starts_with("Zone ") => Endpoint::Zone,
+            Some(p) => Endpoint::Contact(p.x, p.y),
+            None => Endpoint::Unknown,
+        }
+    }
 }
 
 #[derive(Deserialize)]
-pub(crate) struct Position {
-    pub x: f64,
-    pub y: f64,
+struct Position {
+    x: f64,
+    y: f64,
 }
 
 pub(crate) struct Thermal {
@@ -52,7 +74,7 @@ pub(crate) struct Thermal {
 
 pub(crate) struct Checked {
     pub report: DrcReport,
-    pub open_items: Vec<Vec<DrcItem>>,
+    pub open_items: BTreeMap<String, Vec<[Endpoint; 2]>>,
     pub thermals: Vec<Thermal>,
     violations: BTreeMap<(String, Vec<String>), usize>,
 }
@@ -62,6 +84,12 @@ impl Checked {
         (self.report.unconnected_count < before.report.unconnected_count
             || (self.report.unconnected_count == before.report.unconnected_count
                 && self.thermals.len() < before.thermals.len()))
+            && self.open_items.iter().all(|(net, pairs)| {
+                before
+                    .open_items
+                    .get(net)
+                    .is_some_and(|prior| pairs.len() <= prior.len())
+            })
             && self
                 .violations
                 .iter()
@@ -155,7 +183,15 @@ fn check(board_path: &Path, save: bool) -> Result<Checked, PnrError> {
         schematic_parity_count: raw.schematic_parity.len(),
         by_type,
     };
-    let open_items = raw.unconnected_items.into_iter().map(|x| x.items).collect();
+    let mut open_items = BTreeMap::<String, Vec<_>>::new();
+    for open in raw.unconnected_items {
+        let net = open.items.iter().find_map(DrcItem::net).unwrap_or_default();
+        let pair = match open.items.as_slice() {
+            [a, b] => [a.endpoint(), b.endpoint()],
+            _ => [Endpoint::Unknown, Endpoint::Unknown],
+        };
+        open_items.entry(net.to_owned()).or_default().push(pair);
+    }
     Ok(Checked {
         report,
         thermals,

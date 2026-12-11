@@ -44,8 +44,7 @@ pub fn repair_planes(
         }
         let fills = Board::load(&copy)?.saved_fills();
         let stack: Vec<_> = board.copper_layers.iter().map(|l| l.name.clone()).collect();
-        // local_micro_astar supports at most eight routing layers.
-        if stack.is_empty() || stack.len() > 8 {
+        if stack.is_empty() || stack.len() > 31 {
             break;
         }
         let circuit = Circuit::new(board, &stack, &[], &Default::default(), &[], &[]);
@@ -77,7 +76,7 @@ pub fn repair_planes(
                 });
             }
         }
-        let tracks: Vec<_> = board
+        let mut tracks: Vec<_> = board
             .segments
             .iter()
             .filter(|s| layers.contains(&s.layer))
@@ -93,26 +92,44 @@ pub fn repair_planes(
             .collect();
         let w = knobs.route.trace_width_mm;
         let c = knobs.route.clearance_mm + 0.002;
-        let mut candidate = board.clone();
+        let mut bridges = Vec::new();
         let mut guard = Circuit::new(board, &layers, &[], &Default::default(), &[], &[]);
         guard.lock(&board.segments, &board.vias);
         guard.set_clearance(knobs.route.clearance_mm);
         for options in pairs.into_iter().take(32) {
             for task in options {
+                let idx = task.src_layers.trailing_zeros() as usize;
+                let layer = &layers[idx];
+                // Do not carve a signal channel through another net's plane.
+                if layer.starts_with("In")
+                    && board.pours.iter().any(|(&n, zones)| {
+                        n != task.net_id && zones.iter().any(|z| z.layer == *layer)
+                    })
+                {
+                    continue;
+                }
+                let local: Vec<_> = obstacles
+                    .iter()
+                    .filter(|o| o.layer_mask & task.src_layers != 0)
+                    .map(|o| StaticObs {
+                        layer_mask: 1,
+                        ..*o
+                    })
+                    .collect();
                 let Some((path, _)) = local_micro_astar(
                     task.net_id,
                     task.src_xy,
-                    task.src_layers,
+                    1,
                     task.dst_xy,
-                    task.dst_layers,
+                    1,
                     &tracks,
                     None,
                     &board.vias,
-                    &obstacles,
+                    &local,
                     board,
                     knobs,
-                    &layers,
-                    all,
+                    std::slice::from_ref(layer),
+                    1,
                     &[],
                     w / 2. + c,
                     w + c,
@@ -128,26 +145,46 @@ pub fn repair_planes(
                     continue;
                 }
                 guard.lock(&segments, &[]);
-                candidate.append_routes(segments, vec![]);
+                tracks.extend(path);
+                bridges.push(segments);
                 break;
             }
         }
-        if candidate.segments.len() == board.segments.len() {
+        // Try the whole batch first. On rejection bisect at bridge
+        // boundaries and retry from the unchanged, verified board.
+        let mut pending = vec![bridges.as_slice()];
+        let mut accepted = false;
+        for _ in 0..12 {
+            let Some(batch) = pending.pop() else {
+                break;
+            };
+            if batch.is_empty() {
+                break;
+            }
+            let mut candidate = board.clone();
+            candidate.append_routes(batch.iter().flatten().cloned().collect(), vec![]);
+            candidate.save(&copy)?;
+            let after = refill_copy(&copy)?;
+            if after.improves(&before)
+                && after.report.unconnected_count < before.report.unconnected_count
+            {
+                eprintln!(
+                    "[repair] opens {} -> {}",
+                    before.report.unconnected_count, after.report.unconnected_count
+                );
+                added += candidate.segments.len() - board.segments.len();
+                *board = candidate;
+                accepted = true;
+                break;
+            }
+            if batch.len() > 1 {
+                let (a, b) = batch.split_at(batch.len() / 2);
+                pending.extend([b, a]);
+            }
+        }
+        if !accepted {
             break;
         }
-        candidate.save(&copy)?;
-        let after = refill_copy(&copy)?;
-        if !after.improves(&before)
-            || after.report.unconnected_count >= before.report.unconnected_count
-        {
-            break;
-        }
-        eprintln!(
-            "[repair] opens {} -> {}",
-            before.report.unconnected_count, after.report.unconnected_count
-        );
-        added += candidate.segments.len() - board.segments.len();
-        *board = candidate;
     }
     added += restore_spokes(board, knobs, &copy)?;
     Ok(added)
