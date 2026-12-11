@@ -143,8 +143,12 @@ fn check(board_path: &Path, save: bool) -> Result<Checked, PnrError> {
     }
     let text = text.map_err(|e| PnrError::Drc(format!("failed to read DRC json: {e}")))?;
 
+    parse_report(&text)
+}
+
+fn parse_report(text: &str) -> Result<Checked, PnrError> {
     let raw: RawDrc =
-        serde_json::from_str(&text).map_err(|e| PnrError::Drc(format!("invalid DRC json: {e}")))?;
+        serde_json::from_str(text).map_err(|e| PnrError::Drc(format!("invalid DRC json: {e}")))?;
 
     let mut by_type = BTreeMap::new();
     let mut violations = BTreeMap::new();
@@ -198,4 +202,30 @@ fn check(board_path: &Path, save: bool) -> Result<Checked, PnrError> {
         open_items,
         violations,
     })
+}
+
+#[test]
+fn fixing_ground_must_not_split_another_plane() {
+    // KiCad 10 ULX3S open records, trimmed to endpoint descriptions and positions.
+    let before = parse_report(
+        r#"{"violations":[],"unconnected_items":[
+        {"type":"unconnected_items","items":[
+            {"description":"PTH pad 1 [GND] of LCD1","pos":{"x":147.92,"y":100.79}},
+            {"description":"Zone [GND] on B.Cu, priority 0","pos":{"x":94.1,"y":61.42}}]},
+        {"type":"unconnected_items","items":[
+            {"description":"Track [GND] on F.Cu, length 0.1000 mm","pos":{"x":131.68,"y":89.0}},
+            {"description":"Track [GND] on F.Cu, length 0.2828 mm","pos":{"x":131.68,"y":86.7}}]}
+    ]}"#,
+    )
+    .unwrap();
+    let after = parse_report(
+        r#"{"violations":[],"unconnected_items":[
+        {"type":"unconnected_items","items":[
+            {"description":"Pad 1 [+3V3] of R32 on B.Cu","pos":{"x":130.58,"y":98.7875}},
+            {"description":"Track [+3V3] on F.Cu, length 0.8000 mm","pos":{"x":131.68,"y":93.0}}]}
+    ]}"#,
+    )
+    .unwrap();
+    assert!(matches!(before.open_items["GND"][0][1], Endpoint::Zone));
+    assert!(!after.improves(&before));
 }
