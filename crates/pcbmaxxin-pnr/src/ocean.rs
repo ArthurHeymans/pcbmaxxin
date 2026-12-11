@@ -2179,9 +2179,17 @@ where
         (-1, -1, 14),
     ];
 
-    let passes = if nx >= 330 { 28usize } else { 22usize };
+    let passes = if conns.len() <= 1 {
+        1usize
+    } else if nx > 500 {
+        8usize
+    } else if nx >= 330 {
+        28usize
+    } else {
+        22usize
+    };
     for pass in 0..passes {
-        let hard_planar = pass >= passes - 4;
+        let hard_planar = passes == 1 || pass >= passes.saturating_sub(4);
         let present_pen = 50u32 + (pass as u32) * 40;
         let mut any_congested = false;
 
@@ -5010,73 +5018,7 @@ fn find_unconnected_pairs(
     pairs
 }
 
-/// Fast exact `rstar` check for whether any chain has a physical copper short/crossing.
-fn has_any_hard_short(
-    chains: &[OctiChain],
-    obstacles: &[StaticObs],
-    sig_layers: &[String],
-) -> bool {
-    let obs_items: Vec<ObsTreeItem> = obstacles
-        .iter()
-        .map(|o| ObsTreeItem {
-            x0: (o.x - o.hw) as f64,
-            y0: (o.y - o.hh) as f64,
-            x1: (o.x + o.hw) as f64,
-            y1: (o.y + o.hh) as f64,
-            layer_mask: o.layer_mask,
-            net_id: o.net_id,
-        })
-        .collect();
-    let obs_tree = RTree::bulk_load(obs_items);
-    let mut seg_items: Vec<SegTreeItem> = Vec::new();
-    for (ci, ch) in chains.iter().enumerate() {
-        let li = sig_layers.iter().position(|l| l == &ch.layer).unwrap_or(0) as u32;
-        for w in ch.vertices().windows(2) {
-            seg_items.push(SegTreeItem {
-                ax: w[0].0,
-                ay: w[0].1,
-                bx: w[1].0,
-                by: w[1].1,
-                half_w: 0.5 * ch.width,
-                layer: li,
-                net_id: ch.net_id,
-                chain_id: ci,
-            });
-        }
-    }
-    let seg_tree = RTree::bulk_load(seg_items);
-    for (ci, ch) in chains.iter().enumerate() {
-        let li = sig_layers.iter().position(|l| l == &ch.layer).unwrap_or(0) as u32;
-        let lbit = 1u32 << li;
-        let hw = 0.5 * ch.width;
-        for w in ch.vertices().windows(2) {
-            let (a, b) = (w[0], w[1]);
-            let env = AABB::from_corners(
-                [a.0.min(b.0) - hw - 0.15, a.1.min(b.1) - hw - 0.15],
-                [a.0.max(b.0) + hw + 0.15, a.1.max(b.1) + hw + 0.15],
-            );
-            for o in obs_tree.locate_in_envelope_intersecting(env) {
-                if (o.layer_mask & lbit) == 0 || o.net_id == ch.net_id || o.net_id == 0 {
-                    continue;
-                }
-                if seg_box_dist(a, b, o.x0, o.y0, o.x1, o.y1) < hw - 0.005 {
-                    return true;
-                }
-            }
-            for s in seg_tree.locate_in_envelope_intersecting(env) {
-                if s.layer != li || s.net_id == ch.net_id || s.chain_id == ci {
-                    continue;
-                }
-                if seg_seg_dist(a, b, (s.ax, s.ay), (s.bx, s.by)) < hw + s.half_w - 0.005 {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
-/// Atomic 1-2 blocker rip-up & reroute at `0.125 mm`: for each remaining unconnected net,
+/// Atomic 1-3 blocker joint `0.125 mm` PathFinder rip-up & reroute: for each remaining unconnected net,
 /// snapshots `(chains, sig_vias)`, temporarily rips up the 1-2 foreign chains closest to its
 /// blocked endpoints (`< 1.2 mm`), reroutes the trapped net + the ripped blockers via
 /// `rescue_unconnected_conns`, and commits ONLY if total unconnected strictly decreases with 0 shorts!
@@ -5142,8 +5084,7 @@ fn atomic_blocker_rescue(
         }
         let mut cands: Vec<(u32, f64)> = net_dist.into_iter().collect();
         cands.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(Ordering::Equal));
-        let max_k = cands.len().min(2);
-        let _ = raw_pad_pts;
+        let max_k = cands.len().min(3);
 
         for k in 1..=max_k {
             let victim_nets: HashSet<u32> = cands.iter().take(k).map(|&(nid, _)| nid).collect();
@@ -5168,10 +5109,17 @@ fn atomic_blocker_rescue(
                 });
             }
 
-            // Step 1: Route the trapped net FIRST through the newly opened gap!
-            let trapped_conns: Vec<Pin2Pin> = conns.iter().filter(|c| c.net_id == net_id).cloned().collect();
-            let added_trapped = rescue_unconnected_conns(
-                &trapped_conns,
+            // Joint 0.125 mm PathFinder negotiation: route the trapped net AND the k ripped
+            // blocking nets TOGETHER so they negotiate corridors and layers simultaneously!
+            let mut joint_conns: Vec<Pin2Pin> = conns
+                .iter()
+                .filter(|c| c.net_id == net_id || victim_nets.contains(&c.net_id))
+                .cloned()
+                .collect();
+            // Put `net_id` first as tie-breaker inside joint PathFinder.
+            joint_conns.sort_by_key(|c| if c.net_id == net_id { 0u8 } else { 1u8 });
+            let added = rescue_unconnected_conns(
+                &joint_conns,
                 port_to_raw,
                 chains,
                 sig_vias,
@@ -5184,39 +5132,7 @@ fn atomic_blocker_rescue(
                 all_layers_mask,
                 0.125,
             );
-            if added_trapped > 0 {
-                // Sync `local_obs` with any new vias placed by the trapped net before rerouting blockers!
-                local_obs.truncate(base_obs_len);
-                for v in sig_vias.iter() {
-                    local_obs.push(StaticObs {
-                        x: v.x as f32,
-                        y: v.y as f32,
-                        hw: (0.5 * v.size) as f32,
-                        hh: (0.5 * v.size) as f32,
-                        layer_mask: all_layers_mask,
-                        net_id: v.net_id,
-                    });
-                }
-                // Step 2: Re-route ONLY the k ripped blocker nets around the newly placed trapped net!
-                let blocker_conns: Vec<Pin2Pin> = conns
-                    .iter()
-                    .filter(|c| victim_nets.contains(&c.net_id))
-                    .cloned()
-                    .collect();
-                let _ = rescue_unconnected_conns(
-                    &blocker_conns,
-                    port_to_raw,
-                    chains,
-                    sig_vias,
-                    &local_obs,
-                    pad_obs_len,
-                    base_obs_len,
-                    board,
-                    knobs,
-                    sig_layers,
-                    all_layers_mask,
-                    0.125,
-                );
+            if added > 0 {
                 local_obs.truncate(base_obs_len);
                 for v in sig_vias.iter() {
                     local_obs.push(StaticObs {
