@@ -1166,6 +1166,7 @@ pub fn run_ocean_routing(
             knobs,
             &sig_layers,
             all_layers_mask,
+            false,
         );
         sync_via_obstacles(&mut obstacles, &sig_vias);
 
@@ -1228,6 +1229,7 @@ pub fn run_ocean_routing(
                 knobs,
                 &sig_layers,
                 all_layers_mask,
+                false,
             );
             sync_via_obstacles(&mut obstacles, &sig_vias);
             if shove_iters > 0 {
@@ -1288,6 +1290,7 @@ pub fn run_ocean_routing(
             knobs,
             &sig_layers,
             all_layers_mask,
+            false,
         );
         sync_via_obstacles(&mut obstacles, &sig_vias);
         let _ = eliminate_redundant_vias(
@@ -1370,6 +1373,7 @@ pub fn run_ocean_routing(
                 knobs,
                 &sig_layers,
                 all_layers_mask,
+                false,
             );
             sync_via_obstacles(&mut obstacles, &sig_vias);
             let _ = eliminate_vias_single_layer_astar(
@@ -1396,6 +1400,20 @@ pub fn run_ocean_routing(
             prune_hard_shorts(&mut chains, &mut sig_vias, &obstacles, &sig_layers, &raw_pad_pts);
             sync_via_obstacles(&mut obstacles, &sig_vias);
         }
+        // Final exact 1D clearance-zeroing nudge + 2-layer clearance fallback for any last violators!
+        zero_clearance_nudge(&mut chains, &obstacles, &sig_layers, eff_clr);
+        ripup_clearance_violators(
+            &mut chains,
+            &mut sig_vias,
+            &obstacles,
+            board,
+            knobs,
+            &sig_layers,
+            all_layers_mask,
+            true,
+        );
+        sync_via_obstacles(&mut obstacles, &sig_vias);
+        zero_clearance_nudge(&mut chains, &obstacles, &sig_layers, eff_clr);
     }
 
     // Emit final copper: locked power fanout + ONLY connected axial escape stubs/dogbone vias + 100%-octilinear signal chains + vias.
@@ -3663,6 +3681,7 @@ fn prune_hard_shorts(
 /// still violating clearance after GPU shove, locks all 0-DRC chains onto a fine `0.25 mm`
 /// grid with full clearance halos, and reroutes ONLY the offending chains on the RTX 3090
 /// (falling back to CPU A* if GPU unavailable), accepting only strictly cleaner routes.
+#[allow(clippy::too_many_arguments)]
 fn ripup_clearance_violators(
     chains: &mut Vec<OctiChain>,
     sig_vias: &mut Vec<Via>,
@@ -3671,6 +3690,7 @@ fn ripup_clearance_violators(
     knobs: &Knobs,
     sig_layers: &[String],
     all_layers_mask: u32,
+    allow_vias: bool,
 ) {
     let eff_clr = knobs.route.clearance_mm + 0.018;
     let scores = chain_violation_scores(chains, obstacles, sig_layers, eff_clr);
@@ -3831,10 +3851,16 @@ fn ripup_clearance_violators(
         }
     }
 
-    // 3. Reroute each violating chain on its own layer (0.125 mm GPU 8-dir wavefront) with
-    //    STRICT per-chain monotonic acceptance and NO new vias (`via_owner = u32::MAX`)!
-    via_owner.fill(u32::MAX);
-    let via_cost_steps = 500_000u32;
+    // 3. Reroute each violating chain (0.125 mm GPU 8-dir wavefront) with STRICT per-chain
+    //    monotonic acceptance. When `allow_vias == false`, stays strictly on the same layer.
+    if !allow_vias {
+        via_owner.fill(u32::MAX);
+    }
+    let via_cost_steps = if allow_vias {
+        ((knobs.route.via_cost.max(32.0) as f64 / f_pitch) * 10.0).round() as u32
+    } else {
+        500_000u32
+    };
     let margin = ((5.0 / f_pitch).ceil() as usize).max(24);
     let mut cur_total: f64 = scores.iter().sum();
 
@@ -3959,6 +3985,27 @@ fn ripup_clearance_violators(
             new_parts.push(nc);
         }
         if new_parts.is_empty() {
+            continue;
+        }
+        // Verify any new via clears all foreign pads/vias before testing replacement!
+        let via_req_pad = 0.5 * knobs.route.via_diameter_mm + knobs.route.clearance_mm;
+        let via_req_via = knobs.route.via_diameter_mm + knobs.route.clearance_mm;
+        let vias_ok = new_vias.iter().all(|v| {
+            let obs_ok = obstacles.iter().all(|o| {
+                if o.net_id == v.net_id {
+                    return true;
+                }
+                let ddx = ((v.x - o.x as f64).abs() - o.hw as f64).max(0.0);
+                let ddy = ((v.y - o.y as f64).abs() - o.hh as f64).max(0.0);
+                ddx.hypot(ddy) >= via_req_pad - 0.005
+            });
+            let sv_ok = sig_vias.iter().all(|sv| {
+                sv.net_id == v.net_id || (v.x - sv.x).hypot(v.y - sv.y) >= via_req_via - 0.005
+            });
+            obs_ok && sv_ok
+        });
+        if !vias_ok {
+            rasterize_chain(&chains[ci], &mut cell_cost, &mut cell_owner, &mut via_owner);
             continue;
         }
         // Per-chain monotonic acceptance: test replacement before touching `sig_vias`!
@@ -4845,19 +4892,22 @@ fn find_unconnected_pairs(
             continue;
         }
         let comps: Vec<Vec<usize>> = by_root.into_values().collect();
-        // Find closest pair between comp[0] and comp[1].
-        let mut best_d = f64::INFINITY;
-        let mut best_ab = (nodes[comps[0][0]], nodes[comps[1][0]]);
-        for &a in &comps[0] {
-            for &b in &comps[1] {
-                let d = (nodes[a].0 - nodes[b].0).hypot(nodes[a].1 - nodes[b].1);
-                if d < best_d {
-                    best_d = d;
-                    best_ab = (nodes[a], nodes[b]);
+        // Emit one closest pair for EVERY disconnected component `comps[c]` (`c >= 1`) so
+        // 3+ pin nets (TGT_DP_RAW, ETH_RST, GPIO33, GPIO26) commit partial progress cleanly!
+        for c_idx in 1..comps.len() {
+            let mut best_d = f64::INFINITY;
+            let mut best_ab = (nodes[comps[0][0]], nodes[comps[c_idx][0]]);
+            for &a in &comps[0] {
+                for &b in &comps[c_idx] {
+                    let d = (nodes[a].0 - nodes[b].0).hypot(nodes[a].1 - nodes[b].1);
+                    if d < best_d {
+                        best_d = d;
+                        best_ab = (nodes[a], nodes[b]);
+                    }
                 }
             }
+            pairs.push((net_id, best_ab.0, best_ab.1));
         }
-        pairs.push((net_id, best_ab.0, best_ab.1));
     }
     pairs
 }
@@ -5060,4 +5110,59 @@ fn atomic_blocker_rescue(
         }
     }
     total_rescued
+}
+
+/// Exact `rstar` 1D coordinate-descent clearance nudge: for every chain still violating `eff_clr`,
+/// tries sliding each unpinned segment by small offsets `[±0.02, ±0.04, ±0.08, ±0.14]` and commits
+/// any move that strictly lowers total board violation score without introducing any new conflict!
+fn zero_clearance_nudge(
+    chains: &mut [OctiChain],
+    obstacles: &[StaticObs],
+    sig_layers: &[String],
+    eff_clr: f64,
+) {
+    let mut scores = chain_violation_scores(chains, obstacles, sig_layers, eff_clr);
+    let mut cur_total: f64 = scores.iter().sum();
+    if cur_total <= 1e-4 {
+        return;
+    }
+    let viol_indices: Vec<usize> = scores
+        .iter()
+        .enumerate()
+        .filter(|&(_, &s)| s > 1e-4)
+        .map(|(i, _)| i)
+        .collect();
+    const DELTAS: [f64; 8] = [0.02, -0.02, 0.04, -0.04, 0.08, -0.08, 0.14, -0.14];
+    for ci in viol_indices {
+        if scores[ci] <= 1e-4 {
+            continue;
+        }
+        let n_segs = chains[ci].segs.len();
+        for s_idx in 1..n_segs.saturating_sub(1) {
+            if chains[ci].segs[s_idx].pinned {
+                continue;
+            }
+            for &dt in &DELTAS {
+                let backup = chains[ci].clone();
+                if !chains[ci].try_slide_offset(s_idx, dt, 0.04) {
+                    chains[ci] = backup;
+                    continue;
+                }
+                let next_scores = chain_violation_scores(chains, obstacles, sig_layers, eff_clr);
+                let next_total: f64 = next_scores.iter().sum();
+                if next_total + 1e-5 < cur_total {
+                    cur_total = next_total;
+                    scores = next_scores;
+                    if scores[ci] <= 1e-4 {
+                        break;
+                    }
+                } else {
+                    chains[ci] = backup;
+                }
+            }
+            if scores[ci] <= 1e-4 {
+                break;
+            }
+        }
+    }
 }
