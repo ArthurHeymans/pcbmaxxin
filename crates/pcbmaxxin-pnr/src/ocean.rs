@@ -20,6 +20,7 @@ use serde::Serialize;
 mod copper;
 mod detail;
 mod planes;
+pub mod negotiated;
 pub use planes::repair_planes;
 use copper::{Circuit, Terminal};
 use crate::fanout::run_template_fanout;

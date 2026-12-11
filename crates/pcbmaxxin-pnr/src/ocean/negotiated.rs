@@ -1,0 +1,462 @@
+//! Board-wide negotiated routing. Each net owns its paths and the exact set
+//! of lattice resources they reserve. A round revisits only competing nets.
+//! Temporary overlap is allowed during search, never during legalization.
+mod grid;
+mod search;
+use super::{Board, Knobs, OceanSummary, TrackSegment, Via};
+use grid::Grid;
+use pcbmaxxin_core::Side;
+use search::{Mode, Search};
+use std::collections::BTreeMap;
+use std::time::Instant;
+
+type Point = (f64, f64);
+
+#[derive(Clone, Copy)]
+pub struct Rules {
+    pub width: f64,
+    pub clearance: f64,
+    pub diameter: f64,
+    pub drill: f64,
+    pub edge: f64,
+    pub hole_clearance: f64,
+    pub pitch: f64,
+    pub via_steps: u32,
+    pub expansions: usize,
+}
+
+impl Rules {
+    pub fn new(knobs: &Knobs, pitch: f64) -> Self {
+        let k = &knobs.route;
+        Self {
+            width: k.trace_width_mm,
+            clearance: k.clearance_mm,
+            diameter: k.via_diameter_mm,
+            drill: k.via_drill_mm,
+            edge: 0.5,
+            hole_clearance: 0.25,
+            pitch,
+            via_steps: (20. / pitch).round() as u32,
+            expansions: 400_000,
+        }
+    }
+    fn trace_via(&self) -> f64 {
+        self.width * 0.5
+            + (self.diameter * 0.5 + self.clearance).max(self.drill * 0.5 + self.hole_clearance)
+    }
+    fn via_via(&self) -> f64 {
+        (self.diameter + self.clearance)
+            .max(0.5 * (self.diameter + self.drill) + self.hole_clearance)
+    }
+    fn in_plane(&self, board: &Board, net: u32, (x, y): Point) -> bool {
+        let Some(pours) = board.pours.get(&net) else {
+            return false;
+        };
+        pours.iter().any(|p| {
+            p.layer.starts_with("In")
+                && p.contains_disk(x, y, self.diameter / 2.)
+                && !board.pours.iter().any(|(&n, others)| {
+                    n != net
+                        && others.iter().any(|o| {
+                            o.layer == p.layer
+                                && o.priority > p.priority
+                                && o.contains_disk(x, y, 0.)
+                        })
+                })
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Pin {
+    cell: usize,
+    mask: u32,
+}
+#[derive(Clone, Copy)]
+enum Goal {
+    Pin(Pin),
+    Plane,
+}
+#[derive(Clone, Copy)]
+struct Job {
+    net: u32,
+    start: Pin,
+    goal: Goal,
+}
+#[derive(Default, Clone)]
+struct Path {
+    nodes: Vec<usize>,
+    drills: Vec<usize>,
+}
+impl Path {
+    fn used(&self) -> impl Iterator<Item = usize> + '_ {
+        self.nodes.iter().chain(&self.drills).copied()
+    }
+    fn emit(
+        &self,
+        net: u32,
+        grid: &Grid,
+        rules: &Rules,
+        tracks: &mut Vec<TrackSegment>,
+        vias: &mut Vec<Via>,
+    ) {
+        for &id in &self.drills {
+            let (x, y) = grid.xy(id);
+            vias.push(Via {
+                x,
+                y,
+                net_id: net,
+                size: rules.diameter,
+                drill: rules.drill,
+            });
+        }
+        let mut i = 0;
+        while i + 1 < self.nodes.len() {
+            let layer = self.nodes[i] / grid.area;
+            if self.nodes[i + 1] / grid.area != layer {
+                i += 1;
+                continue;
+            }
+            let delta = self.nodes[i + 1] as isize - self.nodes[i] as isize;
+            let mut j = i + 1;
+            while j + 1 < self.nodes.len()
+                && self.nodes[j + 1] as isize - self.nodes[j] as isize == delta
+            {
+                j += 1;
+            }
+            let (x0, y0) = grid.xy(self.nodes[i]);
+            let (x1, y1) = grid.xy(self.nodes[j]);
+            tracks.push(TrackSegment {
+                x0,
+                y0,
+                x1,
+                y1,
+                layer: grid.layers[layer].clone(),
+                width: rules.width,
+                net_id: net,
+            });
+            i = j;
+        }
+    }
+}
+
+#[derive(Default, Clone)]
+struct NetRoute {
+    paths: Vec<Path>,
+    halo: Vec<u32>,
+}
+impl NetRoute {
+    fn used(&self) -> impl Iterator<Item = usize> + '_ {
+        self.paths.iter().flat_map(Path::used)
+    }
+    fn occupy(&self, grid: &mut Grid, add: bool) {
+        for &id in &self.halo {
+            let d = &mut grid.cells[id as usize].demand;
+            if add {
+                *d += 1;
+            } else {
+                *d -= 1;
+            }
+        }
+    }
+}
+
+struct Net {
+    id: u32,
+    tasks: Vec<Job>,
+    route: NetRoute,
+    contested: usize,
+}
+
+fn requests(grid: &Grid, board: &Board, rules: &Rules) -> Vec<Net> {
+    let mut groups = BTreeMap::<u32, Vec<Pin>>::new();
+    let all = (1 << grid.layers.len()) - 1;
+    for fp in &board.footprints {
+        for pad in &fp.pads {
+            if pad.net_id == 0 {
+                continue;
+            }
+            let center = fp.pad_world_pos(pad);
+            let mut cell = grid.at(center);
+            let mask = if pad.thru_hole {
+                all
+            } else if fp.side == Side::Front {
+                1
+            } else {
+                1 << (grid.layers.len() - 1)
+            };
+            // Never punch a start through a neighbouring pad. Select the
+            // closest accessible grid point inside the actual terminal.
+            let allowed = |i: usize| {
+                !grid.solid[i]
+                    && (0..grid.layers.len()).any(|l| {
+                        let owner = grid.cells[l * grid.area + i].owner;
+                        mask & (1 << l) != 0 && (owner == 0 || owner == pad.net_id)
+                    })
+            };
+            if !allowed(cell) {
+                let mut best = f64::INFINITY;
+                let (sin, cos) = pad.rot_deg.to_radians().sin_cos();
+                for i in -3..=3 {
+                    for j in -3..=3 {
+                        let id = grid.at((
+                            center.0 + i as f64 * grid.pitch,
+                            center.1 + j as f64 * grid.pitch,
+                        ));
+                        let p = grid.xy(id);
+                        let (x, y) = (p.0 - center.0, p.1 - center.1);
+                        let d = x.hypot(y);
+                        if d < best
+                            && (cos * x - sin * y).abs() < pad.size_x * 0.5
+                            && (sin * x + cos * y).abs() < pad.size_y * 0.5
+                            && allowed(id)
+                        {
+                            best = d;
+                            cell = id;
+                        }
+                    }
+                }
+            }
+            let pins = groups.entry(pad.net_id).or_default();
+            if !pins.iter().any(|p| p.cell == cell && p.mask & mask != 0) {
+                pins.push(Pin { cell, mask });
+            }
+        }
+    }
+    let mut nets = Vec::new();
+    for (net, pins) in groups {
+        if pins.len() < 2 {
+            continue;
+        }
+        let mut tasks = Vec::new();
+        let plane = board
+            .pours
+            .get(&net)
+            .is_some_and(|p| p.iter().any(|z| z.layer.starts_with("In")));
+        if plane {
+            for &start in &pins {
+                if start.mask == all && rules.in_plane(board, net, grid.xy(start.cell)) {
+                    continue;
+                }
+                tasks.push(Job {
+                    net,
+                    start,
+                    goal: Goal::Plane,
+                });
+            }
+        } else {
+            // Prim's tree, retaining the best incoming edge to each pin.
+            let mut dist = vec![f64::INFINITY; pins.len()];
+            let mut prev = vec![0usize; pins.len()];
+            let mut u = 0;
+            for _ in 1..pins.len() {
+                dist[u] = -1.;
+                let a = grid.xy(pins[u].cell);
+                let mut best = f64::INFINITY;
+                let mut next = 0;
+                for (i, p) in pins.iter().enumerate() {
+                    if dist[i] < 0. {
+                        continue;
+                    }
+                    let b = grid.xy(p.cell);
+                    let d = (a.0 - b.0).hypot(a.1 - b.1);
+                    if d < dist[i] {
+                        dist[i] = d;
+                        prev[i] = u;
+                    }
+                    if dist[i] < best {
+                        best = dist[i];
+                        next = i;
+                    }
+                }
+                tasks.push(Job {
+                    net,
+                    start: pins[prev[next]],
+                    goal: Goal::Pin(pins[next]),
+                });
+                u = next;
+            }
+        }
+        if !tasks.is_empty() {
+            nets.push(Net {
+                id: net,
+                tasks,
+                route: NetRoute::default(),
+                contested: usize::MAX,
+            });
+        }
+    }
+    nets
+}
+
+struct Solver<'a> {
+    grid: Grid,
+    search: Search,
+    board: &'a Board,
+    rules: &'a Rules,
+    stamp: Vec<bool>,
+}
+
+impl Solver<'_> {
+    fn propose(&mut self, net: &Net, mode: Mode, reverse: bool) -> NetRoute {
+        let mut paths = Vec::new();
+        for task in &net.tasks {
+            if let Some(path) = self
+                .search
+                .route(&self.grid, self.board, self.rules, task, mode, reverse)
+            {
+                self.search.reserve(&self.grid, &path, true);
+                paths.push(path);
+            }
+        }
+        let mut halo = Vec::new();
+        for p in &paths {
+            self.search.reserve(&self.grid, p, false);
+            for cell in p.used() {
+                self.grid.halo(cell, |i| {
+                    if !self.stamp[i] {
+                        self.stamp[i] = true;
+                        halo.push(i as u32);
+                    }
+                });
+            }
+        }
+        for &i in &halo {
+            self.stamp[i as usize] = false;
+        }
+        NetRoute { paths, halo }
+    }
+
+    fn negotiate(&mut self, nets: &mut [Net], rounds: usize) {
+        let mut order: Vec<usize> = (0..nets.len()).collect();
+        let mut best = (usize::MAX, usize::MAX);
+        let mut saved = Vec::new();
+        for round in 0..rounds {
+            let price = (6 + round as u32 * 3).min(100);
+            for &idx in &order {
+                let net = &mut nets[idx];
+                if net.contested == 0 && net.route.paths.len() == net.tasks.len() {
+                    continue;
+                }
+                net.route.occupy(&mut self.grid, false);
+                let trial = self.propose(net, Mode::Negotiate(price), round % 2 == 1);
+                if trial.paths.len() >= net.route.paths.len() {
+                    net.route = trial;
+                }
+                net.route.occupy(&mut self.grid, true);
+            }
+            let mut penalty = 0;
+            let mut incomplete = 0;
+            for net in nets.iter_mut() {
+                let mut overlap = 0;
+                for id in net.route.used() {
+                    let c = &mut self.grid.cells[id];
+                    if c.demand > 1 {
+                        overlap += 1;
+                        c.history = c.history.saturating_add(12).min(2000);
+                    }
+                }
+                net.contested = overlap;
+                incomplete += net.tasks.len() - net.route.paths.len();
+                penalty += overlap;
+            }
+            let active = nets.iter().filter(|n| n.contested > 0).count();
+            eprintln!(
+                "[negotiate] round {round} missing={incomplete} competing={active} conflicts={penalty}"
+            );
+            let score = (active + incomplete, penalty);
+            if score < best {
+                best = score;
+                saved = nets.iter().map(|n| n.route.clone()).collect();
+            }
+            if active == 0 {
+                break;
+            }
+            order.reverse();
+            order.sort_by_key(|&i| std::cmp::Reverse(nets[i].contested));
+        }
+        for (net, solution) in nets.iter_mut().zip(saved) {
+            net.route.occupy(&mut self.grid, false);
+            net.route = solution;
+            net.route.occupy(&mut self.grid, true);
+        }
+        // Take out one competing net at a time. Previously legal paths remain
+        // untouched. Only demand-free cells may be used for the last pass.
+        for net in nets.iter_mut() {
+            if !net.route.used().any(|id| self.grid.cells[id].demand > 1) {
+                continue;
+            }
+            net.route.occupy(&mut self.grid, false);
+            net.route = self.propose(net, Mode::Legal, false);
+            net.route.occupy(&mut self.grid, true);
+        }
+        for net in nets
+            .iter_mut()
+            .filter(|n| n.tasks.len() != n.route.paths.len())
+        {
+            net.route.occupy(&mut self.grid, false);
+            let trial = self.propose(net, Mode::Legal, true);
+            if trial.paths.len() > net.route.paths.len() {
+                net.route = trial;
+            }
+            net.route.occupy(&mut self.grid, true);
+        }
+    }
+}
+
+pub fn route(board: &mut Board, rules: &Rules, rounds: usize) -> Option<OceanSummary> {
+    let start = Instant::now();
+    let grid = Grid::new(board, rules)?;
+    let mut nets = requests(&grid, board, rules);
+    let mut solver = Solver {
+        search: Search::new(&grid),
+        stamp: vec![false; grid.cells.len()],
+        grid,
+        board,
+        rules,
+    };
+    solver.negotiate(&mut nets, rounds.max(1));
+    let mut tracks = vec![];
+    let mut vias = vec![];
+    let mut total = 0;
+    let mut routed = 0;
+    let mut power_vias = 0;
+    for net in &nets {
+        total += net.tasks.len();
+        routed += net.route.paths.len();
+        if net.tasks.len() != net.route.paths.len() {
+            eprintln!(
+                "[negotiate] incomplete {}: {}/{}",
+                board.net_name_by_id[&net.id],
+                net.route.paths.len(),
+                net.tasks.len()
+            );
+        }
+        for path in &net.route.paths {
+            if matches!(net.tasks[0].goal, Goal::Plane) {
+                power_vias += path.drills.len();
+            }
+            path.emit(net.id, &solver.grid, rules, &mut tracks, &mut vias);
+        }
+    }
+    let total_segments = tracks.len();
+    let signal_vias = vias.len() - power_vias;
+    board.strip_routes();
+    board.append_routes(tracks, vias);
+    let total_ms = start.elapsed().as_secs_f64() * 1000.;
+    Some(OceanSummary {
+        universes: 1,
+        best_universe: 0,
+        coarse_pitch_mm: rules.pitch,
+        routed_connections: routed,
+        failed_connections: total - routed,
+        signal_vias,
+        power_vias,
+        total_segments,
+        bumps_inserted: 0,
+        all_octilinear: true,
+        stage2_ms: total_ms,
+        gpu_shove_ms: 0.,
+        total_ms,
+    })
+}

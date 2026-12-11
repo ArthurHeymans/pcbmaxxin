@@ -1,0 +1,362 @@
+//! A track center and a drill center are different resources. One through
+//! drill reserves clearance on every copper layer, even on a plane layer.
+use super::{Point, Rules};
+use crate::ocean::pt_seg_dist;
+use pcbmaxxin_core::{Board, Side};
+
+pub(super) const WALL: u32 = u32::MAX;
+
+#[derive(Default, Clone, Copy)]
+pub(super) struct Cell {
+    pub owner: u32,
+    pub demand: u16,
+    pub history: u16,
+}
+
+impl Cell {
+    fn block(&mut self, net: u32) {
+        self.owner = if net != 0 && (self.owner == 0 || self.owner == net) {
+            net
+        } else {
+            WALL
+        };
+    }
+}
+
+pub(super) struct Grid {
+    pub nx: usize,
+    pub ny: usize,
+    pub layers: Vec<String>,
+    pub pitch: f64,
+    origin: Point,
+    pub area: usize,
+    pub holes: usize,
+    pub cells: Vec<Cell>,
+    pub plane_cost: Vec<u32>,
+    pub solid: Vec<bool>,
+    // Ownership of the two diagonals leaving a cell to its right. Both
+    // endpoints may clear a rounded corner while the swept wire clips it.
+    diagonal: Vec<[u32; 2]>,
+    // Offsets relative to the center of a straight track and a through hole.
+    wire: Vec<(isize, isize, bool)>,
+    drill: Vec<(isize, isize, bool)>,
+}
+
+impl Grid {
+    pub fn new(board: &Board, rules: &Rules) -> Option<Self> {
+        let layers: Vec<_> = board
+            .copper_layers
+            .iter()
+            .filter(|l| l.kind != "power")
+            .map(|l| l.name.clone())
+            .collect();
+        if !(2..=8).contains(&layers.len()) || layers.first()? != "F.Cu" || layers.last()? != "B.Cu"
+        {
+            return None;
+        }
+        let pitch = rules.pitch;
+        let nx = (board.outline.width() / pitch).ceil() as usize + 1;
+        let ny = (board.outline.height() / pitch).ceil() as usize + 1;
+        let area = nx.checked_mul(ny)?;
+        let holes = area.checked_mul(layers.len())?;
+        if nx < 4 || ny < 4 || holes > 16_000_000 {
+            return None;
+        }
+        // Fit the routing lattice to pad rows, not to the location of the
+        // surrounding sheet. Keep the two axes independent.
+        let mut offsets = [[0usize; 100]; 2];
+        for fp in &board.footprints {
+            for pad in &fp.pads {
+                let (x, y) = fp.pad_world_pos(pad);
+                for (i, p) in [x, y].into_iter().enumerate() {
+                    offsets[i][((p.rem_euclid(pitch) / pitch * 100.).round() as usize) % 100] += 1;
+                }
+            }
+        }
+        let origin = |start: f64, i: usize| {
+            let phase = offsets[i]
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, n)| *n)
+                .unwrap()
+                .0 as f64
+                * pitch
+                / 100.;
+            start - (start - phase).rem_euclid(pitch)
+        };
+        let plane_cost = layers
+            .iter()
+            .map(|name| {
+                if name.starts_with("In")
+                    && board
+                        .zone_layers_by_net
+                        .values()
+                        .any(|ls| ls.contains(name))
+                {
+                    4
+                } else {
+                    0
+                }
+            })
+            .collect();
+        let mut cells = vec![Cell::default(); holes + area];
+        let mut solid = vec![false; area];
+        let mut diagonal = vec![[0u32; 2]; holes];
+        let mut grid = Self {
+            nx,
+            ny,
+            area,
+            holes,
+            pitch,
+            layers,
+            plane_cost,
+            origin: (origin(board.outline.x0, 0), origin(board.outline.y0, 1)),
+            cells: vec![],
+            solid: vec![],
+            diagonal: vec![],
+            wire: vec![],
+            drill: vec![],
+        };
+        let radius = rules.width / 2.;
+        let via = rules.diameter / 2.;
+        let clr = rules.clearance;
+        let bit_all = (1 << grid.layers.len()) - 1;
+        for fp in &board.footprints {
+            for pad in &fp.pads {
+                let (x, y) = fp.pad_world_pos(pad);
+                let (w, h) = pad.world_size();
+                let (sin, cos) = pad.rot_deg.to_radians().sin_cos();
+                let r = pad.corner_radius;
+                let margin = via.max(radius + pitch * std::f64::consts::SQRT_2)
+                    + clr.max(rules.hole_clearance);
+                let layers = if pad.thru_hole {
+                    bit_all
+                } else if fp.side == Side::Front {
+                    1
+                } else {
+                    1 << (grid.layers.len() - 1)
+                };
+                grid.visit(
+                    (x, y),
+                    (w * 0.5 + margin, h * 0.5 + margin),
+                    |id, (cx, cy)| {
+                        let dx = cx - x;
+                        let dy = cy - y;
+                        let a = ((cos * dx - sin * dy).abs() - pad.size_x * 0.5 + r).max(0.);
+                        let b = ((sin * dx + cos * dy).abs() - pad.size_y * 0.5 + r).max(0.);
+                        let dist = a.hypot(b) - r;
+                        let gap = if pad.thru_hole && pad.net_id == 0 {
+                            clr.max(rules.hole_clearance)
+                        } else {
+                            clr
+                        };
+                        if dist < radius + gap - 1e-7 {
+                            for layer in 0..grid.layers.len() {
+                                if layers & (1 << layer) != 0 {
+                                    cells[id + layer * area].block(pad.net_id);
+                                }
+                            }
+                        }
+                        if dist >= radius + gap - 1e-7 && dist < radius + gap + 1.415 * pitch {
+                            let start = (cos * dx - sin * dy, sin * dx + cos * dy);
+                            let (hx, hy) = (pad.size_x * 0.5 - r, pad.size_y * 0.5 - r);
+                            for (k, y_step) in [-pitch, pitch].into_iter().enumerate() {
+                                let end = (
+                                    start.0 + cos * pitch - sin * y_step,
+                                    start.1 + sin * pitch + cos * y_step,
+                                );
+                                if crate::ocean::seg_box_dist(start, end, -hx, -hy, hx, hy)
+                                    < radius + gap + r - 1e-7
+                                {
+                                    for layer in 0..grid.layers.len() {
+                                        if layers & (1 << layer) == 0 {
+                                            continue;
+                                        }
+                                        let owner = &mut diagonal[id + layer * area][k];
+                                        *owner = if pad.net_id != 0
+                                            && (*owner == 0 || *owner == pad.net_id)
+                                        {
+                                            pad.net_id
+                                        } else {
+                                            WALL
+                                        };
+                                    }
+                                }
+                            }
+                        }
+                        if dist < via + gap - 1e-7 {
+                            let allowed = if pad.heatsink && !pad.thru_hole {
+                                pad.net_id
+                            } else {
+                                0
+                            };
+                            cells[id + holes].block(allowed);
+                        }
+                    },
+                );
+            }
+        }
+        for ko in &board.keepouts {
+            let rect = ko.rect;
+            grid.visit(
+                rect.center(),
+                (0.5 * rect.width() + via, 0.5 * rect.height() + via),
+                |id, (x, y)| {
+                    let d = (rect.x0 - x)
+                        .max(x - rect.x1)
+                        .max(0.)
+                        .hypot((rect.y0 - y).max(y - rect.y1).max(0.));
+                    if ko.no_vias && d < via + 0.001 {
+                        cells[holes + id].block(0);
+                    }
+                    if ko.no_tracks && d < radius + 0.001 {
+                        for (i, l) in grid.layers.iter().enumerate() {
+                            if ko.layers.is_empty()
+                                || ko.layers.iter().any(|s| s == l || s == "*.Cu")
+                            {
+                                cells[id + i * area].block(0);
+                            }
+                        }
+                    }
+                },
+            );
+        }
+        // Exclude the exterior, including outline notches. Only use parity
+        // when Edge.Cuts is a set of closed line contours.
+        let mut ends = std::collections::BTreeSet::new();
+        for &(x, y, u, v) in &board.edge_cuts {
+            for p in [(x, y), (u, v)] {
+                let key = ((p.0 * 1e6).round() as i64, (p.1 * 1e6).round() as i64);
+                if !ends.insert(key) {
+                    ends.remove(&key);
+                }
+            }
+        }
+        let closed = ends.is_empty() && !board.edge_cuts.is_empty();
+        for row in 0..ny {
+            let y = grid.xy(row * nx).1;
+            let mut cuts: Vec<_> = board
+                .edge_cuts
+                .iter()
+                .filter(|&&(_, a, _, b)| (a > y) != (b > y))
+                .map(|&(x, a, u, b)| x + (y - a) * (u - x) / (b - a))
+                .collect();
+            cuts.sort_by(f64::total_cmp);
+            let mut i = 0;
+            for col in 0..nx {
+                let id = row * nx + col;
+                let x = grid.xy(id).0;
+                while i < cuts.len() && cuts[i] < x {
+                    i += 1;
+                }
+                let mut d = (x - board.outline.x0)
+                    .min(board.outline.x1 - x)
+                    .min(y - board.outline.y0)
+                    .min(board.outline.y1 - y);
+                if closed && i % 2 == 0 {
+                    d = 0.;
+                }
+                if d < rules.edge + via {
+                    cells[holes + id].block(0);
+                }
+                if d < rules.edge + radius {
+                    solid[id] = true;
+                }
+            }
+        }
+        for &(x, y, u, v) in &board.edge_cuts {
+            let margin = rules.edge + via;
+            grid.visit(
+                ((x + u) / 2., (y + v) / 2.),
+                ((u - x).abs() * 0.5 + margin, (v - y).abs() * 0.5 + margin),
+                |id, p| {
+                    let d = pt_seg_dist(p, (x, y), (u, v));
+                    if d < rules.edge + radius {
+                        solid[id] = true;
+                    }
+                    if d < rules.edge + via {
+                        cells[holes + id].block(0);
+                    }
+                },
+            );
+        }
+        let tv = rules.trace_via();
+        let vv = rules.via_via();
+        let range = (vv.max(tv) / pitch).ceil() as isize;
+        for y in -range..=range {
+            for x in -range..=range {
+                let d = (x as f64).hypot(y as f64) * pitch;
+                // Along a diagonal the nearest point may be halfway between two
+                // grid samples. Include that distance in the swept circle.
+                let swept = |r: f64| {
+                    d < r - 1e-7
+                        || ((x + y) & 1 != 0
+                            && x != 0
+                            && y != 0
+                            && (x.abs() - y.abs()).abs() == 1
+                            && d * d - 0.5 * pitch * pitch < r * r - 1e-9)
+                };
+                if swept(tv) {
+                    grid.wire.push((x, y, swept(rules.width + clr)));
+                }
+                if d < vv - 1e-7 {
+                    grid.drill.push((x, y, swept(tv)));
+                }
+            }
+        }
+        grid.cells = cells;
+        grid.solid = solid;
+        grid.diagonal = diagonal;
+        Some(grid)
+    }
+    #[inline]
+    pub fn permits_diagonal(&self, id: usize, next: usize, dx: isize, dy: isize, net: u32) -> bool {
+        let from = if dx > 0 { id } else { next };
+        let owner = self.diagonal[from][usize::from(dx == dy)];
+        owner == 0 || owner == net
+    }
+    pub fn at(&self, p: Point) -> usize {
+        let x = (((p.0 - self.origin.0) / self.pitch).round() as usize).min(self.nx - 1);
+        let y = (((p.1 - self.origin.1) / self.pitch).round() as usize).min(self.ny - 1);
+        y * self.nx + x
+    }
+    pub fn xy(&self, id: usize) -> Point {
+        let i = id % self.area;
+        (
+            self.origin.0 + (i % self.nx) as f64 * self.pitch,
+            self.origin.1 + (i / self.nx) as f64 * self.pitch,
+        )
+    }
+    fn visit(&self, (x, y): Point, (rx, ry): Point, mut f: impl FnMut(usize, Point)) {
+        let lo = self.at((x - rx, y - ry));
+        let hi = self.at((x + rx, y + ry));
+        for row in lo / self.nx..=hi / self.nx {
+            for col in lo % self.nx..=hi % self.nx {
+                let i = row * self.nx + col;
+                f(i, self.xy(i));
+            }
+        }
+    }
+    pub fn halo(&self, id: usize, mut f: impl FnMut(usize)) {
+        let center = id % self.area;
+        let (x, y) = ((center % self.nx) as isize, (center / self.nx) as isize);
+        let via = id >= self.holes;
+        for &(dx, dy, wire) in if via { &self.drill } else { &self.wire } {
+            let (xx, yy) = ((x + dx) as usize, (y + dy) as usize);
+            if xx >= self.nx || yy >= self.ny {
+                continue;
+            }
+            let at = yy * self.nx + xx;
+            f(self.holes + at);
+            if wire {
+                if via {
+                    for l in 0..self.layers.len() {
+                        f(l * self.area + at);
+                    }
+                } else {
+                    f(id - center + at);
+                }
+            }
+        }
+    }
+}

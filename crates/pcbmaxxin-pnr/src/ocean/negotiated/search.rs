@@ -1,0 +1,235 @@
+use super::grid::Cell;
+use super::{Goal, Grid, Job, Path, Rules};
+use pcbmaxxin_core::Board;
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+
+const DIRS: [(isize, isize, u32); 8] = [
+    (1, 0, 10),
+    (-1, 0, 10),
+    (0, 1, 10),
+    (0, -1, 10),
+    (1, 1, 14),
+    (1, -1, 14),
+    (-1, 1, 14),
+    (-1, -1, 14),
+];
+
+#[derive(Clone, Copy)]
+pub(super) enum Mode {
+    Negotiate(u32),
+    Legal,
+}
+
+impl Mode {
+    fn price(self, cell: Cell, net: u32) -> Option<u32> {
+        if cell.owner != 0 && cell.owner != net {
+            return None;
+        }
+        match self {
+            Self::Legal => (cell.demand == 0).then_some(0),
+            Self::Negotiate(price) => {
+                Some(cell.history as u32 + price * (cell.demand as u32).min(4))
+            }
+        }
+    }
+}
+
+pub(super) struct Search {
+    cost: Vec<u32>,
+    parent: Vec<u32>,
+    touched: Vec<usize>,
+    heap: BinaryHeap<Reverse<(u32, u32, usize)>>,
+    // Indexed by XY only, for the current net. Through vias are reusable,
+    // but no new hole may touch the drill clearance of a previous branch.
+    own_holes: Vec<u16>,
+    own_centers: Vec<bool>,
+}
+
+impl Search {
+    pub fn new(grid: &Grid) -> Self {
+        Self {
+            cost: vec![u32::MAX; grid.holes],
+            parent: vec![u32::MAX; grid.holes],
+            touched: vec![],
+            heap: BinaryHeap::new(),
+            own_holes: vec![0; grid.area],
+            own_centers: vec![false; grid.area],
+        }
+    }
+    pub fn reserve(&mut self, grid: &Grid, path: &Path, enable: bool) {
+        for &id in &path.drills {
+            self.own_centers[id - grid.holes] = enable;
+            grid.halo(id, |i| {
+                if i >= grid.holes {
+                    let c = &mut self.own_holes[i - grid.holes];
+                    if enable {
+                        *c += 1;
+                    } else {
+                        *c -= 1;
+                    }
+                }
+            });
+        }
+    }
+    #[inline]
+    fn step(&mut self, from: usize, to: usize, cost: u32, heuristic: u32) {
+        if cost < self.cost[to] {
+            if self.cost[to] == u32::MAX {
+                self.touched.push(to);
+            }
+            self.cost[to] = cost;
+            self.parent[to] = from as u32;
+            self.heap.push(Reverse((cost + heuristic, cost, to)));
+        }
+    }
+    pub fn route(
+        &mut self,
+        grid: &Grid,
+        board: &Board,
+        rules: &Rules,
+        job: &Job,
+        mode: Mode,
+        reverse: bool,
+    ) -> Option<Path> {
+        self.heap.clear();
+        for i in self.touched.drain(..) {
+            self.cost[i] = u32::MAX;
+        }
+        let (start, goal) = match job.goal {
+            Goal::Pin(other) if reverse => (other, Goal::Pin(job.start)),
+            _ => (job.start, job.goal),
+        };
+        let net = job.net;
+        let (nx, area) = (grid.nx, grid.area);
+        let target = match goal {
+            Goal::Pin(p) => Some((p.cell % nx, p.cell / nx)),
+            Goal::Plane => None,
+        };
+        let estimate = |x: usize, y: usize| {
+            target.map_or(0, |(tx, ty)| {
+                let (dx, dy) = (tx.abs_diff(x) as u32, ty.abs_diff(y) as u32);
+                (10 * dx.max(dy) + 4 * dx.min(dy)) * 6 / 5
+            })
+        };
+        for layer in 0..grid.layers.len() {
+            let id = start.cell + area * layer;
+            if start.mask & (1 << layer) != 0
+                && !grid.solid[start.cell]
+                && mode.price(grid.cells[id], net).is_some()
+            {
+                self.step(u32::MAX as usize, id, 0, 0);
+            }
+        }
+        let mut end = None;
+        let mut best = u32::MAX;
+        let mut expanded = 0;
+        while let Some(Reverse((f, g, id))) = self.heap.pop() {
+            if f >= best {
+                break;
+            }
+            if self.cost[id] != g {
+                continue;
+            }
+            expanded += 1;
+            if expanded > rules.expansions {
+                break;
+            }
+            let xy = id % area;
+            let layer = id / area;
+            let (x, y) = (xy % nx, xy / nx);
+            if let Goal::Pin(pin) = goal
+                && xy == pin.cell
+                && pin.mask & (1 << layer) != 0
+            {
+                end = Some((id, false));
+                break;
+            }
+            let reuse = self.own_centers[xy];
+            let via_price = if reuse {
+                Some(0)
+            } else if self.own_holes[xy] == 0 {
+                mode.price(grid.cells[grid.holes + xy], net).map(|p| p * 10)
+            } else {
+                None
+            };
+            if let Some(price) = via_price {
+                match goal {
+                    Goal::Plane => {
+                        let score = g + price + if reuse { 0 } else { 30 };
+                        if score < best && rules.in_plane(board, net, grid.xy(xy)) {
+                            end = Some((id, !reuse));
+                            best = score;
+                        }
+                    }
+                    Goal::Pin(_) => {
+                        let via_cost = if reuse { 1 } else { rules.via_steps };
+                        for other in 0..grid.layers.len() {
+                            if other == layer {
+                                continue;
+                            }
+                            let v = other * area + xy;
+                            if let Some(extra) = mode.price(grid.cells[v], net) {
+                                self.step(id, v, g + price + via_cost + extra, estimate(x, y));
+                            }
+                        }
+                    }
+                }
+            }
+            let prev = self.parent[id] as usize;
+            for (dx, dy, step) in DIRS {
+                let (u, v) = ((x as isize + dx) as usize, (y as isize + dy) as usize);
+                if u >= nx || v >= grid.ny {
+                    continue;
+                }
+                let pos = v * nx + u;
+                let next = layer * area + pos;
+                if grid.solid[pos] || g + step >= self.cost[next] {
+                    continue;
+                }
+                if step == 14 && !grid.permits_diagonal(id, next, dx, dy, net) {
+                    continue;
+                }
+                let Some(price) = mode.price(grid.cells[next], net) else {
+                    continue;
+                };
+                let bend =
+                    if prev != u32::MAX as usize && prev / area == layer && prev + next != 2 * id {
+                        6
+                    } else {
+                        0
+                    };
+                self.step(
+                    id,
+                    next,
+                    g + step + price + bend + grid.plane_cost[layer],
+                    estimate(u, v),
+                );
+            }
+        }
+        let (mut id, plane) = end?;
+        let mut path = Path::default();
+        if plane {
+            path.drills.push(grid.holes + id % area);
+        }
+        while id != u32::MAX as usize {
+            path.nodes.push(id);
+            let prev = self.parent[id] as usize;
+            if prev != u32::MAX as usize && prev / area != id / area && !self.own_centers[id % area]
+            {
+                let xy = id % area;
+                let p = grid.xy(xy);
+                if path.drills.iter().any(|&v| {
+                    let q = grid.xy(v);
+                    (p.0 - q.0).hypot(p.1 - q.1) < rules.diameter
+                }) {
+                    return None;
+                }
+                path.drills.push(grid.holes + xy);
+            }
+            id = prev;
+        }
+        path.nodes.reverse();
+        Some(path)
+    }
+}

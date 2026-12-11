@@ -148,6 +148,9 @@ enum Cmd {
         /// Use CUDA 8-direction batched octilinear wavefront for Stage 2 on RTX 3090
         #[arg(long)]
         gpu_wave: bool,
+        /// Use a fine-pitch negotiated search instead of the coarse portfolio.
+        #[arg(long, conflicts_with = "gpu_wave")]
+        negotiated: bool,
         #[arg(long)]
         drc: bool,
         #[arg(long)]
@@ -632,6 +635,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             shove_iters,
             place_seeds,
             gpu_wave,
+            negotiated,
             drc,
             render,
         } => {
@@ -650,14 +654,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     evaluate_board(&board, &knobs).0.hpwl_mm
                 );
             }
-            let summary: OceanSummary = run_ocean_routing(
-                &mut board,
-                &knobs,
-                universes,
-                pitch,
-                shove_iters,
-                gpu_wave,
-            );
+            let summary: OceanSummary = if negotiated {
+                use pcbmaxxin_pnr::ocean::negotiated::{Rules,route};
+                let rules=Rules::new(&knobs,pitch.clamp(0.025,0.10));
+                route(&mut board,&rules,knobs.route.max_iterations).ok_or("unsupported layer stack or grid too large")?
+            } else {
+                run_ocean_routing(&mut board, &knobs, universes, pitch, shove_iters, gpu_wave)
+            };
             stage_rules(&board_path, &output)?;
             board.save(&output)?;
             let (metrics, _) = evaluate_board(&board, &knobs);

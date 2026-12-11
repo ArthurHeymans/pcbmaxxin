@@ -385,16 +385,16 @@ impl Board {
             })
             .collect();
 
-        let edge_cuts: Vec<(f64, f64, f64, f64)> = ast
-            .graphics
-            .iter()
-            .filter(|g| g.layer.as_deref() == Some("Edge.Cuts"))
-            .filter_map(|g| {
-                let s = g.start?;
-                let e = g.end?;
-                Some((s[0], s[1], e[0], e[1]))
-            })
-            .collect();
+        let mut edge_cuts = Vec::new();
+        for g in ast.graphics.iter().filter(|g| g.layer.as_deref() == Some("Edge.Cuts")) {
+            let (Some([x, y]), Some([u, v])) = (g.start, g.end) else { continue };
+            // gr_rect stores opposite corners. The diagonal is not a cut.
+            if g.token == "gr_rect" {
+                edge_cuts.extend([(x,y,u,y), (u,y,u,v), (u,v,x,v), (x,v,x,y)]);
+            } else {
+                edge_cuts.push((x,y,u,v));
+            }
+        }
         let outline = extract_outline(ast)
             .or_else(|| extract_outline_from_cst(doc.cst().nodes.first()))
             .unwrap_or_else(|| fallback_outline(&footprints));
@@ -434,7 +434,7 @@ impl Board {
                     nodes.iter().filter(|n| list_head(n) == Some("xy")).filter_map(node_xy).collect::<Vec<_>>()
                 }).filter(|ring| ring.len() >= 3).collect();
                 if !contours.is_empty() {
-                    fills.push((name.to_owned(), Pour {layer: layer.to_owned(), contours}));
+                    fills.push((name.to_owned(), Pour {layer: layer.to_owned(), priority: 0, contours}));
                 }
             }
         }
@@ -809,6 +809,7 @@ fn is_teardrop_zone(node: &Node) -> bool {
 #[derive(Clone, Debug)]
 pub struct Pour {
     pub layer: String,
+    pub priority: u32,
     contours: Vec<Vec<(f64, f64)>>,
 }
 
@@ -922,8 +923,11 @@ fn extract_zone_layers_from_cst(
                     if !entry.iter().any(|l| l == lname) {
                         entry.push(lname.to_owned());
                     }
+                    let priority = children(z_items, "priority").next()
+                        .and_then(|items| items.get(1)).and_then(atom_str)
+                        .and_then(|s| s.parse().ok()).unwrap_or_default();
                     pours.entry(net_id).or_default().push(Pour {
-                        layer: lname.to_owned(),
+                        layer: lname.to_owned(), priority,
                         contours: contours.clone(),
                     });
                 }
