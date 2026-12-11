@@ -163,6 +163,21 @@ pub struct KeepoutZone {
     pub layers: Vec<String>,
     pub no_tracks: bool,
     pub no_vias: bool,
+    #[serde(default)]
+    contours: Vec<Vec<(f64, f64)>>,
+}
+
+impl KeepoutZone {
+    /// A disk must be entirely outside a keepout. Interior cutouts are
+    /// usable; a board-wide guard ring is not a board-wide obstacle.
+    pub fn intersects_disk(&self,x:f64,y:f64,radius:f64)->bool {
+        if self.contours.is_empty() {
+            let dx=(self.rect.x0-x).max(x-self.rect.x1).max(0.);
+            let dy=(self.rect.y0-y).max(y-self.rect.y1).max(0.);
+            return dx.hypot(dy)<=radius;
+        }
+        !matches!(disk_location(&self.contours,x,y,radius),DiskLocation::Outside)
+    }
 }
 
 /// Copper artwork requires electrical clearance. Mask graphics instead
@@ -204,6 +219,10 @@ impl Board {
 
     pub fn from_doc(doc: PcbDocument) -> Result<Self, CoreError> {
         let ast = doc.ast();
+        if let Some(Node::List {items, ..})=doc.cst().nodes.first()
+            && items.iter().any(|n| list_head(n)==Some("module")) {
+            return Err(CoreError::Board("legacy KiCad module syntax: save a copy in KiCad 8 or later before routing".into()));
+        }
 
         let copper_layers: Vec<CopperLayer> = ast
             .layers
@@ -775,6 +794,7 @@ fn parse_keepout_zone(node: &Node, fp: Option<&Footprint>) -> Option<KeepoutZone
     let mut y0 = f64::INFINITY;
     let mut x1 = f64::NEG_INFINITY;
     let mut y1 = f64::NEG_INFINITY;
+    let mut contours = Vec::new();
     for c in z_items {
         if list_head(c) != Some("polygon") {
             continue;
@@ -789,6 +809,7 @@ fn parse_keepout_zone(node: &Node, fp: Option<&Footprint>) -> Option<KeepoutZone
             let Node::List { items: pts, .. } = sub else {
                 continue;
             };
+            let mut contour = Vec::new();
             for pt in pts {
                 if list_head(pt) == Some("xy")
                     && let Some((lx, ly)) = node_xy(pt)
@@ -801,12 +822,14 @@ fn parse_keepout_zone(node: &Node, fp: Option<&Footprint>) -> Option<KeepoutZone
                     } else {
                         (lx, ly)
                     };
+                    contour.push((wx,wy));
                     x0 = x0.min(wx);
                     y0 = y0.min(wy);
                     x1 = x1.max(wx);
                     y1 = y1.max(wy);
                 }
             }
+            if contour.len()>=3 {contours.push(contour);}
         }
     }
 
@@ -815,6 +838,7 @@ fn parse_keepout_zone(node: &Node, fp: Option<&Footprint>) -> Option<KeepoutZone
         layers,
         no_tracks,
         no_vias,
+        contours,
     })
 }
 
@@ -872,8 +896,15 @@ impl Pour {
     /// Even-odd containment handles concavity and interior cutouts. Require the
     /// whole annulus to fit, not just its center.
     pub fn contains_disk(&self, x: f64, y: f64, radius: f64) -> bool {
+        matches!(disk_location(&self.contours,x,y,radius),DiskLocation::Inside)
+    }
+}
+
+enum DiskLocation { Inside, Outside, Crossing }
+
+fn disk_location(contours:&[Vec<(f64,f64)>], x:f64,y:f64,radius:f64)->DiskLocation {
         let mut inside = false;
-        for ring in &self.contours {
+        for ring in contours {
             for (&(ax, ay), &(bx, by)) in ring.iter().zip(ring.iter().cycle().skip(1)) {
                 let (dx, dy) = (bx - ax, by - ay);
                 let length2 = dx * dx + dy * dy;
@@ -881,7 +912,7 @@ impl Pour {
                 if radius > 0. && y >= ay.min(by) - radius && y <= ay.max(by) + radius {
                     let t = (((x - ax) * dx + (y - ay) * dy) / length2).clamp(0.0, 1.0);
                     if (x - ax - t * dx).hypot(y - ay - t * dy) < radius {
-                        return false;
+                        return DiskLocation::Crossing;
                     }
                 }
                 if (ay > y) != (by > y) && x < ax + dx * (y - ay) / dy {
@@ -889,8 +920,7 @@ impl Pour {
                 }
             }
         }
-        inside
-    }
+        if inside {DiskLocation::Inside} else {DiskLocation::Outside}
 }
 
 fn children<'a>(nodes: &'a [Node], head: &'a str) -> impl Iterator<Item = &'a [Node]> {

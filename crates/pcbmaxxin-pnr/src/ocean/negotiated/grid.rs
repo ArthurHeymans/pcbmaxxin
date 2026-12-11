@@ -259,14 +259,10 @@ impl Grid {
                 rect.center(),
                 (0.5 * rect.width() + via, 0.5 * rect.height() + via),
                 |id, (x, y)| {
-                    let d = (rect.x0 - x)
-                        .max(x - rect.x1)
-                        .max(0.)
-                        .hypot((rect.y0 - y).max(y - rect.y1).max(0.));
-                    if ko.no_vias && d < via + 0.001 {
+                    if ko.no_vias && ko.intersects_disk(x,y,via+0.001) {
                         cells[holes + id].block(0);
                     }
-                    if ko.no_tracks && d < radius + 0.001 {
+                    if ko.no_tracks && ko.intersects_disk(x,y,radius+0.001) {
                         for (i, l) in grid.layers.iter().enumerate() {
                             if ko.layers.is_empty()
                                 || ko.layers.iter().any(|s| s == l || s == "*.Cu")
