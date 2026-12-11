@@ -57,6 +57,10 @@ impl Rules {
             serde_json::Value::Null
         };
         let limits = &json["board"]["design_settings"]["rules"];
+        // Standalone boards use KiCad's default 0.20 mm width and gap.
+        // Existing copper is not evidence that smaller widths are legal.
+        let standalone = !explicit && json.is_null();
+        let default_min = if standalone { 0.20 } else { 0. };
         let min = |key: &str, default: f64| limits[key].as_f64().unwrap_or(default);
         let min_drill = min("min_through_hole_diameter", 0.3);
         let min_ring = min("min_via_annular_width", 0.1);
@@ -77,7 +81,7 @@ impl Rules {
                 }
             }
             width = width
-                .max(min("min_track_width", 0.))
+                .max(min("min_track_width", default_min))
                 .max(min("min_connection", 0.));
             drill = drill.max(min_drill);
             diameter = diameter.max(min_dia).max(drill + 2. * min_ring);
@@ -95,7 +99,7 @@ impl Rules {
         {
             return Err("invalid routing dimensions or dimensions below fabrication limits".into());
         }
-        let clearance = k.clearance_mm.max(min("min_clearance", 0.));
+        let clearance = k.clearance_mm.max(min("min_clearance", default_min));
         let dense = board.footprints.iter().any(|f| {
             f.pads
                 .iter()
@@ -314,7 +318,7 @@ fn requests(grid: &Grid, board: &Board, rules: &Rules) -> Vec<Net> {
             let mut cell = grid.at(center);
             let mask = if pad.thru_hole {
                 all
-            } else if fp.side == Side::Front {
+            } else if pad.copper_side.unwrap_or(fp.side) == Side::Front {
                 1
             } else {
                 1 << (grid.layers.len() - 1)

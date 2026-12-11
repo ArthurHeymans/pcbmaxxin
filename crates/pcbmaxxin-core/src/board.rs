@@ -68,6 +68,9 @@ pub struct Pad {
     pub heatsink: bool,
     #[serde(default)]
     pub mask_margin: f64,
+    /// A footprint can carry an SMD land on the opposite face.
+    #[serde(default)]
+    pub copper_side: Option<Side>,
     #[serde(default)]
     pub clearance: f64,
     /// Conservative local obstacle extents, separate from a custom pad's
@@ -332,6 +335,11 @@ impl Board {
                             },
                             heatsink: p.property.as_deref() == Some("pad_prop_heatsink"),
                             mask_margin: p.solder_mask_margin.unwrap_or_default(),
+                            copper_side: p.layers.iter().find_map(|l| match l.as_str() {
+                                "F.Cu" => Some(Side::Front),
+                                "B.Cu" => Some(Side::Back),
+                                _ => None,
+                            }),
                             clearance: p.clearance.unwrap_or_default(),
                             polygon_half_size: custom.get(&(index, pad_idx)).copied().unwrap_or_default(),
                             rot_deg: pad_rot,

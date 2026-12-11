@@ -139,7 +139,7 @@ impl Grid {
                 let margin = via.max(radius + pitch * std::f64::consts::SQRT_2) + gap;
                 let layers = if pad.thru_hole {
                     bit_all
-                } else if fp.side == Side::Front {
+                } else if pad.copper_side.unwrap_or(fp.side) == Side::Front {
                     1
                 } else {
                     1 << (grid.layers.len() - 1)

@@ -67,7 +67,7 @@ pub fn repair_planes(
                     net_id: pad.net_id,
                     layer_mask: if pad.thru_hole {
                         3
-                    } else if fp.side == Side::Front {
+                    } else if pad.copper_side.unwrap_or(fp.side) == Side::Front {
                         1
                     } else {
                         2
