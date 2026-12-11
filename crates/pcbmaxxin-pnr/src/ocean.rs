@@ -636,10 +636,13 @@ pub fn run_ocean_routing(
             .min_by_key(|r| (r.unrouted, r.congested, r.vias, r.length_steps, r.universe_id))
             .unwrap()
     } else {
-        let u_via_steps = ((base_via_cost_mm / pitch) * 10.0).round() as u32;
         (0..num_u)
             .into_par_iter()
             .map(|u_id| {
+                // Sweep via cost (32, 44, 56, 68 mm) and rank by `unrouted*25 + vias` so we never
+                // pay 80+ extra vias for 1 connection when 0.0625mm micro-rescue handles the tail!
+                let u_via_mm = base_via_cost_mm + (u_id % 4) as f64 * 12.0;
+                let u_via_steps = ((u_via_mm / pitch) * 10.0).round() as u32;
                 run_single_universe(
                     u_id,
                     nx,
@@ -657,7 +660,15 @@ pub fn run_ocean_routing(
                     u_via_steps,
                 )
             })
-            .min_by_key(|r| (r.unrouted, r.congested, r.vias, r.length_steps, r.universe_id))
+            .min_by_key(|r| {
+                (
+                    r.congested,
+                    r.unrouted * 25 + r.vias,
+                    r.unrouted,
+                    r.length_steps,
+                    r.universe_id,
+                )
+            })
             .unwrap()
     };
 
@@ -5756,16 +5767,55 @@ fn micro_rescue_unconnected(
                 sig_vias.extend(new_v);
                 rebuild_obs(&mut local_obs, sig_vias);
 
+                // Merge any pair of ripped chains of the same net that met at a deleted via so
+                // rerouting goes end-to-end instead of trying to land on the deleted via's old spot!
+                let mut reroute_tasks: Vec<(u32, (f64, f64), u32, (f64, f64), u32)> = ripped
+                    .iter()
+                    .map(|b| {
+                        let bli = sig_layers.iter().position(|l| l == &b.layer).unwrap_or(0);
+                        let bm = 1u32 << bli;
+                        (b.net_id, b.start, bm, b.end, bm)
+                    })
+                    .collect();
+                let mut merged = true;
+                while merged {
+                    merged = false;
+                    'merge_loop: for i in 0..reroute_tasks.len() {
+                        for j in (i + 1)..reroute_tasks.len() {
+                            if reroute_tasks[i].0 != reroute_tasks[j].0 {
+                                continue;
+                            }
+                            let (nid, a0, am0, a1, am1) = reroute_tasks[i];
+                            let (_, b0, bm0, b1, bm1) = reroute_tasks[j];
+                            let joined = if (a1.0 - b0.0).hypot(a1.1 - b0.1) < 0.08 {
+                                Some((nid, a0, am0, b1, bm1))
+                            } else if (a1.0 - b1.0).hypot(a1.1 - b1.1) < 0.08 {
+                                Some((nid, a0, am0, b0, bm0))
+                            } else if (a0.0 - b0.0).hypot(a0.1 - b0.1) < 0.08 {
+                                Some((nid, a1, am1, b1, bm1))
+                            } else if (a0.0 - b1.0).hypot(a0.1 - b1.1) < 0.08 {
+                                Some((nid, a1, am1, b0, bm0))
+                            } else {
+                                None
+                            };
+                            if let Some(nt) = joined {
+                                reroute_tasks[i] = nt;
+                                reroute_tasks.remove(j);
+                                merged = true;
+                                break 'merge_loop;
+                            }
+                        }
+                    }
+                }
+
                 let mut all_blockers_ok = true;
-                for b in &ripped {
-                    let bli = sig_layers.iter().position(|l| l == &b.layer).unwrap_or(0);
-                    let bmask = 1u32 << bli;
+                for (bnid, bs, bsm, be, bem) in reroute_tasks {
                     if let Some((b_ch, b_v)) = local_micro_astar(
-                        b.net_id,
-                        b.start,
-                        bmask,
-                        b.end,
-                        bmask,
+                        bnid,
+                        bs,
+                        bsm,
+                        be,
+                        bem,
                         chains,
                         None,
                         sig_vias,
@@ -5778,7 +5828,7 @@ fn micro_rescue_unconnected(
                         0.215,
                         knobs.route.trace_width_mm + 0.04,
                         true,
-                        4.5,
+                        5.0,
                     ) {
                         chains.extend(b_ch);
                         sig_vias.extend(b_v);
