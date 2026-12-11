@@ -379,16 +379,26 @@ pub fn run_delaunay_routing(board: &mut Board, knobs: &Knobs) -> Result<RouteSum
         }
     }
 
-    // 4. Build Prim-MST 2-pin connections per signal net.
+    // 4. Identify copper-pour power/ground plane nets (internal plane or >= 2 poured layers).
+    //    These get short local fanout stubs + stitching vias instead of giant signal spiderwebs.
     let ignored: HashSet<&str> = knobs.route.ignore_nets.iter().map(String::as_str).collect();
+    let mut plane_nets: HashSet<u32> = HashSet::new();
+    for (&net_id, z_layers) in &board.zone_layers_by_net {
+        let has_internal = z_layers.iter().any(|l| l.starts_with("In"));
+        if has_internal || z_layers.len() >= 2 {
+            plane_nets.insert(net_id);
+        }
+    }
+    for net in &board.nets {
+        if ignored.contains(net.name.as_str()) {
+            plane_nets.insert(net.id);
+        }
+    }
+
+    // Build Prim-MST 2-pin connections per non-plane signal net.
     let mut net_pads: HashMap<u32, Vec<usize>> = HashMap::new();
     for (pidx, info) in pads.iter().enumerate() {
-        if info.net_id == 0 {
-            continue;
-        }
-        if let Some(name) = board.net_name_by_id.get(&info.net_id)
-            && ignored.contains(name.as_str())
-        {
+        if info.net_id == 0 || plane_nets.contains(&info.net_id) {
             continue;
         }
         net_pads.entry(info.net_id).or_default().push(pidx);
@@ -482,6 +492,74 @@ pub fn run_delaunay_routing(board: &mut Board, knobs: &Knobs) -> Result<RouteSum
     let max_iters = knobs.route.max_iterations.max(1);
     let mut iterations = 0usize;
     let mut remaining_overuse = 0usize;
+
+    // 5a. Zone-aware power/ground plane fanout:
+    //     Drop short local stubs + stitching vias from SMD pads on plane_nets to nearest
+    //     cleared triangle centroid so they connect cleanly to internal power/GND planes.
+    let mut plane_segments: Vec<TrackSegment> = Vec::new();
+    let mut plane_vias: Vec<Via> = Vec::new();
+    for info in &pads {
+        if !plane_nets.contains(&info.net_id) {
+            continue;
+        }
+        // Through-hole pads already connect to internal planes directly.
+        if info.layer_mask == all_layers_mask && nlayers > 1 {
+            continue;
+        }
+        let pad_layer_name = &layers[info.default_layer];
+        // If this net already has a copper pour on the pad's own layer, no stub/via needed.
+        if board
+            .zone_layers_by_net
+            .get(&info.net_id)
+            .is_some_and(|zl| zl.iter().any(|l| l == pad_layer_name))
+        {
+            continue;
+        }
+        // Find nearest cleared, unoccupied via face within 3.5 mm.
+        let bx = (info.x / bucket_sz).floor() as i32;
+        let by = (info.y / bucket_sz).floor() as i32;
+        let mut best: Option<(f64, usize)> = None;
+        for dy in -3..=3 {
+            for dx in -3..=3 {
+                if let Some(cands) = via_buckets.get(&(bx + dx, by + dy)) {
+                    for &f in cands {
+                        if face_via_occ[f] > 0 {
+                            continue;
+                        }
+                        let d = (info.x - face_xy[f].0).hypot(info.y - face_xy[f].1);
+                        if d <= 3.5 && best.is_none_or(|(bd, _)| d < bd) {
+                            best = Some((d, f));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some((_, f)) = best {
+            let (fx, fy) = face_xy[f];
+            plane_segments.push(TrackSegment {
+                x0: info.x,
+                y0: info.y,
+                x1: fx,
+                y1: fy,
+                width: knobs.route.trace_width_mm,
+                layer: pad_layer_name.clone(),
+                net_id: info.net_id,
+            });
+            plane_vias.push(Via {
+                x: fx,
+                y: fy,
+                size: knobs.route.via_diameter_mm,
+                drill: knobs.route.via_drill_mm,
+                net_id: info.net_id,
+            });
+            for &fc in &face_via_conflicts[f] {
+                face_via_occ[fc] = face_via_occ[fc].saturating_add(1);
+                face_via_net[fc] = info.net_id;
+            }
+            occ[face_node(info.default_layer, f)] =
+                occ[face_node(info.default_layer, f)].saturating_add(1);
+        }
+    }
 
     let path_has_crossing = |path: &[usize], net_id: u32, fc: &[Vec<FaceChord>]| -> bool {
         for w in path.windows(3) {
@@ -830,9 +908,9 @@ pub fn run_delaunay_routing(board: &mut Board, knobs: &Knobs) -> Result<RouteSum
         }
     }
 
-    // 8. Emit clean KiCad segments and vias from direct chord paths.
-    let mut segments = Vec::new();
-    let mut vias = Vec::new();
+    // 8. Emit clean KiCad segments and vias from direct chord paths + power-plane fanout.
+    let mut segments = plane_segments;
+    let mut vias = plane_vias;
     let mut routed_connections = 0usize;
 
     for (p_idx, (conn, path)) in connections.iter().zip(chord_paths.iter()).enumerate() {

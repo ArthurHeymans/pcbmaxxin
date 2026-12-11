@@ -136,6 +136,8 @@ pub struct Board {
     pub copper_layers: Vec<CopperLayer>,
     pub nets: Vec<Net>,
     pub net_name_by_id: HashMap<u32, String>,
+    /// Copper zone pour layers per net ID (non-keepout zones).
+    pub zone_layers_by_net: HashMap<u32, Vec<String>>,
     pub footprints: Vec<Footprint>,
     pub segments: Vec<TrackSegment>,
     pub vias: Vec<Via>,
@@ -278,6 +280,8 @@ impl Board {
 
         let net_name_by_id: HashMap<u32, String> =
             nets.iter().map(|n| (n.id, n.name.clone())).collect();
+        let zone_layers_by_net =
+            extract_zone_layers_from_cst(doc.cst().nodes.first(), &net_id_by_name);
 
         let segments: Vec<TrackSegment> = ast
             .segments
@@ -322,6 +326,7 @@ impl Board {
             copper_layers,
             nets,
             net_name_by_id,
+            zone_layers_by_net,
             footprints,
             segments,
             vias,
@@ -555,6 +560,71 @@ fn extract_courtyards_from_cst(root: Option<&Node>) -> Vec<Option<(f64, f64)>> {
             (max_x > 1e-3 && max_y > 1e-3).then_some((max_x, max_y))
         })
         .collect()
+}
+
+fn extract_zone_layers_from_cst(
+    root: Option<&Node>,
+    net_id_by_name: &HashMap<String, u32>,
+) -> HashMap<u32, Vec<String>> {
+    let mut map: HashMap<u32, Vec<String>> = HashMap::new();
+    let Some(Node::List { items, .. }) = root else {
+        return map;
+    };
+    for node in items {
+        if list_head(node) != Some("zone") {
+            continue;
+        }
+        let Node::List { items: z_items, .. } = node else {
+            continue;
+        };
+        // Skip keepout zones.
+        if z_items.iter().any(|c| list_head(c) == Some("keepout")) {
+            continue;
+        }
+        // Extract net ID (KiCad 10: `(net "Name")`, KiCad 8/9: `(net 1)` + `(net_name "Name")`).
+        let mut net_id = 0u32;
+        for c in z_items {
+            match list_head(c) {
+                Some("net_name") => {
+                    if let Node::List { items: ni, .. } = c
+                        && let Some(name) = ni.get(1).and_then(atom_str)
+                        && let Some(&id) = net_id_by_name.get(name)
+                    {
+                        net_id = id;
+                    }
+                }
+                Some("net") => {
+                    if let Node::List { items: ni, .. } = c
+                        && let Some(tok) = ni.get(1).and_then(atom_str)
+                    {
+                        if let Ok(code) = tok.parse::<u32>() {
+                            if code > 0 && net_id == 0 {
+                                net_id = code;
+                            }
+                        } else if let Some(&id) = net_id_by_name.get(tok) {
+                            net_id = id;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if net_id == 0 {
+            continue;
+        }
+        for c in z_items {
+            if list_head(c) == Some("layer")
+                && let Node::List { items: li, .. } = c
+                && let Some(lname) = li.get(1).and_then(atom_str)
+            {
+                let entry = map.entry(net_id).or_default();
+                if !entry.iter().any(|l| l == lname) {
+                    entry.push(lname.to_owned());
+                }
+            }
+        }
+    }
+    map
 }
 
 fn extract_pad_nets_from_cst(root: Option<&Node>) -> Vec<Vec<Option<String>>> {
