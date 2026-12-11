@@ -310,6 +310,8 @@ pub fn run_ocean_routing(
 
     type PadEntry = ((f64, f64), u32);
     let mut pads_by_net: HashMap<u32, Vec<PadEntry>> = HashMap::new();
+    let mut raw_pad_pts: Vec<(u32, f64, f64, u32)> = Vec::new();
+    let mut port_to_raw: HashMap<(u32, i32, i32), (f64, f64, u32)> = HashMap::new();
     let mut unstitched_plane_pads: Vec<(u32, String, (f64, f64), u32)> = Vec::new();
     for fp in &board.footprints {
         let smd_mask = 1u32
@@ -348,10 +350,13 @@ pub fn run_ocean_routing(
                     continue;
                 }
             }
+            raw_pad_pts.push((pad.net_id, pos.0, pos.1, mask));
             let (route_pos, route_mask) = if let Some(&(ex, ey, elayer, _)) =
                 escape_by_pad.get(&(fp.refdes.as_str(), pad.name.as_str()))
             {
                 let emask = layer_idx_of(elayer).map_or(mask, |li| 1u32 << li);
+                let key = (pad.net_id, (ex * 100.0).round() as i32, (ey * 100.0).round() as i32);
+                port_to_raw.insert(key, (pos.0, pos.1, mask));
                 ((ex, ey), emask)
             } else {
                 (pos, mask)
@@ -987,6 +992,7 @@ pub fn run_ocean_routing(
         &mut sig_vias,
         &obstacles,
         &sig_layers,
+        &raw_pad_pts,
         knobs.route.clearance_mm,
     );
     // Rebuild obstacle list's signal vias to match surviving `sig_vias` after via elimination.
@@ -1094,15 +1100,16 @@ pub fn run_ocean_routing(
             &mut sig_vias,
             &obstacles,
             &sig_layers,
+            &raw_pad_pts,
             knobs.route.clearance_mm,
         );
     }
 
     // Hard 0-short / 0-crossing commit guard: never emit a chain that physically shorts or
     // crosses another net (prefer unrouted over a short/crossing!).
-    prune_hard_shorts(&mut chains, &mut sig_vias, &obstacles, &sig_layers);
+    prune_hard_shorts(&mut chains, &mut sig_vias, &obstacles, &sig_layers, &raw_pad_pts);
 
-    // Closed-loop rstar clearance polish + 2-cycle Stage 2C True Connected-Component Soft-Shovable Rescue!
+    // Closed-loop rstar clearance polish + 2-cycle Stage 2C True Connected-Component Raw-Pad Rescue!
     if !chains.is_empty() {
         ripup_clearance_violators(
             &mut chains,
@@ -1118,6 +1125,7 @@ pub fn run_ocean_routing(
         for _cycle in 0..2 {
             let added = rescue_unconnected_conns(
                 &conns,
+                &port_to_raw,
                 &mut chains,
                 &mut sig_vias,
                 &obstacles,
@@ -1150,10 +1158,11 @@ pub fn run_ocean_routing(
                 &mut sig_vias,
                 &obstacles,
                 &sig_layers,
+                &raw_pad_pts,
                 knobs.route.clearance_mm,
             );
             sync_via_obstacles(&mut obstacles, &sig_vias);
-            prune_hard_shorts(&mut chains, &mut sig_vias, &obstacles, &sig_layers);
+            prune_hard_shorts(&mut chains, &mut sig_vias, &obstacles, &sig_layers, &raw_pad_pts);
             sync_via_obstacles(&mut obstacles, &sig_vias);
             if added == 0 {
                 break;
@@ -1181,7 +1190,7 @@ pub fn run_ocean_routing(
                 140,
             );
         }
-        prune_hard_shorts(&mut chains, &mut sig_vias, &obstacles, &sig_layers);
+        prune_hard_shorts(&mut chains, &mut sig_vias, &obstacles, &sig_layers, &raw_pad_pts);
         sync_via_obstacles(&mut obstacles, &sig_vias);
     }
 
@@ -1954,7 +1963,7 @@ where
                     break;
                 }
                 expansions += 1;
-                let max_exp = if nx > 500 { 260_000 } else { 100_000 };
+                let max_exp = if nx > 500 { 140_000 } else { 100_000 };
                 if expansions > max_exp {
                     break;
                 }
@@ -2648,6 +2657,7 @@ fn eliminate_redundant_vias(
     sig_vias: &mut Vec<Via>,
     obstacles: &[StaticObs],
     sig_layers: &[String],
+    raw_pad_pts: &[(u32, f64, f64, u32)],
     clearance_mm: f64,
 ) -> usize {
     if sig_vias.is_empty() || sig_layers.len() < 2 {
@@ -2792,21 +2802,28 @@ fn eliminate_redundant_vias(
         }
     }
 
-    // Prune any signal via that no longer connects chains on >= 2 distinct layers!
+    // Prune any signal via that no longer connects copper (chains OR same-net pads) on >= 2 distinct layers!
     let before = sig_vias.len();
     sig_vias.retain(|v| {
-        let mut layers_seen: HashSet<&str> = HashSet::new();
+        let mut layer_mask: u32 = 0;
         for ch in chains.iter() {
             if ch.net_id != v.net_id {
                 continue;
             }
-            if (ch.start.0 - v.x).hypot(ch.start.1 - v.y) < 0.05
-                || (ch.end.0 - v.x).hypot(ch.end.1 - v.y) < 0.05
+            if (ch.start.0 - v.x).hypot(ch.start.1 - v.y) < 0.08
+                || (ch.end.0 - v.x).hypot(ch.end.1 - v.y) < 0.08
             {
-                layers_seen.insert(ch.layer.as_str());
+                if let Some(li) = sig_layers.iter().position(|l| l == &ch.layer) {
+                    layer_mask |= 1u32 << li;
+                }
             }
         }
-        layers_seen.len() >= 2
+        for &(nid, px, py, pmask) in raw_pad_pts {
+            if nid == v.net_id && (px - v.x).hypot(py - v.y) < 0.25 {
+                layer_mask |= pmask;
+            }
+        }
+        layer_mask.count_ones() >= 2
     });
     let _ = moved;
     before.saturating_sub(sig_vias.len())
@@ -2849,6 +2866,7 @@ fn prune_hard_shorts(
     sig_vias: &mut Vec<Via>,
     obstacles: &[StaticObs],
     sig_layers: &[String],
+    raw_pad_pts: &[(u32, f64, f64, u32)],
 ) {
     let obs_items: Vec<ObsTreeItem> = obstacles
         .iter()
@@ -2926,22 +2944,30 @@ fn prune_hard_shorts(
         idx += 1;
         keep
     });
-    // Iteratively prune orphaned signal vias AND any chain left dangling at a deleted via!
+    // Iteratively prune orphaned signal vias AND any chain left dangling at a deleted via
+    // (preserving via-in-pad connections that link a trace on B.Cu to a same-net SMD pad on F.Cu!).
     loop {
         let mut dead_vias: Vec<(u32, f64, f64)> = Vec::new();
         sig_vias.retain(|v| {
-            let mut layers_seen: HashSet<&str> = HashSet::new();
+            let mut layer_mask: u32 = 0;
             for ch in chains.iter() {
                 if ch.net_id != v.net_id {
                     continue;
                 }
-                if (ch.start.0 - v.x).hypot(ch.start.1 - v.y) < 0.05
-                    || (ch.end.0 - v.x).hypot(ch.end.1 - v.y) < 0.05
+                if (ch.start.0 - v.x).hypot(ch.start.1 - v.y) < 0.08
+                    || (ch.end.0 - v.x).hypot(ch.end.1 - v.y) < 0.08
                 {
-                    layers_seen.insert(ch.layer.as_str());
+                    if let Some(li) = sig_layers.iter().position(|l| l == &ch.layer) {
+                        layer_mask |= 1u32 << li;
+                    }
                 }
             }
-            let alive = layers_seen.len() >= 2;
+            for &(nid, px, py, pmask) in raw_pad_pts {
+                if nid == v.net_id && (px - v.x).hypot(py - v.y) < 0.25 {
+                    layer_mask |= pmask;
+                }
+            }
+            let alive = layer_mask.count_ones() >= 2;
             if !alive {
                 dead_vias.push((v.net_id, v.x, v.y));
             }
@@ -3247,6 +3273,7 @@ fn ripup_clearance_violators(
 #[allow(clippy::too_many_arguments)]
 fn rescue_unconnected_conns(
     conns: &[Pin2Pin],
+    port_to_raw: &HashMap<(u32, i32, i32), (f64, f64, u32)>,
     chains: &mut Vec<OctiChain>,
     sig_vias: &mut Vec<Via>,
     obstacles: &[StaticObs],
@@ -3260,22 +3287,39 @@ fn rescue_unconnected_conns(
     // Collect per-net terminals + current chain endpoints and find disconnected components via union-find.
     let mut nodes_by_net: HashMap<u32, Vec<((f64, f64), u32)>> = HashMap::new();
     let mut name_by_net: HashMap<u32, String> = HashMap::new();
+    let resolve_unrouted_term = |net_id: u32, pt: (f64, f64), mask: u32| -> ((f64, f64), u32) {
+        let already_touched = chains.iter().any(|ch| {
+            ch.net_id == net_id
+                && ((ch.start.0 - pt.0).hypot(ch.start.1 - pt.1) < 0.12
+                    || (ch.end.0 - pt.0).hypot(ch.end.1 - pt.1) < 0.12)
+        });
+        if !already_touched {
+            let key = (net_id, (pt.0 * 100.0).round() as i32, (pt.1 * 100.0).round() as i32);
+            if let Some(&(rx, ry, rmask)) = port_to_raw.get(&key) {
+                // Fall back to RAW pad position so trapped QFP pins can escape INWARD into the QFP belly!
+                return ((rx, ry), rmask);
+            }
+        }
+        (pt, mask)
+    };
     for c in conns {
         name_by_net
             .entry(c.net_id)
             .or_insert_with(|| c.net_name.clone());
         let list = nodes_by_net.entry(c.net_id).or_default();
+        let (s_pt, s_mask) = resolve_unrouted_term(c.net_id, c.src_xy, c.src_layers);
         if !list
             .iter()
-            .any(|&(p, _)| (p.0 - c.src_xy.0).hypot(p.1 - c.src_xy.1) < 0.10)
+            .any(|&(p, _)| (p.0 - s_pt.0).hypot(p.1 - s_pt.1) < 0.10)
         {
-            list.push((c.src_xy, c.src_layers));
+            list.push((s_pt, s_mask));
         }
+        let (d_pt, d_mask) = resolve_unrouted_term(c.net_id, c.dst_xy, c.dst_layers);
         if !list
             .iter()
-            .any(|&(p, _)| (p.0 - c.dst_xy.0).hypot(p.1 - c.dst_xy.1) < 0.10)
+            .any(|&(p, _)| (p.0 - d_pt.0).hypot(p.1 - d_pt.1) < 0.10)
         {
-            list.push((c.dst_xy, c.dst_layers));
+            list.push((d_pt, d_mask));
         }
     }
 
