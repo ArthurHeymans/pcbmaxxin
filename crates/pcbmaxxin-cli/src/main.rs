@@ -205,6 +205,21 @@ fn load_knobs(path: Option<&PathBuf>) -> Result<Knobs, Box<dyn std::error::Error
     }
 }
 
+fn stage_rules(input: &std::path::Path, output: &std::path::Path) -> std::io::Result<()> {
+    for ext in ["kicad_pro", "kicad_dru"] {
+        let src = input.with_extension(ext);
+        let dst = output.with_extension(ext);
+        if src != dst && src.try_exists()? {
+            if !dst.try_exists()? {
+                std::fs::copy(&src, &dst)?;
+            } else if std::fs::read(&src)? != std::fs::read(&dst)? {
+                return Err(std::io::Error::other(format!("conflicting project rules: {}", dst.display())));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
 
@@ -522,7 +537,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         } => {
             let t0 = std::time::Instant::now();
             let mut board = Board::load(&board_path)?;
-            let knobs = load_knobs(knobs_path.as_ref())?;
+            let mut knobs = load_knobs(knobs_path.as_ref())?;
+            if knobs_path.is_none() {
+                knobs.infer_from_board(&board, &board_path);
+            }
             board.strip_routes();
 
             let tmp = std::env::temp_dir().join("pcbmaxxin-freeroute");
@@ -549,7 +567,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 "freerouting"
             };
             let (fr_segs, fr_vias) = import_specctra_ses(&mut board, &knobs, &ses_path)?;
+            if fr_segs == 0 && fr_vias == 0 {
+                return Err("Specctra session contained no imported routing".into());
+            }
             board.append_routes(pwr_segs, pwr_vias);
+            stage_rules(&board_path, &output)?;
             board.save(&output)?;
 
             let (metrics, _) = evaluate_board(&board, &knobs);
@@ -596,7 +618,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             if place_seeds > 0 {
                 let ps = run_placement(&mut board, &knobs, place_seeds, gpu_available())?;
-                println!(
+                eprintln!(
                     "GPU Place ({} seeds, backend {}): {:.1} ms (HPWL {:.1} mm)",
                     place_seeds,
                     ps.backend,
@@ -612,21 +634,19 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 shove_iters,
                 gpu_wave,
             );
+            stage_rules(&board_path, &output)?;
             board.save(&output)?;
-            // Mirror sibling `.kicad_pro` next to `--output` so KiCad DRC uses the project's real rules!
-            let src_pro = board_path.with_extension("kicad_pro");
-            if src_pro.exists() {
-                let dst_pro = output.with_extension("kicad_pro");
-                if src_pro != dst_pro {
-                    let _ = std::fs::copy(&src_pro, &dst_pro);
-                }
-            }
             let (metrics, _) = evaluate_board(&board, &knobs);
             if let Some(png_path) = render {
                 render_board_png(&board, &knobs, None, &png_path, 1600)?;
             }
+            let report = drc.then(|| run_kicad_drc(&output)).transpose()?;
+            if cli.json {
+                println!("{}", serde_json::json!({"summary": summary, "metrics": metrics, "drc": report}));
+                return Ok(());
+            }
             println!(
-                "Ocean ({} universes, best #{}, pitch {:.2} mm): {}/{} routed | {} sig vias (+ {} pwr vias) | {} segs ({} bumps) | octilinear {:.1}% | s2 {:.0} ms, GPU shove {:.1} ms, total {:.0} ms",
+                "Ocean ({} universes, best #{}, pitch {:.2} mm): {}/{} explicit copper goals connected | {} sig vias (+ {} pwr vias) | {} segs ({} bumps) | octilinear {:.1}% | s2 {:.0} ms, GPU shove {:.1} ms, total {:.0} ms",
                 summary.universes,
                 summary.best_universe,
                 summary.coarse_pitch_mm,
@@ -641,8 +661,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 summary.gpu_shove_ms,
                 summary.total_ms,
             );
-            if drc {
-                let r = run_kicad_drc(&output)?;
+            if let Some(r) = report {
                 println!(
                     "KiCad DRC: {} violations, {} unconnected",
                     r.violation_count, r.unconnected_count

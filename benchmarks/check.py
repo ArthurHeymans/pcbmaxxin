@@ -20,7 +20,7 @@ def stage(name, src, dest):
     shutil.copyfile(src, dest)
 
 
-def drc(board):
+def drc(board, baseline=None):
     report = board.with_suffix('.json')
     subprocess.run(['kicad-cli', 'pcb', 'drc', '--format', 'json', '--severity-all',
                     '--refill-zones', '-o', report, board], check=True, stdout=subprocess.DEVNULL)
@@ -29,9 +29,20 @@ def drc(board):
     except (OSError, ValueError) as error:
         raise RuntimeError(f'Cannot read KiCad report {report}') from error
     violations = collections.Counter(v['type'] for v in data['violations'])
-    errors = collections.Counter(v['type'] for v in data['violations']
-                                 if v['severity'] == 'error' or v['type'] in ('track_dangling', 'via_dangling'))
-    return {'unconnected': len(data['unconnected_items']), 'violations': violations, 'errors': errors}
+    # UUIDs can change on export and can repeat across footprints. Do not
+    # cancel a new error against a fixed error elsewhere on the board.
+    errors = collections.Counter(
+        (v['type'], tuple(sorted((i['description'], i['pos']['x'], i['pos']['y'])
+                                 for i in v['items'])))
+        for v in data['violations']
+        if v['severity'] == 'error' or v['type'] in ('track_dangling', 'via_dangling')
+    )
+    added = collections.Counter()
+    if baseline is not None:
+        for (kind, _), count in (errors - baseline).items():
+            added[kind] += count
+    return {'unconnected': len(data['unconnected_items']), 'violations': violations,
+            'new_errors': added}, errors
 
 
 def run(args, name):
@@ -40,14 +51,18 @@ def run(args, name):
     src = args.boards / name
     if name == 'bl616cl-devboard' and not src.with_suffix('.kicad_pcb').exists():
         src = HERE.parent.parent / 'bl616cl' / name
+    for ext in ('.kicad_dru', '.kicad_pro'):
+        if src.with_suffix(ext).exists() and name+ext not in PINS:
+            raise ValueError(f'Unpinned design rules: {src.with_suffix(ext)}')
     original = folder / 'original.kicad_pcb'
     stage(name+'.kicad_pcb', src.with_suffix('.kicad_pcb'), original)
     project = original.with_suffix('.kicad_pro')
     if name+'.kicad_pro' in PINS:
         pro = HERE/'ulx3s.kicad_pro' if name == 'ulx3s' else src.with_suffix('.kicad_pro')
         stage(name+'.kicad_pro', pro, project)
+    original_report, baseline = drc(original)
     result = {'board': name, 'kicad': subprocess.check_output(['kicad-cli', 'version'], text=True).strip(),
-              'original': drc(original)}
+              'original': original_report}
     for engine in args.engines.split(','):
         if engine == 'original':
             continue
@@ -67,11 +82,12 @@ def run(args, name):
             subprocess.run(cmd, check=True, stdout=log, stderr=subprocess.STDOUT, cwd=folder,
                            env=dict(os.environ, TMPDIR=str(folder)), timeout=args.timeout)
         elapsed = time.monotonic() - start
-        result[engine] = dict(drc(out), seconds=round(elapsed, 2))
+        report, _ = drc(out, baseline)
+        result[engine] = dict(report, seconds=round(elapsed, 2))
     print(json.dumps(result, sort_keys=True), flush=True)
     (folder/'results.json').write_text(json.dumps(result, indent=2, sort_keys=True)+'\n')
     if 'ocean' in result:
-        return result['ocean']['unconnected'] or result['ocean']['errors'] - result['original']['errors']
+        return result['ocean']['unconnected'] or result['ocean']['new_errors']
     return False
 
 
@@ -88,4 +104,4 @@ if __name__ == '__main__':
     print(args.output, flush=True)
     failures = [name for name in args.names if run(args, name)]
     if failures:
-        raise SystemExit('Open connections or increased error counts: '+', '.join(failures))
+        raise SystemExit('Open connections or new errors: '+', '.join(failures))
