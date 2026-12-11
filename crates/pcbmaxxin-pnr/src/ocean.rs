@@ -683,11 +683,11 @@ pub fn run_ocean_routing(
             }
         }
         let promoted_conns: Vec<Pin2Pin> = perm.iter().map(|&ci| conns[ci].clone()).collect();
-        let r2_u = num_u.min(8);
+        let r2_u = num_u.min(4);
         let best_r2 = (0..r2_u)
             .into_par_iter()
             .map(|k| {
-                let u_via_mm = 28.0 + (k % 4) as f64 * 8.0;
+                let u_via_mm = 28.0 + (k % 4) as f64 * 6.0;
                 let u_via_steps = ((u_via_mm / pitch) * 10.0).round() as u32;
                 run_single_universe(
                     100 + k,
@@ -2118,28 +2118,30 @@ where
     let n2d = nx * ny;
     let total = n2d * nlayers;
     let mut order: Vec<usize> = (0..conns.len()).collect();
-    match universe_id % 5 {
-        0 => order.sort_by(|&a, &b| conns[a].hpwl.total_cmp(&conns[b].hpwl)),
-        1 => order.sort_by(|&a, &b| conns[b].hpwl.total_cmp(&conns[a].hpwl)),
-        2 => order.sort_by(|&a, &b| {
-            // Quilter-style Circuit Comprehension ordering: diff-pairs first, then named buses, then by length.
-            net_priority(&conns[a].net_name)
-                .cmp(&net_priority(&conns[b].net_name))
-                .then_with(|| conns[a].net_name.cmp(&conns[b].net_name))
-                .then_with(|| conns[a].hpwl.total_cmp(&conns[b].hpwl))
-        }),
-        3 => order.sort_by(|&a, &b| {
-            net_priority(&conns[a].net_name)
-                .cmp(&net_priority(&conns[b].net_name))
-                .then_with(|| conns[a].hpwl.total_cmp(&conns[b].hpwl))
-        }),
-        _ => {
-            // Deterministic LCG shuffle per universe.
-            let mut rng = (universe_id as u64 + 1).wrapping_mul(6364136223846793005);
-            for i in (1..order.len()).rev() {
-                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-                let j = ((rng >> 33) as usize) % (i + 1);
-                order.swap(i, j);
+    if universe_id < 100 {
+        match universe_id % 5 {
+            0 => order.sort_by(|&a, &b| conns[a].hpwl.total_cmp(&conns[b].hpwl)),
+            1 => order.sort_by(|&a, &b| conns[b].hpwl.total_cmp(&conns[a].hpwl)),
+            2 => order.sort_by(|&a, &b| {
+                // Quilter-style Circuit Comprehension ordering: diff-pairs first, then named buses, then by length.
+                net_priority(&conns[a].net_name)
+                    .cmp(&net_priority(&conns[b].net_name))
+                    .then_with(|| conns[a].net_name.cmp(&conns[b].net_name))
+                    .then_with(|| conns[a].hpwl.total_cmp(&conns[b].hpwl))
+            }),
+            3 => order.sort_by(|&a, &b| {
+                net_priority(&conns[a].net_name)
+                    .cmp(&net_priority(&conns[b].net_name))
+                    .then_with(|| conns[a].hpwl.total_cmp(&conns[b].hpwl))
+            }),
+            _ => {
+                // Deterministic LCG shuffle per universe.
+                let mut rng = (universe_id as u64 + 1).wrapping_mul(6364136223846793005);
+                for i in (1..order.len()).rev() {
+                    rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    let j = ((rng >> 33) as usize) % (i + 1);
+                    order.swap(i, j);
+                }
             }
         }
     }
@@ -2181,6 +2183,22 @@ where
         let hard_planar = pass >= passes - 4;
         let present_pen = 50u32 + (pass as u32) * 40;
         let mut any_congested = false;
+
+        // Dynamic Failed-Net Promotion: move any net that failed on the previous pass to the very front!
+        if pass > 0 && paths.iter().any(|p| p.is_empty()) {
+            let mut next_order = Vec::with_capacity(order.len());
+            for &ci in &order {
+                if paths[ci].is_empty() {
+                    next_order.push(ci);
+                }
+            }
+            for &ci in &order {
+                if !paths[ci].is_empty() {
+                    next_order.push(ci);
+                }
+            }
+            order = next_order;
+        }
 
         for &ci in &order {
             let conn = &conns[ci];
