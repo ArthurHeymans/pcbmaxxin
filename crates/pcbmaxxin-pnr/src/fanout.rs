@@ -287,6 +287,9 @@ pub fn run_template_fanout(board: &Board, knobs: &Knobs) -> FanoutResult {
             } else {
                 &[0.55, 0.40, 0.25]
             };
+            // Neck down to 0.15 mm on dense >=16-pin ICs (0.50 mm QFP/QFN) so adjacent stubs
+            // have full 0.20 mm clearance between them.
+            let stub_w = if fp.pads.len() >= 16 { tw.min(0.15) } else { tw };
             for &extra in extras {
                 let len = 0.5 * pad_long + extra;
                 let ex = wx + ux * len;
@@ -301,7 +304,7 @@ pub fn run_template_fanout(board: &Board, knobs: &Knobs) -> FanoutResult {
                         y0: wy,
                         x1: ex,
                         y1: ey,
-                        width: tw,
+                        width: stub_w,
                         layer: layers[fp_layer].clone(),
                         net_id: pad.net_id,
                     });

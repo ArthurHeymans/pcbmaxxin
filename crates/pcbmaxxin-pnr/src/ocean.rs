@@ -664,10 +664,11 @@ pub fn run_ocean_routing(
         }
     }
 
-    // Stage 2B: Fast fine-pitch (0.22 mm) rescue for connections that failed on the coarse grid!
+    // Stage 2B: Fast fine-pitch (0.20 mm, 0.15 mm neck-down) rescue for dense QFP/QFN connections!
     let failed_indices: Vec<usize> = (0..conns.len()).filter(|&ci| !routed_flags[ci]).collect();
-    if !failed_indices.is_empty() && pitch > 0.26 {
-        let f_pitch = 0.22f64;
+    if !failed_indices.is_empty() && pitch > 0.24 {
+        let f_pitch = 0.20f64;
+        let rescue_width = knobs.route.trace_width_mm.min(0.15);
         let fnx = ((board.outline.width() / f_pitch).ceil() as usize).max(4);
         let fny = ((board.outline.height() / f_pitch).ceil() as usize).max(4);
         let fn2d = fnx * fny;
@@ -683,7 +684,7 @@ pub fn run_ocean_routing(
 
         let mut f_static = vec![0u32; ftotal];
         let mut f_hard = vec![false; ftotal];
-        let f_pad_inf = 0.5 * knobs.route.trace_width_mm + 0.85 * knobs.route.clearance_mm;
+        let f_pad_inf = 0.5 * rescue_width + 0.55 * knobs.route.clearance_mm;
         for obs in &obstacles {
             let rx = obs.hw as f64 + f_pad_inf;
             let ry = obs.hh as f64 + f_pad_inf;
@@ -828,7 +829,7 @@ pub fn run_ocean_routing(
                 if let Some(ch) = OctiChain::from_polyline(
                     conn.net_id,
                     layer_name,
-                    knobs.route.trace_width_mm,
+                    rescue_width,
                     &[conn.src_xy, conn.dst_xy],
                     0.25,
                 ) {
@@ -850,7 +851,7 @@ pub fn run_ocean_routing(
                     if let Some(ch) = OctiChain::from_polyline(
                         conn.net_id,
                         layer_name,
-                        knobs.route.trace_width_mm,
+                        rescue_width,
                         &pts,
                         0.30,
                     ) {
@@ -882,7 +883,7 @@ pub fn run_ocean_routing(
             if let Some(ch) = OctiChain::from_polyline(
                 conn.net_id,
                 layer_name,
-                knobs.route.trace_width_mm,
+                rescue_width,
                 &pts,
                 0.30,
             ) {
@@ -1027,6 +1028,10 @@ pub fn run_ocean_routing(
         );
     }
 
+    // Hard 0-short / 0-crossing commit guard: never emit a chain that physically shorts or
+    // crosses another net (prefer unrouted over a short/crossing!).
+    prune_hard_shorts(&mut chains, &mut sig_vias, &obstacles, &sig_layers);
+
     // Emit final copper: locked power fanout + ONLY connected axial escape stubs + 100%-octilinear signal chains + vias.
     let mut final_segs = power_segs;
     let mut sig_segs = Vec::new();
@@ -1097,13 +1102,19 @@ where
     let n2d = nx * ny;
     let total = n2d * nlayers;
     let mut order: Vec<usize> = (0..conns.len()).collect();
-    match universe_id % 4 {
+    match universe_id % 5 {
         0 => order.sort_by(|&a, &b| conns[a].hpwl.total_cmp(&conns[b].hpwl)),
         1 => order.sort_by(|&a, &b| conns[b].hpwl.total_cmp(&conns[a].hpwl)),
         2 => order.sort_by(|&a, &b| {
-            conns[a]
-                .net_name
-                .cmp(&conns[b].net_name)
+            // Quilter-style Circuit Comprehension ordering: diff-pairs first, then named buses, then by length.
+            net_priority(&conns[a].net_name)
+                .cmp(&net_priority(&conns[b].net_name))
+                .then_with(|| conns[a].net_name.cmp(&conns[b].net_name))
+                .then_with(|| conns[a].hpwl.total_cmp(&conns[b].hpwl))
+        }),
+        3 => order.sort_by(|&a, &b| {
+            net_priority(&conns[a].net_name)
+                .cmp(&net_priority(&conns[b].net_name))
                 .then_with(|| conns[a].hpwl.total_cmp(&conns[b].hpwl))
         }),
         _ => {
@@ -2095,4 +2106,134 @@ fn eliminate_redundant_vias(
     });
     let _ = moved;
     before.saturating_sub(sig_vias.len())
+}
+
+/// Priority bucket for Quilter-style Circuit Comprehension net ordering:
+/// 0 = differential pairs (USB/ETH/TXP/TXN/DP/DM), 1 = clocks/high-speed buses, 2 = ordinary nets.
+fn net_priority(name: &str) -> u8 {
+    let u = name.to_uppercase();
+    if u.contains("_DP")
+        || u.contains("_DM")
+        || u.ends_with("_P")
+        || u.ends_with("_N")
+        || u.contains("TXP")
+        || u.contains("TXN")
+        || u.contains("RXP")
+        || u.contains("RXN")
+        || u.contains("D+")
+        || u.contains("D-")
+    {
+        0
+    } else if u.contains("CLK")
+        || u.contains("XTAL")
+        || u.contains("SPI")
+        || u.contains("SD_")
+        || u.contains("ETH_")
+        || u.contains("DQ")
+    {
+        1
+    } else {
+        2
+    }
+}
+
+/// Hard 0-short / 0-crossing guard: iteratively removes any chain that physically shorts
+/// or crosses a foreign segment or obstacle (dist < copper half-width sum), then prunes
+/// any orphaned signal vias.
+fn prune_hard_shorts(
+    chains: &mut Vec<OctiChain>,
+    sig_vias: &mut Vec<Via>,
+    obstacles: &[StaticObs],
+    sig_layers: &[String],
+) {
+    let obs_items: Vec<ObsTreeItem> = obstacles
+        .iter()
+        .map(|o| ObsTreeItem {
+            x0: (o.x - o.hw) as f64,
+            y0: (o.y - o.hh) as f64,
+            x1: (o.x + o.hw) as f64,
+            y1: (o.y + o.hh) as f64,
+            layer_mask: o.layer_mask,
+            net_id: o.net_id,
+        })
+        .collect();
+    let obs_tree = RTree::bulk_load(obs_items);
+
+    let mut seg_items: Vec<SegTreeItem> = Vec::new();
+    for (ci, ch) in chains.iter().enumerate() {
+        let li = sig_layers.iter().position(|l| l == &ch.layer).unwrap_or(0) as u32;
+        for w in ch.vertices().windows(2) {
+            seg_items.push(SegTreeItem {
+                ax: w[0].0,
+                ay: w[0].1,
+                bx: w[1].0,
+                by: w[1].1,
+                half_w: 0.5 * ch.width,
+                layer: li,
+                net_id: ch.net_id,
+                chain_id: ci,
+            });
+        }
+    }
+    let seg_tree = RTree::bulk_load(seg_items);
+
+    let mut drop_chain = vec![false; chains.len()];
+    for (ci, ch) in chains.iter().enumerate() {
+        if drop_chain[ci] {
+            continue;
+        }
+        let li = sig_layers.iter().position(|l| l == &ch.layer).unwrap_or(0) as u32;
+        let lbit = 1u32 << li;
+        let hw = 0.5 * ch.width;
+        'check: for w in ch.vertices().windows(2) {
+            let (a, b) = (w[0], w[1]);
+            let env = AABB::from_corners(
+                [a.0.min(b.0) - hw - 0.15, a.1.min(b.1) - hw - 0.15],
+                [a.0.max(b.0) + hw + 0.15, a.1.max(b.1) + hw + 0.15],
+            );
+            for o in obs_tree.locate_in_envelope_intersecting(env) {
+                if (o.layer_mask & lbit) == 0 || o.net_id == ch.net_id || o.net_id == 0 {
+                    continue;
+                }
+                if seg_box_dist(a, b, o.x0, o.y0, o.x1, o.y1) < hw - 0.005 {
+                    drop_chain[ci] = true;
+                    break 'check;
+                }
+            }
+            for s in seg_tree.locate_in_envelope_intersecting(env) {
+                if s.layer != li || s.net_id == ch.net_id || s.chain_id == ci || drop_chain[s.chain_id] {
+                    continue;
+                }
+                if seg_seg_dist(a, b, (s.ax, s.ay), (s.bx, s.by)) < hw + s.half_w - 0.005 {
+                    // Drop the later (usually Stage 2B rescue) chain to resolve the pair cleanly.
+                    let victim = ci.max(s.chain_id);
+                    drop_chain[victim] = true;
+                    if victim == ci {
+                        break 'check;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut idx = 0usize;
+    chains.retain(|_| {
+        let keep = !drop_chain[idx];
+        idx += 1;
+        keep
+    });
+    sig_vias.retain(|v| {
+        let mut layers_seen: HashSet<&str> = HashSet::new();
+        for ch in chains.iter() {
+            if ch.net_id != v.net_id {
+                continue;
+            }
+            if (ch.start.0 - v.x).hypot(ch.start.1 - v.y) < 0.05
+                || (ch.end.0 - v.x).hypot(ch.end.1 - v.y) < 0.05
+            {
+                layers_seen.insert(ch.layer.as_str());
+            }
+        }
+        layers_seen.len() >= 2
+    });
 }
