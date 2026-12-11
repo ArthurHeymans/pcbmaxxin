@@ -1468,6 +1468,15 @@ pub fn run_ocean_routing(
             );
             sync_via_obstacles(&mut obstacles, &sig_vias);
         }
+        nudge_violating_vias(
+            &mut chains,
+            &mut sig_vias,
+            &mut obstacles,
+            base_obs_len,
+            &sig_layers,
+            all_layers_mask,
+            eff_clr,
+        );
         for _mc in 0..2 {
             zero_clearance_nudge(&mut chains, &obstacles, &sig_layers, eff_clr);
             let fixed = micro_zero_clearance(
@@ -1580,11 +1589,11 @@ pub fn run_ocean_routing(
             && layers.iter().any(|l| l != "F.Cu" && l != "B.Cu")
     }) {
         let _ = gnd_layers;
-        let step = 5.0f64;
-        let mut y = board.outline.y0 + 2.5;
-        while y <= board.outline.y1 - 2.5 {
-            let mut x = board.outline.x0 + 2.5;
-            while x <= board.outline.x1 - 2.5 {
+        let step = 3.5f64;
+        let mut y = board.outline.y0 + 1.75;
+        while y <= board.outline.y1 - 1.75 {
+            let mut x = board.outline.x0 + 1.75;
+            while x <= board.outline.x1 - 1.75 {
                 let inside_ok = board.edge_cuts.is_empty() || {
                     let mut crossings = 0usize;
                     for &(ax, ay, bx, by) in &board.edge_cuts {
@@ -1598,19 +1607,19 @@ pub fn run_ocean_routing(
                     crossings % 2 == 1
                 };
                 let edge_ok = board.edge_cuts.iter().all(|&(ax, ay, bx, by)| {
-                    seg_box_dist((ax, ay), (bx, by), x, y, x, y) >= 1.50
+                    seg_box_dist((ax, ay), (bx, by), x, y, x, y) >= 1.00
                 });
                 let obs_ok = obstacles.iter().all(|o| {
                     let ddx = ((x - o.x as f64).abs() - o.hw as f64).max(0.0);
                     let ddy = ((y - o.y as f64).abs() - o.hh as f64).max(0.0);
-                    ddx.hypot(ddy) >= 1.20
+                    ddx.hypot(ddy) >= 0.90
                 });
                 let seg_ok = final_segs.iter().all(|s| {
-                    seg_box_dist((s.x0, s.y0), (s.x1, s.y1), x, y, x, y) >= 1.20
+                    seg_box_dist((s.x0, s.y0), (s.x1, s.y1), x, y, x, y) >= 0.90
                 });
                 let via_ok = final_vias
                     .iter()
-                    .all(|v| (v.x - x).hypot(v.y - y) >= 1.50);
+                    .all(|v| (v.x - x).hypot(v.y - y) >= 2.50);
                 if inside_ok && edge_ok && obs_ok && seg_ok && via_ok {
                     final_vias.push(Via {
                         x,
@@ -5103,150 +5112,166 @@ fn find_unconnected_pairs(
     pairs
 }
 
-/// Atomic 1-3 blocker joint `0.125 mm` PathFinder rip-up & reroute: for each remaining unconnected net,
-/// snapshots `(chains, sig_vias)`, temporarily rips up the 1-2 foreign chains closest to its
-/// blocked endpoints (`< 1.2 mm`), reroutes the trapped net + the ripped blockers via
-/// `rescue_unconnected_conns`, and commits ONLY if total unconnected strictly decreases with 0 shorts!
+/// Exact `rstar` signal-via nudger: for any signal via violating clearance against a foreign trace
+/// or pad, tries shifting the via by `0.15–0.35 mm` in 8 octilinear directions (re-anchoring its
+/// attached chains cleanly) and commits ONLY if total board violation score strictly decreases!
 #[allow(clippy::too_many_arguments)]
-fn atomic_blocker_rescue(
-    conns: &[Pin2Pin],
-    port_to_raw: &HashMap<(u32, i32, i32), (f64, f64, u32)>,
-    chains: &mut Vec<OctiChain>,
-    sig_vias: &mut Vec<Via>,
-    obstacles: &[StaticObs],
-    pad_obs_len: usize,
+fn nudge_violating_vias(
+    chains: &mut [OctiChain],
+    sig_vias: &mut [Via],
+    obstacles: &mut Vec<StaticObs>,
     base_obs_len: usize,
-    board: &Board,
-    knobs: &Knobs,
     sig_layers: &[String],
     all_layers_mask: u32,
-    raw_pad_pts: &[(u32, f64, f64, u32)],
-) -> usize {
-    let initial_pairs = find_unconnected_pairs(conns, port_to_raw, chains, sig_vias);
-    if initial_pairs.is_empty() {
-        return 0;
+    eff_clr: f64,
+) {
+    let mut cur_total: f64 = chain_violation_scores(chains, obstacles, sig_layers, eff_clr)
+        .iter()
+        .sum();
+    if cur_total <= 1e-4 {
+        return;
     }
-    let initial_len = initial_pairs.len();
-    let mut total_rescued = 0usize;
-    let mut cur_unconn = initial_len;
-
-    for (net_id, src_xy, dst_xy) in initial_pairs.into_iter().take(20) {
-        // Find the closest foreign NETS (across BOTH chains AND signal vias within 2.0 mm of `src_xy` or `dst_xy`)!
-        let mut net_dist: BTreeMap<u32, f64> = BTreeMap::new();
-        for ch in chains.iter() {
-            if ch.net_id == net_id {
-                continue;
+    const OFFSETS: [(f64, f64); 16] = [
+        (0.20, 0.0),
+        (-0.20, 0.0),
+        (0.0, 0.20),
+        (0.0, -0.20),
+        (0.15, 0.15),
+        (0.15, -0.15),
+        (-0.15, 0.15),
+        (-0.15, -0.15),
+        (0.32, 0.0),
+        (-0.32, 0.0),
+        (0.0, 0.32),
+        (0.0, -0.32),
+        (0.25, 0.25),
+        (0.25, -0.25),
+        (-0.25, 0.25),
+        (-0.25, -0.25),
+    ];
+    let mut nudged = 0usize;
+    for vi in 0..sig_vias.len() {
+        let v = sig_vias[vi].clone();
+        // Check if this via actually has a foreign trace within `0.5*v.size + 0.5*w + eff_clr`.
+        let has_hit = chains.iter().any(|ch| {
+            if ch.net_id == v.net_id {
+                return false;
             }
-            let mut min_d = f64::INFINITY;
-            for w in ch.vertices().windows(2) {
-                let d1 = seg_box_dist(w[0], w[1], src_xy.0, src_xy.1, src_xy.0, src_xy.1);
-                let d2 = seg_box_dist(w[0], w[1], dst_xy.0, dst_xy.1, dst_xy.0, dst_xy.1);
-                min_d = min_d.min(d1).min(d2);
-            }
-            if min_d < 2.00 {
-                let entry = net_dist.entry(ch.net_id).or_insert(f64::INFINITY);
-                if min_d < *entry {
-                    *entry = min_d;
-                }
-            }
-        }
-        for v in sig_vias.iter() {
-            if v.net_id == net_id {
-                continue;
-            }
-            let d = (v.x - src_xy.0)
-                .hypot(v.y - src_xy.1)
-                .min((v.x - dst_xy.0).hypot(v.y - dst_xy.1));
-            if d < 2.00 {
-                let entry = net_dist.entry(v.net_id).or_insert(f64::INFINITY);
-                if d < *entry {
-                    *entry = d;
-                }
-            }
-        }
-        if net_dist.is_empty() {
+            let req = 0.5 * v.size + 0.5 * ch.width + eff_clr;
+            ch.vertices()
+                .windows(2)
+                .any(|w| seg_box_dist(w[0], w[1], v.x, v.y, v.x, v.y) < req)
+        });
+        if !has_hit {
             continue;
         }
-        let mut cands: Vec<(u32, f64)> = net_dist.into_iter().collect();
-        cands.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(Ordering::Equal));
-        let max_k = cands.len().min(1);
-
-        for k in 1..=max_k {
-            let victim_nets: HashSet<u32> = cands.iter().take(k).map(|&(nid, _)| nid).collect();
-
-            let saved_chains = chains.clone();
-            let saved_vias = sig_vias.clone();
-
-            // Remove ALL chains AND ALL vias of the k blocking nets (clears via walls & C-loops completely!).
-            chains.retain(|ch| !victim_nets.contains(&ch.net_id));
-            sig_vias.retain(|v| !victim_nets.contains(&v.net_id));
-
-            // Rebuild `local_obs` without the deleted blocker vias so they don't act as ghost walls!
-            let mut local_obs: Vec<StaticObs> = obstacles[..base_obs_len].to_vec();
-            for v in sig_vias.iter() {
-                local_obs.push(StaticObs {
-                    x: v.x as f32,
-                    y: v.y as f32,
-                    hw: (0.5 * v.size) as f32,
-                    hh: (0.5 * v.size) as f32,
-                    layer_mask: all_layers_mask,
-                    net_id: v.net_id,
-                });
-            }
-
-            // Joint 0.125 mm PathFinder negotiation: route the trapped net AND the k ripped
-            // blocking nets TOGETHER so they negotiate corridors and layers simultaneously!
-            let mut joint_conns: Vec<Pin2Pin> = conns
-                .iter()
-                .filter(|c| c.net_id == net_id || victim_nets.contains(&c.net_id))
-                .cloned()
-                .collect();
-            // Put `net_id` first as tie-breaker inside joint PathFinder.
-            joint_conns.sort_by_key(|c| if c.net_id == net_id { 0u8 } else { 1u8 });
-            let added = rescue_unconnected_conns(
-                &joint_conns,
-                port_to_raw,
-                chains,
-                sig_vias,
-                &local_obs,
-                pad_obs_len,
-                base_obs_len,
-                board,
-                knobs,
-                sig_layers,
-                all_layers_mask,
-                0.125,
-            );
-            if added > 0 {
-                local_obs.truncate(base_obs_len);
-                for v in sig_vias.iter() {
-                    local_obs.push(StaticObs {
-                        x: v.x as f32,
-                        y: v.y as f32,
-                        hw: (0.5 * v.size) as f32,
-                        hh: (0.5 * v.size) as f32,
-                        layer_mask: all_layers_mask,
-                        net_id: v.net_id,
-                    });
+        // Collect chains attached to this via.
+        let attached: Vec<(usize, bool, bool)> = chains
+            .iter()
+            .enumerate()
+            .filter_map(|(ci, ch)| {
+                if ch.net_id != v.net_id {
+                    return None;
                 }
-                prune_hard_shorts(chains, sig_vias, &local_obs, sig_layers, raw_pad_pts);
-                let next_unconn = find_unconnected_pairs(conns, port_to_raw, chains, sig_vias).len();
-                if next_unconn < cur_unconn {
-                    cur_unconn = next_unconn;
-                    total_rescued += 1;
+                let at_s = (ch.start.0 - v.x).hypot(ch.start.1 - v.y) < 0.08;
+                let at_e = (ch.end.0 - v.x).hypot(ch.end.1 - v.y) < 0.08;
+                if at_s || at_e {
+                    Some((ci, at_s, at_e))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if attached.is_empty() {
+            continue;
+        }
+        for &(dx, dy) in &OFFSETS {
+            let nx = v.x + dx;
+            let ny = v.y + dy;
+            // Verify new via spot clears all foreign pads/keepouts and all foreign signal vias.
+            let pad_ok = obstacles[..base_obs_len].iter().all(|o| {
+                if o.net_id == v.net_id {
+                    return true;
+                }
+                let ddx = ((nx - o.x as f64).abs() - o.hw as f64).max(0.0);
+                let ddy = ((ny - o.y as f64).abs() - o.hh as f64).max(0.0);
+                ddx.hypot(ddy) >= 0.5 * v.size + eff_clr
+            });
+            let via_ok = sig_vias.iter().enumerate().all(|(oj, ov)| {
+                oj == vi || ov.net_id == v.net_id || (nx - ov.x).hypot(ny - ov.y) >= v.size + eff_clr
+            });
+            if !pad_ok || !via_ok {
+                continue;
+            }
+            let saved_chains: Vec<(usize, OctiChain)> = attached
+                .iter()
+                .map(|&(ci, _, _)| (ci, chains[ci].clone()))
+                .collect();
+            let mut rebuild_ok = true;
+            for &(ci, at_s, at_e) in &attached {
+                let mut pts = chains[ci].vertices();
+                if at_s {
+                    pts.insert(0, (nx, ny));
+                }
+                if at_e {
+                    pts.push((nx, ny));
+                }
+                if let Some(nc) = OctiChain::from_polyline(
+                    chains[ci].net_id,
+                    chains[ci].layer.clone(),
+                    chains[ci].width,
+                    &pts,
+                    0.15,
+                ) {
+                    chains[ci] = nc;
+                } else {
+                    rebuild_ok = false;
                     break;
                 }
             }
-            // Rollback atomically if total unconnected didn't strictly decrease!
-            *chains = saved_chains;
-            *sig_vias = saved_vias;
+            if rebuild_ok {
+                sig_vias[vi].x = nx;
+                sig_vias[vi].y = ny;
+                obstacles.truncate(base_obs_len);
+                for sv in sig_vias.iter() {
+                    obstacles.push(StaticObs {
+                        x: sv.x as f32,
+                        y: sv.y as f32,
+                        hw: (0.5 * sv.size) as f32,
+                        hh: (0.5 * sv.size) as f32,
+                        layer_mask: all_layers_mask,
+                        net_id: sv.net_id,
+                    });
+                }
+                let next_total: f64 = chain_violation_scores(chains, obstacles, sig_layers, eff_clr)
+                    .iter()
+                    .sum();
+                if next_total + 1e-4 < cur_total {
+                    cur_total = next_total;
+                    nudged += 1;
+                    break;
+                }
+            }
+            // Rollback.
+            sig_vias[vi].x = v.x;
+            sig_vias[vi].y = v.y;
+            for (ci, old_ch) in saved_chains {
+                chains[ci] = old_ch;
+            }
+            obstacles.truncate(base_obs_len);
+            for sv in sig_vias.iter() {
+                obstacles.push(StaticObs {
+                    x: sv.x as f32,
+                    y: sv.y as f32,
+                    hw: (0.5 * sv.size) as f32,
+                    hh: (0.5 * sv.size) as f32,
+                    layer_mask: all_layers_mask,
+                    net_id: sv.net_id,
+                });
+            }
         }
     }
-    eprintln!(
-        "[ocean] atomic_blocker_rescue: before={} after={} rescued={}",
-        initial_len, cur_unconn, total_rescued
-    );
-    total_rescued
+    eprintln!("[ocean] nudge_violating_vias: nudged={} remaining_score={:.3}", nudged, cur_total);
 }
 
 /// Exact `rstar` 1D coordinate-descent clearance nudge: for every chain still violating `eff_clr`,
