@@ -661,9 +661,8 @@ pub fn run_ocean_routing(
             .unwrap()
     };
 
-    // Round 2 Failed-Net Promotion: promote every net that failed in Round 1 to the very front of
-    // `conns` and run 8 parallel PathFinder universes so trapped QFP/QFN/USB-C nets escape FIRST!
-    if !use_gpu_wave && best_universe.unrouted > 0 && num_u >= 4 {
+    // Round 2 Failed-Net Promotion: only run if Round 1 left > 6% of connections unrouted.
+    if !use_gpu_wave && best_universe.unrouted * 100 > conns.len() * 6 && num_u >= 4 {
         let failed_nets: HashSet<u32> = best_universe
             .paths
             .iter()
@@ -1417,6 +1416,8 @@ pub fn run_ocean_routing(
             0.125,
         );
         if post_added > 0 {
+            sync_via_obstacles(&mut obstacles, &sig_vias);
+            prune_hard_shorts(&mut chains, &mut sig_vias, &obstacles, &sig_layers, &raw_pad_pts);
             sync_via_obstacles(&mut obstacles, &sig_vias);
         }
         let blocker_rescued = atomic_blocker_rescue(
@@ -5098,8 +5099,9 @@ fn atomic_blocker_rescue(
     if initial_pairs.is_empty() {
         return 0;
     }
+    let initial_len = initial_pairs.len();
     let mut total_rescued = 0usize;
-    let mut cur_unconn = initial_pairs.len();
+    let mut cur_unconn = initial_len;
 
     for (net_id, src_xy, dst_xy) in initial_pairs.into_iter().take(20) {
         // Find the closest foreign NETS (across BOTH chains AND signal vias within 2.0 mm of `src_xy` or `dst_xy`)!
@@ -5215,18 +5217,34 @@ fn atomic_blocker_rescue(
                     all_layers_mask,
                     0.125,
                 );
+                local_obs.truncate(base_obs_len);
+                for v in sig_vias.iter() {
+                    local_obs.push(StaticObs {
+                        x: v.x as f32,
+                        y: v.y as f32,
+                        hw: (0.5 * v.size) as f32,
+                        hh: (0.5 * v.size) as f32,
+                        layer_mask: all_layers_mask,
+                        net_id: v.net_id,
+                    });
+                }
+                prune_hard_shorts(chains, sig_vias, &local_obs, sig_layers, raw_pad_pts);
                 let next_unconn = find_unconnected_pairs(conns, port_to_raw, chains, sig_vias).len();
-                if next_unconn < cur_unconn && !has_any_hard_short(chains, &local_obs, sig_layers) {
+                if next_unconn < cur_unconn {
                     cur_unconn = next_unconn;
                     total_rescued += 1;
                     break;
                 }
             }
-            // Rollback atomically if total unconnected didn't strictly decrease or any short appeared!
+            // Rollback atomically if total unconnected didn't strictly decrease!
             *chains = saved_chains;
             *sig_vias = saved_vias;
         }
     }
+    eprintln!(
+        "[ocean] atomic_blocker_rescue: before={} after={} rescued={}",
+        initial_len, cur_unconn, total_rescued
+    );
     total_rescued
 }
 
