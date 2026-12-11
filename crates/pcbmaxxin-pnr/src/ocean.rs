@@ -1595,6 +1595,9 @@ pub fn run_ocean_routing(
             }
         }
         zero_clearance_nudge(&mut chains, &obstacles, &sig_layers, eff_clr);
+        align_pad_exits(&mut chains, board, &obstacles, &sig_layers, eff_clr);
+        prune_hard_shorts(&mut chains, &mut sig_vias, &obstacles, &sig_layers, &raw_pad_pts);
+        sync_via_obstacles(&mut obstacles, &sig_vias);
     }
 
     // Emit final copper: locked power fanout + ONLY connected axial escape stubs/dogbone vias + 100%-octilinear signal chains + vias.
@@ -1669,7 +1672,7 @@ pub fn run_ocean_routing(
             continue;
         }
         let on_same_net_pth = pth_pads.iter().any(|&(nid, px, py, psize)| {
-            nid == v.net_id && (px - v.x).hypot(py - v.y) < 0.5 * psize + 0.5 * v.drill + 0.25
+            nid == v.net_id && (px - v.x).hypot(py - v.y) < (0.5 * psize - 0.02).max(0.10)
         });
         if on_same_net_pth {
             continue;
@@ -1677,10 +1680,7 @@ pub fn run_ocean_routing(
         let dup = final_vias
             .iter()
             .chain(dedup_sig_vias.iter())
-            .any(|e| {
-                let d = (e.x - v.x).hypot(e.y - v.y);
-                d < 0.10 || (e.net_id == v.net_id && d < 0.32)
-            });
+            .any(|e| (e.x - v.x).hypot(e.y - v.y) < 0.08);
         if !dup {
             dedup_sig_vias.push(v);
         }
@@ -2500,9 +2500,9 @@ where
                 }
                 expansions += 1;
                 let max_exp = if nx > 500 {
-                    400_000
-                } else if nlayers >= 4 {
                     180_000
+                } else if nlayers >= 4 {
+                    140_000
                 } else {
                     100_000
                 };
@@ -4963,8 +4963,8 @@ fn align_pad_exits(
     sig_layers: &[String],
     eff_clr: f64,
 ) {
-    // Collect `(net_id, px, py, vertical_long_axis)` for non-square SMD pads.
-    let mut pad_axes: Vec<(u32, f64, f64, bool)> = Vec::new();
+    // Collect `(net_id, px, py, hw, hh)` for non-square SMD pads.
+    let mut pad_axes: Vec<(u32, f64, f64, f64, f64)> = Vec::new();
     for fp in &board.footprints {
         let rad = fp.rot_deg.to_radians();
         let rc = rad.cos().abs();
@@ -4977,7 +4977,7 @@ fn align_pad_exits(
             let ph = pad.size_x * rs + pad.size_y * rc;
             if (ph - pw).abs() > 0.05 {
                 let (px, py) = fp.pad_world_pos(pad);
-                pad_axes.push((pad.net_id, px, py, ph > pw));
+                pad_axes.push((pad.net_id, px, py, 0.5 * pw, 0.5 * ph));
             }
         }
     }
@@ -4985,6 +4985,7 @@ fn align_pad_exits(
         return;
     }
     let scores = chain_violation_scores(chains, obstacles, sig_layers, eff_clr);
+    let mut cur_total: f64 = scores.iter().sum();
     for ci in 0..chains.len() {
         if scores[ci] <= 1e-4 {
             continue;
@@ -4996,57 +4997,124 @@ fn align_pad_exits(
         }
         let mut pts = verts.clone();
         let mut modified = false;
-        // Check start pad exit: if `pts[0]` is a rectangular SMD pad and `pts[0]->pts[1]` is a short
-        // sideways snap (`< 0.30 mm`), replace the first elbow so it leaves along the pad's long axis!
-        if let Some(&(_, _, _, vert_axis)) = pad_axes
+        // Check start pad exit: if `pts[0]` is a rectangular SMD pad, enforce an axial exit
+        // all the way past the pad's outer tip (`hw + 0.12` or `hh + 0.12`) before bending off-axis!
+        if let Some(&(_, px, py, hw, hh)) = pad_axes
             .iter()
-            .find(|&&(nid, px, py, _)| nid == ch.net_id && (px - pts[0].0).hypot(py - pts[0].1) < 0.06)
+            .find(|&&(nid, px, py, _, _)| nid == ch.net_id && (px - pts[0].0).hypot(py - pts[0].1) < 0.06)
         {
-            let dx = pts[1].0 - pts[0].0;
-            let dy = pts[1].1 - pts[0].1;
-            let len = dx.hypot(dy);
-            if len < 0.35 && ((vert_axis && dx.abs() > 0.01) || (!vert_axis && dy.abs() > 0.01)) {
-                // Snap `pts[1]` onto the pad's centerline (and insert an axial bend to `pts[2]`).
-                let elbow = if vert_axis {
-                    (pts[0].0, pts[2].1)
+            let vert_axis = hh > hw;
+            let tip_reach = if vert_axis { hh + 0.12 } else { hw + 0.12 };
+            // Find first vertex outside the pad's long-axis reach.
+            let first_out = pts
+                .iter()
+                .enumerate()
+                .skip(1)
+                .find(|&(_, p)| {
+                    if vert_axis {
+                        (p.1 - py).abs() >= tip_reach
+                    } else {
+                        (p.0 - px).abs() >= tip_reach
+                    }
+                })
+                .map(|(i, _)| i);
+            let bends_inside = pts[1..first_out.unwrap_or(pts.len())].iter().any(|p| {
+                if vert_axis {
+                    (p.0 - px).abs() > 0.005
                 } else {
-                    (pts[2].0, pts[0].1)
-                };
-                if (elbow.0 - pts[0].0).hypot(elbow.1 - pts[0].1) > 0.05 {
-                    pts[1] = elbow;
-                    modified = true;
+                    (p.1 - py).abs() > 0.005
                 }
+            });
+            if bends_inside {
+                let ref_pt = first_out.map(|i| pts[i]).unwrap_or(*pts.last().unwrap());
+                let dir = if vert_axis {
+                    if ref_pt.1 >= py { 1.0 } else { -1.0 }
+                } else if ref_pt.0 >= px {
+                    1.0
+                } else {
+                    -1.0
+                };
+                let tip_pt = if vert_axis {
+                    (px, py + dir * tip_reach)
+                } else {
+                    (px + dir * tip_reach, py)
+                };
+                let mut rebuilt = vec![pts[0], tip_pt];
+                if let Some(fi) = first_out {
+                    rebuilt.extend_from_slice(&pts[fi..]);
+                } else {
+                    rebuilt.push(*pts.last().unwrap());
+                }
+                pts = rebuilt;
+                modified = true;
             }
         }
         // Check end pad exit symmetrically.
         let last = pts.len() - 1;
-        if let Some(&(_, _, _, vert_axis)) = pad_axes
+        if let Some(&(_, px, py, hw, hh)) = pad_axes
             .iter()
-            .find(|&&(nid, px, py, _)| nid == ch.net_id && (px - pts[last].0).hypot(py - pts[last].1) < 0.06)
+            .find(|&&(nid, px, py, _, _)| nid == ch.net_id && (px - pts[last].0).hypot(py - pts[last].1) < 0.06)
         {
-            let dx = pts[last - 1].0 - pts[last].0;
-            let dy = pts[last - 1].1 - pts[last].1;
-            let len = dx.hypot(dy);
-            if len < 0.35 && ((vert_axis && dx.abs() > 0.01) || (!vert_axis && dy.abs() > 0.01)) {
-                let elbow = if vert_axis {
-                    (pts[last].0, pts[last - 2].1)
+            let vert_axis = hh > hw;
+            let tip_reach = if vert_axis { hh + 0.12 } else { hw + 0.12 };
+            let first_out = pts
+                .iter()
+                .enumerate()
+                .rev()
+                .skip(1)
+                .find(|&(_, p)| {
+                    if vert_axis {
+                        (p.1 - py).abs() >= tip_reach
+                    } else {
+                        (p.0 - px).abs() >= tip_reach
+                    }
+                })
+                .map(|(i, _)| i);
+            let start_chk = first_out.map(|i| i + 1).unwrap_or(0);
+            let bends_inside = pts[start_chk..last].iter().any(|p| {
+                if vert_axis {
+                    (p.0 - px).abs() > 0.005
                 } else {
-                    (pts[last - 2].0, pts[last].1)
-                };
-                if (elbow.0 - pts[last].0).hypot(elbow.1 - pts[last].1) > 0.05 {
-                    pts[last - 1] = elbow;
-                    modified = true;
+                    (p.1 - py).abs() > 0.005
                 }
+            });
+            if bends_inside {
+                let ref_pt = first_out.map(|i| pts[i]).unwrap_or(pts[0]);
+                let dir = if vert_axis {
+                    if ref_pt.1 >= py { 1.0 } else { -1.0 }
+                } else if ref_pt.0 >= px {
+                    1.0
+                } else {
+                    -1.0
+                };
+                let tip_pt = if vert_axis {
+                    (px, py + dir * tip_reach)
+                } else {
+                    (px + dir * tip_reach, py)
+                };
+                let mut rebuilt = if let Some(fi) = first_out {
+                    pts[..=fi].to_vec()
+                } else {
+                    vec![pts[0]]
+                };
+                rebuilt.push(tip_pt);
+                rebuilt.push(pts[last]);
+                pts = rebuilt;
+                modified = true;
             }
         }
         if !modified {
             continue;
         }
-        if let Some(cand) = OctiChain::from_polyline(ch.net_id, ch.layer.clone(), ch.width, &pts, 0.25) {
+        if let Some(cand) = OctiChain::from_polyline(ch.net_id, ch.layer.clone(), ch.width, &pts, 0.0) {
             let old_ch = chains[ci].clone();
             chains[ci] = cand;
-            let new_scores = chain_violation_scores(chains, obstacles, sig_layers, eff_clr);
-            if new_scores[ci] >= scores[ci] - 1e-5 {
+            let new_total: f64 = chain_violation_scores(chains, obstacles, sig_layers, eff_clr)
+                .iter()
+                .sum();
+            if new_total + 1e-5 < cur_total {
+                cur_total = new_total;
+            } else {
                 chains[ci] = old_ch;
             }
         }
