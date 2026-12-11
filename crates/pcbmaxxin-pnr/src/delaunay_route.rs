@@ -216,10 +216,10 @@ pub fn run_delaunay_routing(board: &mut Board, knobs: &Knobs) -> Result<RouteSum
         let p2 = v2.data().pos;
         let cx = (p0.x + p1.x + p2.x) / 3.0;
         let cy = (p0.y + p1.y + p2.y) / 3.0;
-        let inside = cx >= board.outline.x0 + 0.4
-            && cx <= board.outline.x1 - 0.4
-            && cy >= board.outline.y0 + 0.4
-            && cy <= board.outline.y1 - 0.4;
+        let inside = cx >= board.outline.x0 + 0.55
+            && cx <= board.outline.x1 - 0.55
+            && cy >= board.outline.y0 + 0.55
+            && cy <= board.outline.y1 - 0.55;
         let in_via_keepout = board.keepouts.iter().any(|ko| {
             ko.no_vias
                 && cx >= ko.rect.x0 - via_req

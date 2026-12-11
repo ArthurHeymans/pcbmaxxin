@@ -62,7 +62,7 @@ impl Default for RouteKnobs {
         Self {
             grid_pitch_mm: 0.35,
             trace_width_mm: 0.20,
-            clearance_mm: 0.15,
+            clearance_mm: 0.20,
             via_diameter_mm: 0.60,
             via_drill_mm: 0.30,
             via_cost: 6.0,

@@ -285,7 +285,7 @@ fn run_trace_relaxation_inner(
         trace_width: knobs.route.trace_width_mm as f32,
         clearance: knobs.route.clearance_mm as f32,
         via_diameter: knobs.route.via_diameter_mm as f32,
-        edge_clearance: 0.45,
+        edge_clearance: 0.55,
         iterations,
     };
 
