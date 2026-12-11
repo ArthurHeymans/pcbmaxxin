@@ -1,0 +1,671 @@
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::time::Instant;
+
+use pcbmaxxin_core::{Board, Knobs, Side, TrackSegment, Via};
+use spade::{DelaunayTriangulation, HasPosition, Point2, Triangulation};
+
+use crate::{PnrError, RouteSummary};
+
+#[derive(Debug, Clone, Copy)]
+struct TriVertex {
+    pos: Point2<f64>,
+    /// `Some(pad_idx)` for real pads, `None` for background Steiner points.
+    pad_idx: Option<usize>,
+    radius: f64,
+    layer_mask: u32,
+}
+
+impl HasPosition for TriVertex {
+    type Scalar = f64;
+    fn position(&self) -> Point2<Self::Scalar> {
+        self.pos
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PadInfo {
+    x: f64,
+    y: f64,
+    radius: f64,
+    net_id: u32,
+    layer_mask: u32,
+    default_layer: usize,
+}
+
+#[derive(Debug, Clone)]
+struct GateGeom {
+    ax: f64,
+    ay: f64,
+    bx: f64,
+    by: f64,
+    ra: f64,
+    rb: f64,
+    /// Open usable length along `(a -> b)` after subtracting endpoint radii.
+    open_len: f64,
+}
+
+#[derive(Debug, Clone)]
+struct Connection {
+    net_id: u32,
+    src_node: usize,
+    dst_node: usize,
+    src_world: (f64, f64),
+    dst_world: (f64, f64),
+}
+
+struct AstarScratch {
+    seen_epoch: Vec<u32>,
+    g_score: Vec<u32>,
+    parent: Vec<u32>,
+    epoch: u32,
+    heap: BinaryHeap<Reverse<(u32, usize)>>,
+}
+
+impl AstarScratch {
+    fn new(n: usize) -> Self {
+        Self {
+            seen_epoch: vec![0; n],
+            g_score: vec![u32::MAX; n],
+            parent: vec![u32::MAX; n],
+            epoch: 0,
+            heap: BinaryHeap::with_capacity(4096),
+        }
+    }
+
+    fn reset(&mut self) -> u32 {
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.seen_epoch.fill(0);
+            self.epoch = 1;
+        }
+        self.heap.clear();
+        self.epoch
+    }
+}
+
+/// Pad-aligned Delaunay Triangulation dual/gate PathFinder router.
+///
+/// Every pad sits on an exact triangulation vertex (zero off-grid stubs).
+/// Traces escape from pads into incident triangles and cross Delaunay edges ("gates")
+/// with exact physical clearance capacity `cap = floor((gap - clearance) / (width + clearance))`.
+/// Multiple tracks sharing a gate are automatically spread across distinct slots along the gate.
+pub fn run_delaunay_routing(board: &mut Board, knobs: &Knobs) -> Result<RouteSummary, PnrError> {
+    let t0 = Instant::now();
+
+    let signal_layers: Vec<String> = board
+        .copper_layers
+        .iter()
+        .filter(|l| l.kind != "power")
+        .map(|l| l.name.clone())
+        .collect();
+    let layers = if signal_layers.is_empty() {
+        vec!["F.Cu".to_owned(), "B.Cu".to_owned()]
+    } else {
+        signal_layers
+    };
+    let nlayers = layers.len();
+    let all_layers_mask: u32 = if nlayers >= 32 {
+        u32::MAX
+    } else {
+        (1u32 << nlayers) - 1
+    };
+
+    // 1. Collect all pads with exact world coords and effective obstacle radius.
+    let mut pads: Vec<PadInfo> = Vec::new();
+    for fp in &board.footprints {
+        let fp_layer = match fp.side {
+            Side::Front => 0,
+            Side::Back => nlayers - 1,
+        };
+        for pad in &fp.pads {
+            let (wx, wy) = fp.pad_world_pos(pad);
+            let radius = 0.5 * pad.size_x.max(pad.size_y);
+            let layer_mask = if pad.thru_hole {
+                all_layers_mask
+            } else {
+                1u32 << (fp_layer & 31)
+            };
+            pads.push(PadInfo {
+                x: wx,
+                y: wy,
+                radius,
+                net_id: pad.net_id,
+                layer_mask,
+                default_layer: fp_layer,
+            });
+        }
+    }
+
+    // 2. Build Delaunay triangulation of all pads + sparse background Steiner points.
+    let mut tri_verts: Vec<TriVertex> = pads
+        .iter()
+        .enumerate()
+        .map(|(idx, p)| TriVertex {
+            pos: Point2::new(p.x, p.y),
+            pad_idx: Some(idx),
+            radius: p.radius,
+            layer_mask: p.layer_mask,
+        })
+        .collect();
+
+    // Add a ~1.5 mm background Steiner grid in open space for smooth routing & via sites.
+    let steiner_step = 1.6f64;
+    let margin = 0.6f64;
+    let mut y = board.outline.y0 + margin;
+    while y <= board.outline.y1 - margin {
+        let mut x = board.outline.x0 + margin;
+        while x <= board.outline.x1 - margin {
+            let too_close = pads
+                .iter()
+                .any(|p| (p.x - x).hypot(p.y - y) < p.radius + 0.65);
+            if !too_close {
+                tri_verts.push(TriVertex {
+                    pos: Point2::new(x, y),
+                    pad_idx: None,
+                    radius: 0.0,
+                    layer_mask: 0,
+                });
+            }
+            x += steiner_step;
+        }
+        y += steiner_step;
+    }
+
+    let dt = DelaunayTriangulation::<TriVertex>::bulk_load_stable(tri_verts)
+        .map_err(|e| PnrError::Drc(format!("Delaunay triangulation failed: {e}")))?;
+
+    // Map each inner face to a dense index `0..nfaces` and compute centroids + via clearance.
+    let mut face_idx_by_handle: HashMap<usize, usize> = HashMap::new();
+    let mut face_xy: Vec<(f64, f64)> = Vec::new();
+    let mut face_via_ok: Vec<bool> = Vec::new();
+    let via_req = 0.5 * knobs.route.via_diameter_mm + knobs.route.clearance_mm + 0.05;
+
+    for face in dt.inner_faces() {
+        let [v0, v1, v2] = face.vertices();
+        let p0 = v0.data().pos;
+        let p1 = v1.data().pos;
+        let p2 = v2.data().pos;
+        let cx = (p0.x + p1.x + p2.x) / 3.0;
+        let cy = (p0.y + p1.y + p2.y) / 3.0;
+        let inside = cx >= board.outline.x0 + 0.4
+            && cx <= board.outline.x1 - 0.4
+            && cy >= board.outline.y0 + 0.4
+            && cy <= board.outline.y1 - 0.4;
+        let via_ok = inside
+            && [v0.data(), v1.data(), v2.data()].iter().all(|v| {
+                v.pad_idx.is_none() || (cx - v.pos.x).hypot(cy - v.pos.y) >= v.radius + via_req
+            });
+        let idx = face_xy.len();
+        face_idx_by_handle.insert(face.fix().index(), idx);
+        face_xy.push((cx, cy));
+        face_via_ok.push(via_ok);
+    }
+
+    // Collect undirected Delaunay edges as routing "gates" between adjacent inner faces.
+    let mut gates: Vec<GateGeom> = Vec::new();
+    let mut gate_faces: Vec<(usize, usize)> = Vec::new();
+    let mut gate_layer_cap: Vec<Vec<u16>> = Vec::new();
+    let pitch_track = knobs.route.trace_width_mm + knobs.route.clearance_mm;
+
+    for edge in dt.undirected_edges() {
+        let [va, vb] = edge.vertices();
+        let dir = edge.as_directed();
+        let f1 = dir.face().as_inner().and_then(|f| face_idx_by_handle.get(&f.fix().index()).copied());
+        let f2 = dir.rev().face().as_inner().and_then(|f| face_idx_by_handle.get(&f.fix().index()).copied());
+        let (Some(f1), Some(f2)) = (f1, f2) else {
+            continue;
+        };
+        let da = va.data();
+        let db = vb.data();
+        let dist = (da.pos.x - db.pos.x).hypot(da.pos.y - db.pos.y);
+
+        let mut caps = Vec::with_capacity(nlayers);
+        for l in 0..nlayers {
+            let lbit = 1u32 << (l & 31);
+            let ra = if (da.layer_mask & lbit) != 0 { da.radius } else { 0.0 };
+            let rb = if (db.layer_mask & lbit) != 0 { db.radius } else { 0.0 };
+            let open = (dist - ra - rb - knobs.route.clearance_mm).max(0.0);
+            let cap = (open / pitch_track).floor().clamp(0.0, 64.0) as u16;
+            caps.push(cap);
+        }
+
+        gates.push(GateGeom {
+            ax: da.pos.x,
+            ay: da.pos.y,
+            bx: db.pos.x,
+            by: db.pos.y,
+            ra: da.radius,
+            rb: db.radius,
+            open_len: (dist - da.radius - db.radius).max(0.0),
+        });
+        gate_faces.push((f1, f2));
+        gate_layer_cap.push(caps);
+    }
+
+    // Map each pad to its incident inner faces so pads escape directly into surrounding triangles.
+    let mut pad_faces: Vec<Vec<usize>> = vec![Vec::new(); pads.len()];
+    for v in dt.vertices() {
+        let Some(pidx) = v.data().pad_idx else {
+            continue;
+        };
+        for out_edge in v.out_edges() {
+            if let Some(f) = out_edge.face().as_inner()
+                && let Some(&fidx) = face_idx_by_handle.get(&f.fix().index())
+            {
+                pad_faces[pidx].push(fidx);
+            }
+        }
+    }
+
+    // 3. Assemble 3D CSR routing graph:
+    //    Per layer `l`:
+    //      [0 .. npads)                 -> pad nodes
+    //      [npads .. npads + nfaces)    -> triangle centroid nodes
+    //      [npads + nfaces .. per_layer)-> gate nodes
+    let npads = pads.len();
+    let nfaces = face_xy.len();
+    let ngates = gates.len();
+    let per_layer = npads + nfaces + ngates;
+    let total_nodes = per_layer * nlayers;
+
+    let pad_node = |l: usize, p: usize| l * per_layer + p;
+    let face_node = |l: usize, f: usize| l * per_layer + npads + f;
+    let gate_node = |l: usize, g: usize| l * per_layer + npads + nfaces + g;
+
+    let mut node_xy: Vec<(f64, f64)> = vec![(0.0, 0.0); total_nodes];
+    let mut node_cap: Vec<u16> = vec![u16::MAX; total_nodes];
+    let mut node_pad_net: Vec<u32> = vec![0; total_nodes];
+    let mut adj: Vec<Vec<(usize, u32)>> = vec![Vec::new(); total_nodes];
+
+    for l in 0..nlayers {
+        let lbit = 1u32 << (l & 31);
+        for (p, info) in pads.iter().enumerate() {
+            let u = pad_node(l, p);
+            node_xy[u] = (info.x, info.y);
+            node_pad_net[u] = if info.net_id == 0 { u32::MAX } else { info.net_id };
+            if (info.layer_mask & lbit) != 0 {
+                for &f in &pad_faces[p] {
+                    let v = face_node(l, f);
+                    let d = ((info.x - face_xy[f].0).hypot(info.y - face_xy[f].1) * 100.0).round() as u32;
+                    let w = d.max(1);
+                    adj[u].push((v, w));
+                    adj[v].push((u, w));
+                }
+            }
+        }
+        for (f, &(fx, fy)) in face_xy.iter().enumerate() {
+            let u = face_node(l, f);
+            node_xy[u] = (fx, fy);
+            node_cap[u] = 4; // allow several tracks to traverse a triangle cleanly
+        }
+        for (g, (geom, caps)) in gates.iter().zip(gate_layer_cap.iter()).enumerate() {
+            let u = gate_node(l, g);
+            let mx = 0.5 * (geom.ax + geom.bx);
+            let my = 0.5 * (geom.ay + geom.by);
+            node_xy[u] = (mx, my);
+            let cap = caps[l];
+            node_cap[u] = cap;
+            if cap == 0 {
+                continue;
+            }
+            let (f1, f2) = gate_faces[g];
+            let v1 = face_node(l, f1);
+            let v2 = face_node(l, f2);
+            let d1 = ((mx - face_xy[f1].0).hypot(my - face_xy[f1].1) * 100.0).round().max(1.0) as u32;
+            let d2 = ((mx - face_xy[f2].0).hypot(my - face_xy[f2].1) * 100.0).round().max(1.0) as u32;
+            adj[u].push((v1, d1));
+            adj[v1].push((u, d1));
+            adj[u].push((v2, d2));
+            adj[v2].push((u, d2));
+        }
+    }
+
+    // Add via transitions between adjacent layers at cleared triangle centroids.
+    let via_cost = (knobs.route.via_cost * 100.0).round() as u32;
+    for (f, &ok) in face_via_ok.iter().enumerate() {
+        if !ok {
+            continue;
+        }
+        for l in 0..(nlayers.saturating_sub(1)) {
+            let u = face_node(l, f);
+            let v = face_node(l + 1, f);
+            adj[u].push((v, via_cost));
+            adj[v].push((u, via_cost));
+        }
+    }
+
+    // 4. Build Prim-MST 2-pin connections per signal net.
+    let ignored: HashSet<&str> = knobs.route.ignore_nets.iter().map(String::as_str).collect();
+    let mut net_pads: HashMap<u32, Vec<usize>> = HashMap::new();
+    for (pidx, info) in pads.iter().enumerate() {
+        if info.net_id == 0 {
+            continue;
+        }
+        if let Some(name) = board.net_name_by_id.get(&info.net_id)
+            && ignored.contains(name.as_str())
+        {
+            continue;
+        }
+        net_pads.entry(info.net_id).or_default().push(pidx);
+    }
+
+    let mut connections: Vec<Connection> = Vec::new();
+    for (net_id, p_list) in net_pads {
+        if p_list.len() < 2 {
+            continue;
+        }
+        let mut in_tree = vec![false; p_list.len()];
+        in_tree[0] = true;
+        for _ in 1..p_list.len() {
+            let mut best = (f64::INFINITY, 0usize, 0usize);
+            for i in 0..p_list.len() {
+                if !in_tree[i] {
+                    continue;
+                }
+                for j in 0..p_list.len() {
+                    if in_tree[j] {
+                        continue;
+                    }
+                    let pa = &pads[p_list[i]];
+                    let pb = &pads[p_list[j]];
+                    let d = (pa.x - pb.x).hypot(pa.y - pb.y);
+                    if d < best.0 {
+                        best = (d, i, j);
+                    }
+                }
+            }
+            in_tree[best.2] = true;
+            let pa = &pads[p_list[best.1]];
+            let pb = &pads[p_list[best.2]];
+            connections.push(Connection {
+                net_id,
+                src_node: pad_node(pa.default_layer, p_list[best.1]),
+                dst_node: pad_node(pb.default_layer, p_list[best.2]),
+                src_world: (pa.x, pa.y),
+                dst_world: (pb.x, pb.y),
+            });
+        }
+    }
+
+    connections.sort_by(|a, b| {
+        let da = (a.src_world.0 - a.dst_world.0).hypot(a.src_world.1 - a.dst_world.1);
+        let db = (b.src_world.0 - b.dst_world.0).hypot(b.src_world.1 - b.dst_world.1);
+        da.total_cmp(&db)
+    });
+
+    // 5. Negotiated-congestion PathFinder on the Delaunay gate graph.
+    let mut occ = vec![0u16; total_nodes];
+    let mut hist = vec![0u32; total_nodes];
+    let mut face_via_occ = vec![0u16; nfaces];
+    let mut paths: Vec<Vec<usize>> = vec![Vec::new(); connections.len()];
+    let mut scratch = AstarScratch::new(total_nodes);
+    let max_iters = knobs.route.max_iterations.max(1);
+    let mut iterations = 0usize;
+    let mut remaining_overuse = 0usize;
+
+    for iter in 0..max_iters {
+        iterations = iter + 1;
+        let pres_fac = 120u32 + (iter as u32) * 180u32;
+
+        for idx in 0..connections.len() {
+            let conn = &connections[idx];
+            let needs_route = paths[idx].is_empty()
+                || paths[idx].iter().any(|&u| occ[u] > node_cap[u])
+                || paths[idx].windows(2).any(|w| {
+                    let l0 = w[0] / per_layer;
+                    let l1 = w[1] / per_layer;
+                    if l0 != l1 {
+                        let f = (w[0] % per_layer).saturating_sub(npads);
+                        f < nfaces && face_via_occ[f] > 1
+                    } else {
+                        false
+                    }
+                });
+            if !needs_route {
+                continue;
+            }
+
+            // Rip up old path.
+            for &u in &paths[idx] {
+                occ[u] = occ[u].saturating_sub(1);
+            }
+            for w in paths[idx].windows(2) {
+                if w[0] / per_layer != w[1] / per_layer {
+                    let f = (w[0] % per_layer).saturating_sub(npads);
+                    if f < nfaces {
+                        face_via_occ[f] = face_via_occ[f].saturating_sub(1);
+                    }
+                }
+            }
+            paths[idx].clear();
+
+            if let Some(p) = astar_delaunay(
+                &mut scratch,
+                &adj,
+                &node_xy,
+                &node_cap,
+                &node_pad_net,
+                &occ,
+                &hist,
+                &face_via_occ,
+                per_layer,
+                npads,
+                nfaces,
+                pres_fac,
+                conn.net_id,
+                conn.src_node,
+                conn.dst_node,
+            ) {
+                for &u in &p {
+                    occ[u] = occ[u].saturating_add(1);
+                }
+                for w in p.windows(2) {
+                    if w[0] / per_layer != w[1] / per_layer {
+                        let f = (w[0] % per_layer).saturating_sub(npads);
+                        if f < nfaces {
+                            face_via_occ[f] = face_via_occ[f].saturating_add(1);
+                        }
+                    }
+                }
+                paths[idx] = p;
+            }
+        }
+
+        remaining_overuse = occ
+            .iter()
+            .zip(node_cap.iter())
+            .filter(|&(&o, &c)| o > c)
+            .count()
+            + face_via_occ.iter().filter(|&&o| o > 1).count();
+        let unrouted = paths.iter().filter(|p| p.is_empty()).count();
+        if remaining_overuse == 0 && unrouted == 0 {
+            break;
+        }
+        for (u, (&o, &c)) in occ.iter().zip(node_cap.iter()).enumerate() {
+            if o > c {
+                hist[u] = hist[u].saturating_add(150 * (o - c) as u32);
+            }
+        }
+    }
+
+    // 6. Spread multiple tracks passing through the same gate across distinct slots along the gate!
+    let mut gate_slots: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
+    for (p_idx, path) in paths.iter().enumerate() {
+        for (step_idx, &u) in path.iter().enumerate() {
+            let local = u % per_layer;
+            if local >= npads + nfaces {
+                gate_slots.entry(u).or_default().push((p_idx, step_idx));
+            }
+        }
+    }
+    let mut slot_override: HashMap<(usize, usize), (f64, f64)> = HashMap::new();
+    for (u, users) in gate_slots {
+        let g = (u % per_layer) - (npads + nfaces);
+        let geom = &gates[g];
+        let k = users.len();
+        if k <= 1 || geom.open_len <= 1e-3 {
+            continue;
+        }
+        let total_d = (geom.bx - geom.ax).hypot(geom.by - geom.ay).max(1e-6);
+        let ux = (geom.bx - geom.ax) / total_d;
+        let uy = (geom.by - geom.ay) / total_d;
+        let start_d = geom.ra + 0.5 * knobs.route.clearance_mm;
+        let span_d = (total_d - geom.ra - geom.rb - knobs.route.clearance_mm).max(0.0);
+        for (slot, &(p_idx, step_idx)) in users.iter().enumerate() {
+            let frac = (slot as f64 + 1.0) / (k as f64 + 1.0);
+            let d = start_d + frac * span_d;
+            slot_override.insert((p_idx, step_idx), (geom.ax + ux * d, geom.ay + uy * d));
+        }
+    }
+
+    // 7. Emit clean KiCad segments and vias.
+    let mut segments = Vec::new();
+    let mut vias = Vec::new();
+    let mut routed_connections = 0usize;
+
+    for (p_idx, (conn, path)) in connections.iter().zip(paths.iter()).enumerate() {
+        if path.len() < 2 {
+            continue;
+        }
+        routed_connections += 1;
+        for step in 0..(path.len() - 1) {
+            let u = path[step];
+            let v = path[step + 1];
+            let l0 = u / per_layer;
+            let l1 = v / per_layer;
+            let (x0, y0) = slot_override.get(&(p_idx, step)).copied().unwrap_or(node_xy[u]);
+            let (x1, y1) = slot_override.get(&(p_idx, step + 1)).copied().unwrap_or(node_xy[v]);
+            if l0 != l1 {
+                vias.push(Via {
+                    x: x0,
+                    y: y0,
+                    size: knobs.route.via_diameter_mm,
+                    drill: knobs.route.via_drill_mm,
+                    net_id: conn.net_id,
+                });
+            } else if (x1 - x0).hypot(y1 - y0) > 1e-4 {
+                segments.push(TrackSegment {
+                    x0,
+                    y0,
+                    x1,
+                    y1,
+                    width: knobs.route.trace_width_mm,
+                    layer: layers[l0].clone(),
+                    net_id: conn.net_id,
+                });
+            }
+        }
+    }
+
+    let segments_added = segments.len();
+    let vias_added = vias.len();
+    board.append_routes(segments, vias);
+
+    Ok(RouteSummary {
+        backend: "delaunay-gate-pathfinder".into(),
+        grid_dims: [nfaces, ngates, nlayers],
+        total_connections: connections.len(),
+        routed_connections,
+        iterations,
+        remaining_overuse,
+        segments_added,
+        vias_added,
+        route_ms: t0.elapsed().as_secs_f64() * 1000.0,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn astar_delaunay(
+    scratch: &mut AstarScratch,
+    adj: &[Vec<(usize, u32)>],
+    node_xy: &[(f64, f64)],
+    node_cap: &[u16],
+    node_pad_net: &[u32],
+    occ: &[u16],
+    hist: &[u32],
+    face_via_occ: &[u16],
+    per_layer: usize,
+    npads: usize,
+    nfaces: usize,
+    pres_fac: u32,
+    net_id: u32,
+    src: usize,
+    dst: usize,
+) -> Option<Vec<usize>> {
+    let (dx_dst, dy_dst) = node_xy[dst];
+    let heuristic = |u: usize| -> u32 {
+        let (x, y) = node_xy[u];
+        ((x - dx_dst).hypot(y - dy_dst) * 100.0) as u32
+    };
+
+    let epoch = scratch.reset();
+    scratch.seen_epoch[src] = epoch;
+    scratch.g_score[src] = 0;
+    scratch.heap.push(Reverse((heuristic(src), src)));
+
+    let mut pops = 0usize;
+    const MAX_POPS: usize = 35_000;
+
+    while let Some(Reverse((_f, u))) = scratch.heap.pop() {
+        if u == dst {
+            let mut path = Vec::new();
+            let mut cur = dst;
+            while cur != src {
+                path.push(cur);
+                cur = scratch.parent[cur] as usize;
+            }
+            path.push(src);
+            path.reverse();
+            return Some(path);
+        }
+        pops += 1;
+        if pops > MAX_POPS {
+            return None;
+        }
+
+        let gu = scratch.g_score[u];
+        let lu = u / per_layer;
+
+        for &(v, edge_cost) in &adj[u] {
+            let local_v = v % per_layer;
+            // Never step onto a foreign pad node.
+            if local_v < npads && v != dst && node_pad_net[v] != net_id {
+                continue;
+            }
+            let lv = v / per_layer;
+            let via_pen = if lu != lv {
+                let f = local_v.saturating_sub(npads);
+                if f < nfaces && face_via_occ[f] > 0 {
+                    pres_fac * 4 * (face_via_occ[f] as u32)
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+            let pres_pen = if occ[v] >= node_cap[v] {
+                pres_fac * ((occ[v] - node_cap[v] + 1) as u32)
+            } else {
+                0
+            };
+            let ng = gu
+                .saturating_add(edge_cost)
+                .saturating_add(hist[v])
+                .saturating_add(pres_pen)
+                .saturating_add(via_pen);
+            let prev_g = if scratch.seen_epoch[v] == epoch {
+                scratch.g_score[v]
+            } else {
+                u32::MAX
+            };
+            if ng < prev_g {
+                scratch.seen_epoch[v] = epoch;
+                scratch.g_score[v] = ng;
+                scratch.parent[v] = u as u32;
+                scratch.heap.push(Reverse((ng.saturating_add(heuristic(v)), v)));
+            }
+        }
+    }
+    None
+}

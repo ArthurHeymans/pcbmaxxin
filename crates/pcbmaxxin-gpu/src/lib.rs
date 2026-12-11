@@ -1137,11 +1137,12 @@ extern "C" __global__ void relax_apply_step(
         };
 
         let iters = problem.iterations.max(1);
+        let safe_max_step = (0.30 * problem.clearance).clamp(0.02, 0.05);
         let t0 = Instant::now();
         for iter in 0..iters {
             let progress = iter as f32 / (iters.saturating_sub(1).max(1) as f32);
-            let smooth_w = 0.12 * (1.0 - 0.65 * progress);
-            let max_step = 0.20 * (1.0 - 0.60 * progress);
+            let smooth_w = 0.08 * (1.0 - 0.70 * progress);
+            let max_step = safe_max_step * (1.0 - 0.65 * progress);
 
             {
                 let mut b = st.stream.launch_builder(&st.relax_verts_fn);

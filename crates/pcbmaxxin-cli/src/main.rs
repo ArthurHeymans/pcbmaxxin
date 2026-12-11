@@ -5,8 +5,8 @@ use clap::{Parser, Subcommand};
 use pcbmaxxin_core::{Board, Knobs, LayoutMetrics, evaluate_board, render_board_png};
 use pcbmaxxin_gpu::gpu_available;
 use pcbmaxxin_pnr::{
-    DrcReport, PlaceSummary, RelaxSummary, RouteSummary, run_kicad_drc, run_placement,
-    run_routing, run_trace_relaxation,
+    DrcReport, PlaceSummary, RelaxSummary, RouteSummary, run_delaunay_routing, run_kicad_drc,
+    run_placement, run_routing, run_trace_relaxation,
 };
 use serde::Serialize;
 
@@ -60,6 +60,9 @@ enum Cmd {
         strip: bool,
         #[arg(long)]
         gpu: bool,
+        /// Use pad-aligned Delaunay Triangulation gate router instead of uniform 3D grid
+        #[arg(long)]
+        delaunay: bool,
         #[arg(long)]
         pitch: Option<f64>,
         /// Run GPU continuous SDF + PBD trace relaxation for N iterations after routing
@@ -274,6 +277,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             knobs: knobs_path,
             strip,
             gpu,
+            delaunay,
             pitch,
             relax_iters,
             drc,
@@ -287,7 +291,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             if strip {
                 board.strip_routes();
             }
-            let summary = run_routing(&mut board, &knobs, gpu)?;
+            let summary = if delaunay {
+                run_delaunay_routing(&mut board, &knobs)?
+            } else {
+                run_routing(&mut board, &knobs, gpu)?
+            };
             let relax = if relax_iters > 0 {
                 Some(run_trace_relaxation(&mut board, &knobs, relax_iters)?)
             } else {
