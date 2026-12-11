@@ -40,6 +40,7 @@ pub fn run_kicad_drc(board_path: &Path) -> Result<DrcReport, PnrError> {
             "--format",
             "json",
             "--severity-all",
+            "--refill-zones",
             "-o",
         ])
         .arg(&tmp)

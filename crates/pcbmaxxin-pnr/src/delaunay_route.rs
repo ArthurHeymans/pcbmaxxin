@@ -253,8 +253,13 @@ pub fn run_delaunay_routing(board: &mut Board, knobs: &Knobs) -> Result<RouteSum
             let lbit = 1u32 << (l & 31);
             let ra = if (da.layer_mask & lbit) != 0 { da.radius } else { 0.0 };
             let rb = if (db.layer_mask & lbit) != 0 { db.radius } else { 0.0 };
-            let open = (dist - ra - rb - knobs.route.clearance_mm).max(0.0);
-            let cap = (open / pitch_track).floor().clamp(0.0, 64.0) as u16;
+            let raw_gap = (dist - ra - rb).max(0.0);
+            let open = (raw_gap - knobs.route.clearance_mm).max(0.0);
+            let mut cap = (open / pitch_track).floor().clamp(0.0, 64.0) as u16;
+            // Allow 1 necked-down escape track through tight BGA/QFN gaps (>= 0.26 mm open).
+            if cap == 0 && raw_gap >= 0.26 {
+                cap = 1;
+            }
             caps.push(cap);
         }
 
@@ -325,7 +330,8 @@ pub fn run_delaunay_routing(board: &mut Board, knobs: &Knobs) -> Result<RouteSum
         for (f, &(fx, fy)) in face_xy.iter().enumerate() {
             let u = face_node(l, f);
             node_xy[u] = (fx, fy);
-            node_cap[u] = 4; // allow several tracks to traverse a triangle cleanly
+            // Capacity 1 per triangle per layer guarantees strictly planar, crossing-free routing.
+            node_cap[u] = 1;
         }
         for (g, (geom, caps)) in gates.iter().zip(gate_layer_cap.iter()).enumerate() {
             let u = gate_node(l, g);
@@ -340,8 +346,17 @@ pub fn run_delaunay_routing(board: &mut Board, knobs: &Knobs) -> Result<RouteSum
             let (f1, f2) = gate_faces[g];
             let v1 = face_node(l, f1);
             let v2 = face_node(l, f2);
-            let d1 = ((mx - face_xy[f1].0).hypot(my - face_xy[f1].1) * 100.0).round().max(1.0) as u32;
-            let d2 = ((mx - face_xy[f2].0).hypot(my - face_xy[f2].1) * 100.0).round().max(1.0) as u32;
+            let hv_weight = |x0: f64, y0: f64, x1: f64, y1: f64| -> u32 {
+                let dx = (x1 - x0).abs();
+                let dy = (y1 - y0).abs();
+                let base = dx.hypot(dy) * 100.0;
+                // Mild H/V layer preference (even layers prefer H, odd layers prefer V).
+                let wrong_dir = if l % 2 == 0 { dy > dx } else { dx > dy };
+                let mul = if wrong_dir { 1.25 } else { 1.0 };
+                (base * mul).round().max(1.0) as u32
+            };
+            let d1 = hv_weight(mx, my, face_xy[f1].0, face_xy[f1].1);
+            let d2 = hv_weight(mx, my, face_xy[f2].0, face_xy[f2].1);
             adj[u].push((v1, d1));
             adj[v1].push((u, d1));
             adj[u].push((v2, d2));
@@ -350,7 +365,8 @@ pub fn run_delaunay_routing(board: &mut Board, knobs: &Knobs) -> Result<RouteSum
     }
 
     // Add via transitions between adjacent layers at cleared triangle centroids.
-    let via_cost = (knobs.route.via_cost * 100.0).round() as u32;
+    // Keep via cost low enough that PathFinder prefers layer changes over planar crossings.
+    let via_cost = (knobs.route.via_cost.min(2.5) * 100.0).round() as u32;
     for (f, &ok) in face_via_ok.iter().enumerate() {
         if !ok {
             continue;
@@ -619,9 +635,7 @@ pub fn run_delaunay_routing(board: &mut Board, knobs: &Knobs) -> Result<RouteSum
         })
         .collect();
 
-    // 7. 2-pass planar slot ordering across every gate:
-    //    Sort tracks sharing a gate along (a -> b) by the projection of their neighbor midpoint
-    //    so parallel chords across adjacent triangles never cross.
+    // 7. Planar slot ordering + 8-pass adjacent-swap gate sifting to untangle braid crossings.
     let mut gate_users: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
     for (p_idx, path) in chord_paths.iter().enumerate() {
         for (step_idx, &u) in path.iter().enumerate() {
@@ -632,7 +646,26 @@ pub fn run_delaunay_routing(board: &mut Board, knobs: &Knobs) -> Result<RouteSum
         }
     }
 
+    let slot_xy_for = |u: usize, slot: usize, k: usize| -> (f64, f64) {
+        let g = (u % per_layer) - (npads + nfaces);
+        let geom = &gates[g];
+        if k <= 1 || geom.open_len <= 1e-3 {
+            return node_xy[u];
+        }
+        let total_d = (geom.bx - geom.ax).hypot(geom.by - geom.ay).max(1e-6);
+        let ux = (geom.bx - geom.ax) / total_d;
+        let uy = (geom.by - geom.ay) / total_d;
+        let start_d = geom.ra + 0.5 * knobs.route.clearance_mm;
+        let span_d = (total_d - geom.ra - geom.rb - knobs.route.clearance_mm).max(0.0);
+        let frac = (slot as f64 + 1.0) / (k as f64 + 1.0);
+        let d = start_d + frac * span_d;
+        (geom.ax + ux * d, geom.ay + uy * d)
+    };
+
+    let mut gate_orders: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
     let mut slot_pos: HashMap<(usize, usize), (f64, f64)> = HashMap::new();
+
+    // Initial 2-pass projection sort.
     for _pass in 0..2 {
         let prev_slots = slot_pos.clone();
         for (&u, users) in &gate_users {
@@ -674,13 +707,89 @@ pub fn run_delaunay_routing(board: &mut Board, knobs: &Knobs) -> Result<RouteSum
                 .collect();
             ordered.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
-            let start_d = geom.ra + 0.5 * knobs.route.clearance_mm;
-            let span_d = (total_d - geom.ra - geom.rb - knobs.route.clearance_mm).max(0.0);
-            for (slot, &(_, p_idx, step_idx)) in ordered.iter().enumerate() {
-                let frac = (slot as f64 + 1.0) / (k as f64 + 1.0);
-                let d = start_d + frac * span_d;
-                slot_pos.insert((p_idx, step_idx), (geom.ax + ux * d, geom.ay + uy * d));
+            let order_vec: Vec<(usize, usize)> =
+                ordered.iter().map(|&(_, p, s)| (p, s)).collect();
+            for (slot, &(p_idx, step_idx)) in order_vec.iter().enumerate() {
+                slot_pos.insert((p_idx, step_idx), slot_xy_for(u, slot, k));
             }
+            gate_orders.insert(u, order_vec);
+        }
+    }
+
+    // 8-pass adjacent-swap gate sifting: untangles braid crossings directly on slotted chords.
+    let segs_cross = |a: (f64, f64), b: (f64, f64), c: (f64, f64), d: (f64, f64)| -> bool {
+        let o1 = orient2d(a, b, c);
+        let o2 = orient2d(a, b, d);
+        let o3 = orient2d(c, d, a);
+        let o4 = orient2d(c, d, b);
+        (o1 * o2 < -1e-9) && (o3 * o4 < -1e-9)
+    };
+    let get_pt = |sp: &HashMap<(usize, usize), (f64, f64)>, p_idx: usize, step_idx: usize| -> (f64, f64) {
+        sp.get(&(p_idx, step_idx))
+            .copied()
+            .unwrap_or(node_xy[chord_paths[p_idx][step_idx]])
+    };
+
+    let multi_gates: Vec<usize> = gate_orders.keys().copied().collect();
+    for _pass in 0..8 {
+        let mut swapped_any = false;
+        for &u in &multi_gates {
+            let k = gate_orders[&u].len();
+            if k < 2 {
+                continue;
+            }
+            for s in 0..(k - 1) {
+                let (pa, sa) = gate_orders[&u][s];
+                let (pb, sb) = gate_orders[&u][s + 1];
+                let pos_s = slot_xy_for(u, s, k);
+                let pos_s1 = slot_xy_for(u, s + 1, k);
+
+                let a_prev = (sa > 0).then(|| get_pt(&slot_pos, pa, sa - 1));
+                let a_next = (sa + 1 < chord_paths[pa].len()).then(|| get_pt(&slot_pos, pa, sa + 1));
+                let b_prev = (sb > 0).then(|| get_pt(&slot_pos, pb, sb - 1));
+                let b_next = (sb + 1 < chord_paths[pb].len()).then(|| get_pt(&slot_pos, pb, sb + 1));
+
+                let pair_cost = |pos_a: (f64, f64), pos_b: (f64, f64)| -> (usize, f64) {
+                    let mut xings = 0usize;
+                    let mut len = 0.0f64;
+                    let a_segs: Vec<((f64, f64), (f64, f64))> =
+                        [a_prev.map(|p| (p, pos_a)), a_next.map(|n| (pos_a, n))]
+                            .into_iter()
+                            .flatten()
+                            .collect();
+                    let b_segs: Vec<((f64, f64), (f64, f64))> =
+                        [b_prev.map(|p| (p, pos_b)), b_next.map(|n| (pos_b, n))]
+                            .into_iter()
+                            .flatten()
+                            .collect();
+                    for &(p1, q1) in &a_segs {
+                        len += (p1.0 - q1.0).hypot(p1.1 - q1.1);
+                        for &(p2, q2) in &b_segs {
+                            if segs_cross(p1, q1, p2, q2) {
+                                xings += 1;
+                            }
+                        }
+                    }
+                    for &(p2, q2) in &b_segs {
+                        len += (p2.0 - q2.0).hypot(p2.1 - q2.1);
+                    }
+                    (xings, len)
+                };
+
+                let cur_cost = pair_cost(pos_s, pos_s1);
+                let alt_cost = pair_cost(pos_s1, pos_s);
+                if alt_cost.0 < cur_cost.0
+                    || (alt_cost.0 == cur_cost.0 && alt_cost.1 + 1e-4 < cur_cost.1)
+                {
+                    gate_orders.get_mut(&u).unwrap().swap(s, s + 1);
+                    slot_pos.insert((pa, sa), pos_s1);
+                    slot_pos.insert((pb, sb), pos_s);
+                    swapped_any = true;
+                }
+            }
+        }
+        if !swapped_any {
+            break;
         }
     }
 

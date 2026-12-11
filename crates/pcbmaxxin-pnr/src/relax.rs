@@ -240,11 +240,74 @@ pub fn run_trace_relaxation(
 
     let res = run_gpu_relax(&problem)?;
 
-    // Rebuild relaxed segments and vias.
-    let new_segs: Vec<TrackSegment> = (0..seg_a.len())
+    // Rebuild relaxed segments and merge nearly-collinear interior degree-2 vertices.
+    let mut alive_segs: Vec<(usize, usize, u32, u32, f64)> = (0..seg_a.len())
         .filter_map(|i| {
             let a = seg_a[i] as usize;
             let b = seg_b[i] as usize;
+            if (res.vx[b] - res.vx[a]).hypot(res.vy[b] - res.vy[a]) < 1e-4 {
+                return None;
+            }
+            Some((a, b, seg_layer[i], seg_net[i], seg_width[i]))
+        })
+        .collect();
+
+    // Merge consecutive degree-2 collinear segments (deviation < 0.025 mm) to cut segment bloat.
+    let mut seg_adj: Vec<Vec<usize>> = vec![Vec::new(); nverts];
+    for (si, &(a, b, _, _, _)) in alive_segs.iter().enumerate() {
+        seg_adj[a].push(si);
+        seg_adj[b].push(si);
+    }
+    let mut removed = vec![false; alive_segs.len()];
+    for v in 0..nverts {
+        if problem.v_pinned[v] != 0 || problem.v_via_pair[v] != u32::MAX || seg_adj[v].len() != 2 {
+            continue;
+        }
+        let s0 = seg_adj[v][0];
+        let s1 = seg_adj[v][1];
+        if removed[s0] || removed[s1] {
+            continue;
+        }
+        let (a0, b0, l0, n0, w0) = alive_segs[s0];
+        let (a1, b1, l1, n1, w1) = alive_segs[s1];
+        if l0 != l1 || n0 != n1 || (w0 - w1).abs() > 1e-4 {
+            continue;
+        }
+        let other0 = if a0 == v { b0 } else { a0 };
+        let other1 = if a1 == v { b1 } else { a1 };
+        if other0 == other1 {
+            continue;
+        }
+        // Perpendicular distance of `v` from chord `(other0 -> other1)`.
+        let ax = res.vx[other0] as f64;
+        let ay = res.vy[other0] as f64;
+        let bx = res.vx[other1] as f64;
+        let by = res.vy[other1] as f64;
+        let px = res.vx[v] as f64;
+        let py = res.vy[v] as f64;
+        let chord = (bx - ax).hypot(by - ay);
+        if chord < 1e-4 {
+            continue;
+        }
+        let dev = ((bx - ax) * (ay - py) - (ax - px) * (by - ay)).abs() / chord;
+        if dev < 0.025 {
+            alive_segs[s0] = (other0, other1, l0, n0, w0);
+            removed[s1] = true;
+            for slot in &mut seg_adj[other1] {
+                if *slot == s1 {
+                    *slot = s0;
+                }
+            }
+        }
+    }
+
+    let new_segs: Vec<TrackSegment> = alive_segs
+        .into_iter()
+        .enumerate()
+        .filter_map(|(si, (a, b, l, net, width))| {
+            if removed[si] {
+                return None;
+            }
             let x0 = res.vx[a] as f64;
             let y0 = res.vy[a] as f64;
             let x1 = res.vx[b] as f64;
@@ -257,12 +320,12 @@ pub fn run_trace_relaxation(
                 y0,
                 x1,
                 y1,
-                width: seg_width[i],
+                width,
                 layer: layer_names
-                    .get(seg_layer[i] as usize)
+                    .get(l as usize)
                     .cloned()
                     .unwrap_or_else(|| "F.Cu".into()),
-                net_id: seg_net[i],
+                net_id: net,
             })
         })
         .collect();

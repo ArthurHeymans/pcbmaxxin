@@ -689,6 +689,8 @@ extern "C" __global__ void relax_seg_push_shove(
     const float* __restrict__ vx,
     const float* __restrict__ vy,
     const unsigned int* __restrict__ v_pinned,
+    const unsigned int* __restrict__ v_via_pair,
+    const unsigned int* __restrict__ v_net,
     const unsigned int* __restrict__ seg_a,
     const unsigned int* __restrict__ seg_b,
     const unsigned int* __restrict__ seg_layer,
@@ -701,10 +703,12 @@ extern "C" __global__ void relax_seg_push_shove(
     const unsigned int* __restrict__ obs_net,
     float* __restrict__ acc_dx,
     float* __restrict__ acc_dy,
+    unsigned int num_verts,
     unsigned int num_segs,
     unsigned int num_obs,
     float seg_req,
-    float obs_req
+    float obs_req,
+    float via_seg_req
 ) {
     unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= num_segs) return;
@@ -720,22 +724,58 @@ extern "C" __global__ void relax_seg_push_shove(
     float miny1 = fminf(p1y, q1y) - seg_req;
     float maxy1 = fmaxf(p1y, q1y) + seg_req;
 
-    // 1. Segment midpoint against foreign pad SDFs (prevents corner clipping).
-    float mx = 0.5f * (p1x + q1x);
-    float my = 0.5f * (p1y + q1y);
+    // 1. 3-point segment sampling (t = 0.25, 0.50, 0.75) against foreign pad SDFs.
     unsigned int lbit = 1u << (l1 & 31u);
-    float mdx = 0.0f, mdy = 0.0f;
-    for (unsigned int o = 0u; o < num_obs; ++o) {
-        if (obs_net[o] == net1) continue;
-        if ((obs_layer_mask[o] & lbit) == 0u) continue;
-        push_out_aabb(mx, my, obs_x[o], obs_y[o], obs_hw[o], obs_hh[o], obs_req, mdx, mdy);
-    }
-    if (mdx != 0.0f || mdy != 0.0f) {
-        if (v_pinned[a1] == 0u) { atomicAdd(&acc_dx[a1], 0.5f * mdx); atomicAdd(&acc_dy[a1], 0.5f * mdy); }
-        if (v_pinned[b1] == 0u) { atomicAdd(&acc_dx[b1], 0.5f * mdx); atomicAdd(&acc_dy[b1], 0.5f * mdy); }
+    float d1x = q1x - p1x, d1y = q1y - p1y;
+    float seg_len2 = d1x * d1x + d1y * d1y + 1e-8f;
+    const float ts[3] = {0.25f, 0.50f, 0.75f};
+    for (int k = 0; k < 3; ++k) {
+        float t = ts[k];
+        float sx = p1x + d1x * t;
+        float sy = p1y + d1y * t;
+        float sdx = 0.0f, sdy = 0.0f;
+        for (unsigned int o = 0u; o < num_obs; ++o) {
+            if (obs_net[o] == net1) continue;
+            if ((obs_layer_mask[o] & lbit) == 0u) continue;
+            push_out_aabb(sx, sy, obs_x[o], obs_y[o], obs_hw[o], obs_hh[o], obs_req, sdx, sdy);
+        }
+        if (sdx != 0.0f || sdy != 0.0f) {
+            float wa = (1.0f - t) * 0.5f;
+            float wb = t * 0.5f;
+            if (v_pinned[a1] == 0u) { atomicAdd(&acc_dx[a1], sdx * wa); atomicAdd(&acc_dy[a1], sdy * wa); }
+            if (v_pinned[b1] == 0u) { atomicAdd(&acc_dx[b1], sdx * wb); atomicAdd(&acc_dy[b1], sdy * wb); }
+        }
     }
 
-    // 2. Pairwise foreign segment-to-segment push-and-shove on the same layer.
+    // 2. Exact segment-to-foreign-via clearance repulsion (eliminates hole_clearance).
+    for (unsigned int v = 0u; v < num_verts; ++v) {
+        unsigned int vp = v_via_pair[v];
+        if (vp == 0xFFFFFFFFu || v > vp) continue;
+        if (v_net[v] == net1) continue;
+        float cx = vx[v], cy = vy[v];
+        if (cx < minx1 - via_seg_req || cx > maxx1 + via_seg_req ||
+            cy < miny1 - via_seg_req || cy > maxy1 + via_seg_req) {
+            continue;
+        }
+        float t = clamp01(((cx - p1x) * d1x + (cy - p1y) * d1y) / seg_len2);
+        float px = p1x + d1x * t;
+        float py = p1y + d1y * t;
+        float rx = px - cx;
+        float ry = py - cy;
+        float d = sqrtf(rx * rx + ry * ry + 1e-6f);
+        if (d < via_seg_req) {
+            float pen = (via_seg_req - d) * 0.55f;
+            float nx = (d > 1e-4f) ? (rx / d) : (-d1y / sqrtf(seg_len2));
+            float ny = (d > 1e-4f) ? (ry / d) : (d1x / sqrtf(seg_len2));
+            float fx = nx * pen;
+            float fy = ny * pen;
+            if (v_pinned[a1] == 0u) { atomicAdd(&acc_dx[a1], fx * (1.0f - t)); atomicAdd(&acc_dy[a1], fy * (1.0f - t)); }
+            if (v_pinned[b1] == 0u) { atomicAdd(&acc_dx[b1], fx * t); atomicAdd(&acc_dy[b1], fy * t); }
+            if (v_pinned[v] == 0u) { atomicAdd(&acc_dx[v], -fx * 0.6f); atomicAdd(&acc_dy[v], -fy * 0.6f); }
+        }
+    }
+
+    // 3. Pairwise foreign segment-to-segment push-and-shove on the same layer.
     for (unsigned int j = i + 1u; j < num_segs; ++j) {
         if (seg_layer[j] != l1 || seg_net[j] == net1) continue;
         unsigned int a2 = seg_a[j];
@@ -1123,6 +1163,7 @@ extern "C" __global__ void relax_apply_step(
         let trace_req = 0.5 * problem.trace_width + problem.clearance;
         let via_req = 0.5 * problem.via_diameter + problem.clearance + 0.05;
         let via_via_req = problem.via_diameter + problem.clearance + 0.15;
+        let via_seg_req = 0.5 * problem.via_diameter + 0.5 * problem.trace_width + problem.clearance + 0.04;
         let seg_req = problem.trace_width + problem.clearance + 0.02;
 
         let vert_cfg = LaunchConfig {
@@ -1180,6 +1221,8 @@ extern "C" __global__ void relax_apply_step(
                 b.arg(&d_vx);
                 b.arg(&d_vy);
                 b.arg(&d_vpinned);
+                b.arg(&d_vpair);
+                b.arg(&d_vnet);
                 b.arg(&d_sa);
                 b.arg(&d_sb);
                 b.arg(&d_slayer);
@@ -1192,10 +1235,12 @@ extern "C" __global__ void relax_apply_step(
                 b.arg(&d_onet);
                 b.arg(&mut d_dx);
                 b.arg(&mut d_dy);
+                b.arg(&nv_u32);
                 b.arg(&ns_u32);
                 b.arg(&no_u32);
                 b.arg(&seg_req);
                 b.arg(&trace_req);
+                b.arg(&via_seg_req);
                 unsafe { b.launch(seg_cfg)? };
             }
             {
