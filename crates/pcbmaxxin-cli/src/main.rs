@@ -4,7 +4,10 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 use pcbmaxxin_core::{Board, Knobs, LayoutMetrics, evaluate_board, render_board_png};
 use pcbmaxxin_gpu::gpu_available;
-use pcbmaxxin_pnr::{DrcReport, PlaceSummary, RouteSummary, run_kicad_drc, run_placement, run_routing};
+use pcbmaxxin_pnr::{
+    DrcReport, PlaceSummary, RelaxSummary, RouteSummary, run_kicad_drc, run_placement,
+    run_routing, run_trace_relaxation,
+};
 use serde::Serialize;
 
 #[derive(Parser)]
@@ -59,6 +62,9 @@ enum Cmd {
         gpu: bool,
         #[arg(long)]
         pitch: Option<f64>,
+        /// Run GPU continuous SDF + PBD trace relaxation for N iterations after routing
+        #[arg(long, default_value_t = 0)]
+        relax_iters: u32,
         #[arg(long)]
         drc: bool,
         #[arg(long)]
@@ -86,6 +92,9 @@ enum Cmd {
         seeds: usize,
         #[arg(long)]
         pitch: Option<f64>,
+        /// Run GPU continuous SDF + PBD trace relaxation for N iterations after routing
+        #[arg(long, default_value_t = 0)]
+        relax_iters: u32,
         #[arg(long)]
         drc: bool,
     },
@@ -110,6 +119,7 @@ struct PlaceOutput {
 struct RouteOutput {
     metrics: LayoutMetrics,
     summary: RouteSummary,
+    relax: Option<RelaxSummary>,
     drc: Option<DrcReport>,
 }
 
@@ -265,6 +275,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             strip,
             gpu,
             pitch,
+            relax_iters,
             drc,
             render,
         } => {
@@ -277,6 +288,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 board.strip_routes();
             }
             let summary = run_routing(&mut board, &knobs, gpu)?;
+            let relax = if relax_iters > 0 {
+                Some(run_trace_relaxation(&mut board, &knobs, relax_iters)?)
+            } else {
+                None
+            };
             board.save(&output)?;
             let (metrics, cong) = evaluate_board(&board, &knobs);
 
@@ -292,6 +308,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let out = RouteOutput {
                 metrics,
                 summary,
+                relax,
                 drc: drc_report,
             };
             if cli.json {
@@ -309,11 +326,32 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     out.summary.vias_added,
                     out.summary.route_ms
                 );
+                if let Some(ref r) = out.relax {
+                    println!(
+                        "GPU Relax [SDF+PBD]: {} verts, {} -> {} segs, {} vias, {} iters in {:.1} ms",
+                        r.vertices, r.segments_in, r.segments_out, r.vias, r.iterations, r.kernel_ms
+                    );
+                }
                 if let Some(ref d) = out.drc {
                     println!(
                         "KiCad DRC: {} violations, {} unconnected",
                         d.violation_count, d.unconnected_count
                     );
+                    for (kind, count) in &d.by_type {
+                        if matches!(
+                            kind.as_str(),
+                            "clearance"
+                                | "hole_clearance"
+                                | "hole_to_hole"
+                                | "holes_co_located"
+                                | "shorting_items"
+                                | "tracks_crossing"
+                                | "track_width"
+                                | "drill_out_of_range"
+                        ) {
+                            println!("  {kind}: {count}");
+                        }
+                    }
                 }
             }
         }
@@ -354,6 +392,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             boards,
             seeds,
             pitch,
+            relax_iters,
             drc,
         } => {
             let has_gpu = gpu_available();
@@ -395,6 +434,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let mut b_route = orig.clone();
                 b_route.strip_routes();
                 let s_route = run_routing(&mut b_route, &knobs, has_gpu)?;
+                if has_gpu && relax_iters > 0 {
+                    let _ = run_trace_relaxation(&mut b_route, &knobs, relax_iters)?;
+                }
                 let drc_str = if drc {
                     let out_p = tmp_dir.join(format!("routed-{name}"));
                     b_route.save(&out_p)?;

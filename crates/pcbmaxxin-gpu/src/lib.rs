@@ -83,6 +83,50 @@ pub struct GpuWaveResult {
     pub kernel_ms: f64,
 }
 
+/// Flat SoA representation for GPU continuous SDF + PBD trace relaxation (parallel push-and-shove).
+#[derive(Debug, Clone)]
+pub struct GpuRelaxProblem {
+    pub x0: f32,
+    pub y0: f32,
+    pub x1: f32,
+    pub y1: f32,
+    pub vx: Vec<f32>,
+    pub vy: Vec<f32>,
+    pub v_layer: Vec<u32>,
+    pub v_net: Vec<u32>,
+    /// 1 = pinned pad endpoint, 0 = movable interior vertex.
+    pub v_pinned: Vec<u32>,
+    /// Previous/next vertex along the same polyline (`u32::MAX` if none).
+    pub v_prev: Vec<u32>,
+    pub v_next: Vec<u32>,
+    /// Paired vertex index on the other side of a via (`u32::MAX` if not a via vertex).
+    pub v_via_pair: Vec<u32>,
+    /// Planar trace segments `(a, b, layer, net)`.
+    pub seg_a: Vec<u32>,
+    pub seg_b: Vec<u32>,
+    pub seg_layer: Vec<u32>,
+    pub seg_net: Vec<u32>,
+    /// Static pad/drill obstacles `(cx, cy, half_w, half_h, layer_mask, net_id)`.
+    pub obs_x: Vec<f32>,
+    pub obs_y: Vec<f32>,
+    pub obs_hw: Vec<f32>,
+    pub obs_hh: Vec<f32>,
+    pub obs_layer_mask: Vec<u32>,
+    pub obs_net: Vec<u32>,
+    pub trace_width: f32,
+    pub clearance: f32,
+    pub via_diameter: f32,
+    pub edge_clearance: f32,
+    pub iterations: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct GpuRelaxResult {
+    pub vx: Vec<f32>,
+    pub vy: Vec<f32>,
+    pub kernel_ms: f64,
+}
+
 pub fn gpu_available() -> bool {
     #[cfg(feature = "gpu")]
     {
@@ -112,6 +156,11 @@ pub fn run_gpu_wavefront(_problem: &GpuWaveProblem) -> Result<GpuWaveResult, Gpu
     Err(GpuError::Disabled)
 }
 
+#[cfg(not(feature = "gpu"))]
+pub fn run_gpu_relax(_problem: &GpuRelaxProblem) -> Result<GpuRelaxResult, GpuError> {
+    Err(GpuError::Disabled)
+}
+
 #[cfg(feature = "gpu")]
 mod cuda_impl {
     use std::sync::{Arc, OnceLock};
@@ -122,7 +171,10 @@ mod cuda_impl {
     };
     use cudarc::nvrtc::{CompileOptions, compile_ptx_with_opts};
 
-    use super::{GpuError, GpuPlaceProblem, GpuPlaceResult, GpuWaveProblem, GpuWaveResult};
+    use super::{
+        GpuError, GpuPlaceProblem, GpuPlaceResult, GpuRelaxProblem, GpuRelaxResult, GpuWaveProblem,
+        GpuWaveResult,
+    };
 
     const PLACE_KERNEL_SRC: &str = r#"
 extern "C" __global__ void batch_place_seeds(
@@ -468,6 +520,295 @@ extern "C" __global__ void grid_wavefront_route(
         f_len = next_len;
     }
 }
+
+__device__ __forceinline__ void push_out_aabb(
+    float px, float py,
+    float ox, float oy, float hw, float hh,
+    float req,
+    float& out_dx, float& out_dy
+) {
+    float rx = px - ox;
+    float ry = py - oy;
+    float qx = fabsf(rx) - hw;
+    float qy = fabsf(ry) - hh;
+    if (qx > req || qy > req) return;
+
+    float ex = fmaxf(qx, 0.0f);
+    float ey = fmaxf(qy, 0.0f);
+    float outside_d = sqrtf(ex * ex + ey * ey);
+    float inside_d = fminf(fmaxf(qx, qy), 0.0f);
+    float sdf = outside_d + inside_d;
+    if (sdf >= req) return;
+
+    float pen = req - sdf;
+    float nx = 0.0f, ny = 0.0f;
+    if (outside_d > 1e-5f) {
+        nx = ((rx >= 0.0f) ? 1.0f : -1.0f) * (ex / outside_d);
+        ny = ((ry >= 0.0f) ? 1.0f : -1.0f) * (ey / outside_d);
+    } else if (qx > qy) {
+        nx = (rx >= 0.0f) ? 1.0f : -1.0f;
+    } else {
+        ny = (ry >= 0.0f) ? 1.0f : -1.0f;
+    }
+    out_dx += nx * pen * 0.65f;
+    out_dy += ny * pen * 0.65f;
+}
+
+extern "C" __global__ void relax_verts_and_obs(
+    const float* __restrict__ vx,
+    const float* __restrict__ vy,
+    const unsigned int* __restrict__ v_layer,
+    const unsigned int* __restrict__ v_net,
+    const unsigned int* __restrict__ v_pinned,
+    const unsigned int* __restrict__ v_prev,
+    const unsigned int* __restrict__ v_next,
+    const unsigned int* __restrict__ v_via_pair,
+    const float* __restrict__ obs_x,
+    const float* __restrict__ obs_y,
+    const float* __restrict__ obs_hw,
+    const float* __restrict__ obs_hh,
+    const unsigned int* __restrict__ obs_layer_mask,
+    const unsigned int* __restrict__ obs_net,
+    float* __restrict__ acc_dx,
+    float* __restrict__ acc_dy,
+    unsigned int num_verts,
+    unsigned int num_obs,
+    float bx0, float by0, float bx1, float by1,
+    float trace_req,
+    float via_req,
+    float via_via_req,
+    float edge_clr,
+    float smooth_w
+) {
+    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= num_verts) return;
+    if (v_pinned[i] != 0u) {
+        acc_dx[i] = 0.0f;
+        acc_dy[i] = 0.0f;
+        return;
+    }
+
+    float px = vx[i];
+    float py = vy[i];
+    unsigned int net = v_net[i];
+    unsigned int is_via = (v_via_pair[i] != 0xFFFFFFFFu) ? 1u : 0u;
+    unsigned int layer_bit = is_via ? 0xFFFFFFFFu : (1u << (v_layer[i] & 31u));
+    float req = is_via ? via_req : trace_req;
+
+    float dx = 0.0f;
+    float dy = 0.0f;
+
+    // 1. Rubber-band Laplacian smoothing toward polyline neighbors.
+    unsigned int p = v_prev[i];
+    unsigned int n = v_next[i];
+    if (p != 0xFFFFFFFFu && n != 0xFFFFFFFFu) {
+        float mx = 0.5f * (vx[p] + vx[n]);
+        float my = 0.5f * (vy[p] + vy[n]);
+        dx += smooth_w * (mx - px);
+        dy += smooth_w * (my - py);
+    }
+
+    // 2. Exact analytic pad/drill AABB SDF repulsion.
+    for (unsigned int o = 0u; o < num_obs; ++o) {
+        if (obs_net[o] == net) continue;
+        if ((obs_layer_mask[o] & layer_bit) == 0u) continue;
+        push_out_aabb(px, py, obs_x[o], obs_y[o], obs_hw[o], obs_hh[o], req, dx, dy);
+    }
+
+    // 3. Via-to-via repulsion (prevents holes_co_located and hole_to_hole).
+    if (is_via) {
+        for (unsigned int j = 0u; j < num_verts; ++j) {
+            if (j == i || j == v_via_pair[i]) continue;
+            if (v_via_pair[j] == 0xFFFFFFFFu) continue;
+            // Only interact with the canonical lower-index endpoint of each via pair.
+            if (j > v_via_pair[j]) continue;
+            float rx = px - vx[j];
+            float ry = py - vy[j];
+            float d = sqrtf(rx * rx + ry * ry + 1e-6f);
+            if (d < via_via_req) {
+                float pen = via_via_req - d;
+                float nx = (d > 1e-3f) ? (rx / d) : ((i < j) ? -1.0f : 1.0f);
+                float ny = (d > 1e-3f) ? (ry / d) : 0.0f;
+                dx += nx * pen * 0.55f;
+                dy += ny * pen * 0.55f;
+            }
+        }
+    }
+
+    // 4. Board edge clearance.
+    if (px < bx0 + edge_clr) dx += (bx0 + edge_clr - px) * 0.8f;
+    if (px > bx1 - edge_clr) dx -= (px - (bx1 - edge_clr)) * 0.8f;
+    if (py < by0 + edge_clr) dy += (by0 + edge_clr - py) * 0.8f;
+    if (py > by1 - edge_clr) dy -= (py - (by1 - edge_clr)) * 0.8f;
+
+    acc_dx[i] = dx;
+    acc_dy[i] = dy;
+}
+
+__device__ __forceinline__ float clamp01(float t) {
+    return fminf(fmaxf(t, 0.0f), 1.0f);
+}
+
+// Closest points between 2D segments P1-Q1 and P2-Q2 (Ericson).
+__device__ __forceinline__ void closest_seg_seg(
+    float p1x, float p1y, float q1x, float q1y,
+    float p2x, float p2y, float q2x, float q2y,
+    float& s, float& t, float& c1x, float& c1y, float& c2x, float& c2y
+) {
+    float d1x = q1x - p1x, d1y = q1y - p1y;
+    float d2x = q2x - p2x, d2y = q2y - p2y;
+    float rx = p1x - p2x, ry = p1y - p2y;
+    float a = d1x * d1x + d1y * d1y;
+    float e = d2x * d2x + d2y * d2y;
+    float f = d2x * rx + d2y * ry;
+    if (a <= 1e-8f && e <= 1e-8f) {
+        s = 0.0f; t = 0.0f;
+    } else if (a <= 1e-8f) {
+        s = 0.0f; t = clamp01(f / e);
+    } else {
+        float c = d1x * rx + d1y * ry;
+        if (e <= 1e-8f) {
+            t = 0.0f; s = clamp01(-c / a);
+        } else {
+            float b = d1x * d2x + d1y * d2y;
+            float denom = a * e - b * b;
+            s = (denom != 0.0f) ? clamp01((b * f - c * e) / denom) : 0.0f;
+            t = (b * s + f) / e;
+            if (t < 0.0f) {
+                t = 0.0f; s = clamp01(-c / a);
+            } else if (t > 1.0f) {
+                t = 1.0f; s = clamp01((b - c) / a);
+            }
+        }
+    }
+    c1x = p1x + d1x * s; c1y = p1y + d1y * s;
+    c2x = p2x + d2x * t; c2y = p2y + d2y * t;
+}
+
+extern "C" __global__ void relax_seg_push_shove(
+    const float* __restrict__ vx,
+    const float* __restrict__ vy,
+    const unsigned int* __restrict__ v_pinned,
+    const unsigned int* __restrict__ seg_a,
+    const unsigned int* __restrict__ seg_b,
+    const unsigned int* __restrict__ seg_layer,
+    const unsigned int* __restrict__ seg_net,
+    const float* __restrict__ obs_x,
+    const float* __restrict__ obs_y,
+    const float* __restrict__ obs_hw,
+    const float* __restrict__ obs_hh,
+    const unsigned int* __restrict__ obs_layer_mask,
+    const unsigned int* __restrict__ obs_net,
+    float* __restrict__ acc_dx,
+    float* __restrict__ acc_dy,
+    unsigned int num_segs,
+    unsigned int num_obs,
+    float seg_req,
+    float obs_req
+) {
+    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= num_segs) return;
+
+    unsigned int a1 = seg_a[i];
+    unsigned int b1 = seg_b[i];
+    unsigned int l1 = seg_layer[i];
+    unsigned int net1 = seg_net[i];
+    float p1x = vx[a1], p1y = vy[a1];
+    float q1x = vx[b1], q1y = vy[b1];
+    float minx1 = fminf(p1x, q1x) - seg_req;
+    float maxx1 = fmaxf(p1x, q1x) + seg_req;
+    float miny1 = fminf(p1y, q1y) - seg_req;
+    float maxy1 = fmaxf(p1y, q1y) + seg_req;
+
+    // 1. Segment midpoint against foreign pad SDFs (prevents corner clipping).
+    float mx = 0.5f * (p1x + q1x);
+    float my = 0.5f * (p1y + q1y);
+    unsigned int lbit = 1u << (l1 & 31u);
+    float mdx = 0.0f, mdy = 0.0f;
+    for (unsigned int o = 0u; o < num_obs; ++o) {
+        if (obs_net[o] == net1) continue;
+        if ((obs_layer_mask[o] & lbit) == 0u) continue;
+        push_out_aabb(mx, my, obs_x[o], obs_y[o], obs_hw[o], obs_hh[o], obs_req, mdx, mdy);
+    }
+    if (mdx != 0.0f || mdy != 0.0f) {
+        if (v_pinned[a1] == 0u) { atomicAdd(&acc_dx[a1], 0.5f * mdx); atomicAdd(&acc_dy[a1], 0.5f * mdy); }
+        if (v_pinned[b1] == 0u) { atomicAdd(&acc_dx[b1], 0.5f * mdx); atomicAdd(&acc_dy[b1], 0.5f * mdy); }
+    }
+
+    // 2. Pairwise foreign segment-to-segment push-and-shove on the same layer.
+    for (unsigned int j = i + 1u; j < num_segs; ++j) {
+        if (seg_layer[j] != l1 || seg_net[j] == net1) continue;
+        unsigned int a2 = seg_a[j];
+        unsigned int b2 = seg_b[j];
+        float p2x = vx[a2], p2y = vy[a2];
+        float q2x = vx[b2], q2y = vy[b2];
+
+        if (fmaxf(p2x, q2x) < minx1 || fminf(p2x, q2x) > maxx1 ||
+            fmaxf(p2y, q2y) < miny1 || fminf(p2y, q2y) > maxy1) {
+            continue;
+        }
+
+        float s, t, c1x, c1y, c2x, c2y;
+        closest_seg_seg(p1x, p1y, q1x, q1y, p2x, p2y, q2x, q2y, s, t, c1x, c1y, c2x, c2y);
+        float rx = c1x - c2x;
+        float ry = c1y - c2y;
+        float d = sqrtf(rx * rx + ry * ry);
+        if (d >= seg_req) continue;
+
+        float pen = (seg_req - d) * 0.45f;
+        float nx, ny;
+        if (d > 1e-4f) {
+            nx = rx / d;
+            ny = ry / d;
+        } else {
+            // Crossing/overlapping segments: push perpendicular to segment 1.
+            float d1x = q1x - p1x, d1y = q1y - p1y;
+            float len = sqrtf(d1x * d1x + d1y * d1y + 1e-6f);
+            nx = -d1y / len;
+            ny = d1x / len;
+        }
+
+        float fx = nx * pen;
+        float fy = ny * pen;
+        float w1a = (1.0f - s), w1b = s;
+        float w2a = (1.0f - t), w2b = t;
+        if (v_pinned[a1] == 0u) { atomicAdd(&acc_dx[a1], fx * w1a); atomicAdd(&acc_dy[a1], fy * w1a); }
+        if (v_pinned[b1] == 0u) { atomicAdd(&acc_dx[b1], fx * w1b); atomicAdd(&acc_dy[b1], fy * w1b); }
+        if (v_pinned[a2] == 0u) { atomicAdd(&acc_dx[a2], -fx * w2a); atomicAdd(&acc_dy[a2], -fy * w2a); }
+        if (v_pinned[b2] == 0u) { atomicAdd(&acc_dx[b2], -fx * w2b); atomicAdd(&acc_dy[b2], -fy * w2b); }
+    }
+}
+
+extern "C" __global__ void relax_apply_step(
+    float* __restrict__ vx,
+    float* __restrict__ vy,
+    const unsigned int* __restrict__ v_pinned,
+    const unsigned int* __restrict__ v_via_pair,
+    const float* __restrict__ acc_dx,
+    const float* __restrict__ acc_dy,
+    unsigned int num_verts,
+    float max_step
+) {
+    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= num_verts || v_pinned[i] != 0u) return;
+
+    float dx = acc_dx[i];
+    float dy = acc_dy[i];
+    unsigned int pair = v_via_pair[i];
+    if (pair != 0xFFFFFFFFu && pair < num_verts) {
+        dx = 0.5f * (dx + acc_dx[pair]);
+        dy = 0.5f * (dy + acc_dy[pair]);
+    }
+
+    float len = sqrtf(dx * dx + dy * dy);
+    if (len > max_step) {
+        float s = max_step / len;
+        dx *= s;
+        dy *= s;
+    }
+    vx[i] += dx;
+    vy[i] += dy;
+}
 "#;
 
     struct GpuState {
@@ -476,6 +817,9 @@ extern "C" __global__ void grid_wavefront_route(
         _module: Arc<CudaModule>,
         place_fn: CudaFunction,
         wave_fn: CudaFunction,
+        relax_verts_fn: CudaFunction,
+        relax_segs_fn: CudaFunction,
+        relax_apply_fn: CudaFunction,
     }
 
     static GPU_STATE: OnceLock<Result<GpuState, String>> = OnceLock::new();
@@ -493,12 +837,24 @@ extern "C" __global__ void grid_wavefront_route(
             let wave_fn = module
                 .load_function("grid_wavefront_route")
                 .map_err(|e| e.to_string())?;
+            let relax_verts_fn = module
+                .load_function("relax_verts_and_obs")
+                .map_err(|e| e.to_string())?;
+            let relax_segs_fn = module
+                .load_function("relax_seg_push_shove")
+                .map_err(|e| e.to_string())?;
+            let relax_apply_fn = module
+                .load_function("relax_apply_step")
+                .map_err(|e| e.to_string())?;
             Ok(GpuState {
                 ctx,
                 stream,
                 _module: module,
                 place_fn,
                 wave_fn,
+                relax_verts_fn,
+                relax_segs_fn,
+                relax_apply_fn,
             })
         });
         res.as_ref().map_err(|e| GpuError::Invalid(e.clone()))
@@ -720,7 +1076,148 @@ extern "C" __global__ void grid_wavefront_route(
 
         Ok(GpuWaveResult { paths, kernel_ms })
     }
+
+    pub fn run_gpu_relax(problem: &GpuRelaxProblem) -> Result<GpuRelaxResult, GpuError> {
+        let num_verts = problem.vx.len();
+        let num_segs = problem.seg_a.len();
+        let num_obs = problem.obs_x.len();
+        if num_verts == 0 || num_segs == 0 {
+            return Ok(GpuRelaxResult {
+                vx: problem.vx.clone(),
+                vy: problem.vy.clone(),
+                kernel_ms: 0.0,
+            });
+        }
+        let st = get_state()?;
+        let dummy_f32 = [0.0f32];
+        let dummy_u32 = [0u32];
+
+        let mut d_vx = st.stream.clone_htod(&problem.vx)?;
+        let mut d_vy = st.stream.clone_htod(&problem.vy)?;
+        let d_vlayer = st.stream.clone_htod(&problem.v_layer)?;
+        let d_vnet = st.stream.clone_htod(&problem.v_net)?;
+        let d_vpinned = st.stream.clone_htod(&problem.v_pinned)?;
+        let d_vprev = st.stream.clone_htod(&problem.v_prev)?;
+        let d_vnext = st.stream.clone_htod(&problem.v_next)?;
+        let d_vpair = st.stream.clone_htod(&problem.v_via_pair)?;
+
+        let d_sa = st.stream.clone_htod(&problem.seg_a)?;
+        let d_sb = st.stream.clone_htod(&problem.seg_b)?;
+        let d_slayer = st.stream.clone_htod(&problem.seg_layer)?;
+        let d_snet = st.stream.clone_htod(&problem.seg_net)?;
+
+        let d_ox = st.stream.clone_htod(if num_obs == 0 { &dummy_f32[..] } else { &problem.obs_x })?;
+        let d_oy = st.stream.clone_htod(if num_obs == 0 { &dummy_f32[..] } else { &problem.obs_y })?;
+        let d_ohw = st.stream.clone_htod(if num_obs == 0 { &dummy_f32[..] } else { &problem.obs_hw })?;
+        let d_ohh = st.stream.clone_htod(if num_obs == 0 { &dummy_f32[..] } else { &problem.obs_hh })?;
+        let d_omask = st.stream.clone_htod(if num_obs == 0 { &dummy_u32[..] } else { &problem.obs_layer_mask })?;
+        let d_onet = st.stream.clone_htod(if num_obs == 0 { &dummy_u32[..] } else { &problem.obs_net })?;
+
+        let mut d_dx = st.stream.alloc_zeros::<f32>(num_verts)?;
+        let mut d_dy = st.stream.alloc_zeros::<f32>(num_verts)?;
+
+        let nv_u32 = num_verts as u32;
+        let ns_u32 = num_segs as u32;
+        let no_u32 = num_obs as u32;
+
+        let trace_req = 0.5 * problem.trace_width + problem.clearance;
+        let via_req = 0.5 * problem.via_diameter + problem.clearance + 0.05;
+        let via_via_req = problem.via_diameter + problem.clearance + 0.15;
+        let seg_req = problem.trace_width + problem.clearance + 0.02;
+
+        let vert_cfg = LaunchConfig {
+            grid_dim: (nv_u32.div_ceil(256), 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let seg_cfg = LaunchConfig {
+            grid_dim: (ns_u32.div_ceil(256), 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+
+        let iters = problem.iterations.max(1);
+        let t0 = Instant::now();
+        for iter in 0..iters {
+            let progress = iter as f32 / (iters.saturating_sub(1).max(1) as f32);
+            let smooth_w = 0.12 * (1.0 - 0.65 * progress);
+            let max_step = 0.20 * (1.0 - 0.60 * progress);
+
+            {
+                let mut b = st.stream.launch_builder(&st.relax_verts_fn);
+                b.arg(&d_vx);
+                b.arg(&d_vy);
+                b.arg(&d_vlayer);
+                b.arg(&d_vnet);
+                b.arg(&d_vpinned);
+                b.arg(&d_vprev);
+                b.arg(&d_vnext);
+                b.arg(&d_vpair);
+                b.arg(&d_ox);
+                b.arg(&d_oy);
+                b.arg(&d_ohw);
+                b.arg(&d_ohh);
+                b.arg(&d_omask);
+                b.arg(&d_onet);
+                b.arg(&mut d_dx);
+                b.arg(&mut d_dy);
+                b.arg(&nv_u32);
+                b.arg(&no_u32);
+                b.arg(&problem.x0);
+                b.arg(&problem.y0);
+                b.arg(&problem.x1);
+                b.arg(&problem.y1);
+                b.arg(&trace_req);
+                b.arg(&via_req);
+                b.arg(&via_via_req);
+                b.arg(&problem.edge_clearance);
+                b.arg(&smooth_w);
+                unsafe { b.launch(vert_cfg)? };
+            }
+            {
+                let mut b = st.stream.launch_builder(&st.relax_segs_fn);
+                b.arg(&d_vx);
+                b.arg(&d_vy);
+                b.arg(&d_vpinned);
+                b.arg(&d_sa);
+                b.arg(&d_sb);
+                b.arg(&d_slayer);
+                b.arg(&d_snet);
+                b.arg(&d_ox);
+                b.arg(&d_oy);
+                b.arg(&d_ohw);
+                b.arg(&d_ohh);
+                b.arg(&d_omask);
+                b.arg(&d_onet);
+                b.arg(&mut d_dx);
+                b.arg(&mut d_dy);
+                b.arg(&ns_u32);
+                b.arg(&no_u32);
+                b.arg(&seg_req);
+                b.arg(&trace_req);
+                unsafe { b.launch(seg_cfg)? };
+            }
+            {
+                let mut b = st.stream.launch_builder(&st.relax_apply_fn);
+                b.arg(&mut d_vx);
+                b.arg(&mut d_vy);
+                b.arg(&d_vpinned);
+                b.arg(&d_vpair);
+                b.arg(&d_dx);
+                b.arg(&d_dy);
+                b.arg(&nv_u32);
+                b.arg(&max_step);
+                unsafe { b.launch(vert_cfg)? };
+            }
+        }
+        st.stream.synchronize()?;
+        let kernel_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let vx = st.stream.clone_dtoh(&d_vx)?;
+        let vy = st.stream.clone_dtoh(&d_vy)?;
+        Ok(GpuRelaxResult { vx, vy, kernel_ms })
+    }
 }
 
 #[cfg(feature = "gpu")]
-pub use cuda_impl::{run_gpu_place, run_gpu_wavefront};
+pub use cuda_impl::{run_gpu_place, run_gpu_relax, run_gpu_wavefront};

@@ -60,11 +60,11 @@ pub struct RouteKnobs {
 impl Default for RouteKnobs {
     fn default() -> Self {
         Self {
-            grid_pitch_mm: 0.30,
-            trace_width_mm: 0.15,
+            grid_pitch_mm: 0.35,
+            trace_width_mm: 0.20,
             clearance_mm: 0.15,
-            via_diameter_mm: 0.5,
-            via_drill_mm: 0.25,
+            via_diameter_mm: 0.60,
+            via_drill_mm: 0.30,
             via_cost: 6.0,
             max_iterations: 25,
             ignore_nets: vec!["GND".into(), "GNDD".into(), "GNDA".into()],
