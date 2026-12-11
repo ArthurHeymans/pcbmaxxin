@@ -302,7 +302,9 @@ impl NetRoute {
 struct Net {
     id: u32,
     tasks: Vec<Job>,
-    trapped: Vec<bool>,
+    // Task indices with a possible static escape. Reporting still uses
+    // the complete task list, including permanently disconnected pins.
+    routable: Vec<usize>,
     route: NetRoute,
     contested: usize,
 }
@@ -433,16 +435,21 @@ fn requests(grid: &Grid, board: &Board, rules: &Rules) -> Vec<Net> {
                         512,
                     )
             };
-            let trapped = tasks
+            let routable = tasks
                 .iter()
-                .map(|job| match job.goal {
-                    Goal::Pin(other) => isolated(job.start, other) || isolated(other, job.start),
-                    Goal::Plane => false,
+                .enumerate()
+                .filter_map(|(i, job)| match job.goal {
+                    Goal::Pin(other)
+                        if isolated(job.start, other) || isolated(other, job.start) =>
+                    {
+                        None
+                    }
+                    _ => Some(i),
                 })
                 .collect();
             nets.push(Net {
                 id: net,
-                trapped,
+                routable,
                 tasks,
                 route: NetRoute::default(),
                 contested: usize::MAX,
@@ -463,10 +470,8 @@ struct Solver<'a> {
 impl Solver<'_> {
     fn propose(&mut self, net: &Net, mode: Mode, reverse: bool) -> NetRoute {
         let mut paths = Vec::new();
-        for (index, task) in net.tasks.iter().enumerate() {
-            if net.trapped[index] {
-                continue;
-            }
+        for &index in &net.routable {
+            let task = &net.tasks[index];
             if let Some(mut path) = self
                 .search
                 .route(&self.grid, self.board, self.rules, task, mode, reverse)
@@ -502,7 +507,7 @@ impl Solver<'_> {
             let price = (6 + round as u32 * 3).min(100);
             for &idx in &order {
                 let net = &mut nets[idx];
-                if net.contested == 0 && net.route.paths.len() == net.tasks.len() {
+                if net.contested == 0 && net.route.paths.len() == net.routable.len() {
                     continue;
                 }
                 net.route.occupy(&mut self.grid, false);
@@ -588,15 +593,13 @@ impl Solver<'_> {
     // the exchange only if all affected nets are complete and conflict free.
     fn rescue(&mut self, nets: &mut [Net]) {
         for idx in 0..nets.len() {
-            if nets[idx].route.paths.len() == nets[idx].tasks.len()
-                || nets[idx].trapped.iter().any(|&v| v)
-            {
+            if nets[idx].route.paths.len() == nets[idx].routable.len() {
                 continue;
             }
             for reverse in [false, true] {
                 nets[idx].route.occupy(&mut self.grid, false);
                 let trial = self.propose(&nets[idx], Mode::Negotiate(150), reverse);
-                if trial.paths.len() < nets[idx].tasks.len() {
+                if trial.paths.len() < nets[idx].routable.len() {
                     nets[idx].route.occupy(&mut self.grid, true);
                     continue;
                 }
@@ -618,7 +621,7 @@ impl Solver<'_> {
                         let replacement = self.propose(net, Mode::Legal, reverse);
                         replacement.occupy(&mut self.grid, true);
                         undo.push((i, std::mem::replace(&mut net.route, replacement)));
-                        if net.route.paths.len() != net.tasks.len() {
+                        if net.route.paths.len() != net.routable.len() {
                             ok = false;
                             break;
                         }
@@ -626,7 +629,10 @@ impl Solver<'_> {
                 }
                 if ok
                     && undo.iter().all(|&(i, _)| {
-                        nets[i].route.used().all(|id| self.grid.cells[id].demand == 1)
+                        nets[i]
+                            .route
+                            .used()
+                            .all(|id| self.grid.cells[id].demand == 1)
                     })
                 {
                     eprintln!(
@@ -667,7 +673,7 @@ impl Solver<'_> {
         }
         for net in nets
             .iter_mut()
-            .filter(|n| n.tasks.len() != n.route.paths.len())
+            .filter(|n| n.routable.len() != n.route.paths.len())
         {
             net.route.occupy(&mut self.grid, false);
             let trial = self.propose(net, Mode::Legal, true);
