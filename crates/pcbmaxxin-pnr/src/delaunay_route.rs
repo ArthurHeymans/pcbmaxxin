@@ -489,42 +489,103 @@ pub fn run_delaunay_routing(board: &mut Board, knobs: &Knobs) -> Result<RouteSum
         }
     }
 
-    // 6. Spread multiple tracks passing through the same gate across distinct slots along the gate!
-    let mut gate_slots: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
-    for (p_idx, path) in paths.iter().enumerate() {
+    // 6. Strip non-via triangle centroid nodes so traces take direct Gate-to-Gate chords
+    //    across convex triangles instead of colliding at shared centroid points.
+    let chord_paths: Vec<Vec<usize>> = paths
+        .iter()
+        .map(|path| {
+            if path.len() <= 2 {
+                return path.clone();
+            }
+            let mut out = Vec::with_capacity(path.len());
+            for (i, &u) in path.iter().enumerate() {
+                let local = u % per_layer;
+                let is_face = local >= npads && local < npads + nfaces;
+                if is_face && i > 0 && i + 1 < path.len() {
+                    let l_prev = path[i - 1] / per_layer;
+                    let l_cur = u / per_layer;
+                    let l_next = path[i + 1] / per_layer;
+                    if l_prev == l_cur && l_cur == l_next {
+                        continue;
+                    }
+                }
+                out.push(u);
+            }
+            out
+        })
+        .collect();
+
+    // 7. 2-pass planar slot ordering across every gate:
+    //    Sort tracks sharing a gate along (a -> b) by the projection of their neighbor midpoint
+    //    so parallel chords across adjacent triangles never cross.
+    let mut gate_users: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
+    for (p_idx, path) in chord_paths.iter().enumerate() {
         for (step_idx, &u) in path.iter().enumerate() {
             let local = u % per_layer;
             if local >= npads + nfaces {
-                gate_slots.entry(u).or_default().push((p_idx, step_idx));
+                gate_users.entry(u).or_default().push((p_idx, step_idx));
             }
         }
     }
-    let mut slot_override: HashMap<(usize, usize), (f64, f64)> = HashMap::new();
-    for (u, users) in gate_slots {
-        let g = (u % per_layer) - (npads + nfaces);
-        let geom = &gates[g];
-        let k = users.len();
-        if k <= 1 || geom.open_len <= 1e-3 {
-            continue;
-        }
-        let total_d = (geom.bx - geom.ax).hypot(geom.by - geom.ay).max(1e-6);
-        let ux = (geom.bx - geom.ax) / total_d;
-        let uy = (geom.by - geom.ay) / total_d;
-        let start_d = geom.ra + 0.5 * knobs.route.clearance_mm;
-        let span_d = (total_d - geom.ra - geom.rb - knobs.route.clearance_mm).max(0.0);
-        for (slot, &(p_idx, step_idx)) in users.iter().enumerate() {
-            let frac = (slot as f64 + 1.0) / (k as f64 + 1.0);
-            let d = start_d + frac * span_d;
-            slot_override.insert((p_idx, step_idx), (geom.ax + ux * d, geom.ay + uy * d));
+
+    let mut slot_pos: HashMap<(usize, usize), (f64, f64)> = HashMap::new();
+    for _pass in 0..2 {
+        let prev_slots = slot_pos.clone();
+        for (&u, users) in &gate_users {
+            let g = (u % per_layer) - (npads + nfaces);
+            let geom = &gates[g];
+            let k = users.len();
+            if k <= 1 || geom.open_len <= 1e-3 {
+                continue;
+            }
+            let total_d = (geom.bx - geom.ax).hypot(geom.by - geom.ay).max(1e-6);
+            let ux = (geom.bx - geom.ax) / total_d;
+            let uy = (geom.by - geom.ay) / total_d;
+
+            let mut ordered: Vec<(f64, usize, usize)> = users
+                .iter()
+                .map(|&(p_idx, step_idx)| {
+                    let path = &chord_paths[p_idx];
+                    let p_prev = if step_idx > 0 {
+                        prev_slots
+                            .get(&(p_idx, step_idx - 1))
+                            .copied()
+                            .unwrap_or(node_xy[path[step_idx - 1]])
+                    } else {
+                        node_xy[u]
+                    };
+                    let p_next = if step_idx + 1 < path.len() {
+                        prev_slots
+                            .get(&(p_idx, step_idx + 1))
+                            .copied()
+                            .unwrap_or(node_xy[path[step_idx + 1]])
+                    } else {
+                        node_xy[u]
+                    };
+                    let mx = 0.5 * (p_prev.0 + p_next.0);
+                    let my = 0.5 * (p_prev.1 + p_next.1);
+                    let proj = (mx - geom.ax) * ux + (my - geom.ay) * uy;
+                    (proj, p_idx, step_idx)
+                })
+                .collect();
+            ordered.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+            let start_d = geom.ra + 0.5 * knobs.route.clearance_mm;
+            let span_d = (total_d - geom.ra - geom.rb - knobs.route.clearance_mm).max(0.0);
+            for (slot, &(_, p_idx, step_idx)) in ordered.iter().enumerate() {
+                let frac = (slot as f64 + 1.0) / (k as f64 + 1.0);
+                let d = start_d + frac * span_d;
+                slot_pos.insert((p_idx, step_idx), (geom.ax + ux * d, geom.ay + uy * d));
+            }
         }
     }
 
-    // 7. Emit clean KiCad segments and vias.
+    // 8. Emit clean KiCad segments and vias from direct chord paths.
     let mut segments = Vec::new();
     let mut vias = Vec::new();
     let mut routed_connections = 0usize;
 
-    for (p_idx, (conn, path)) in connections.iter().zip(paths.iter()).enumerate() {
+    for (p_idx, (conn, path)) in connections.iter().zip(chord_paths.iter()).enumerate() {
         if path.len() < 2 {
             continue;
         }
@@ -534,8 +595,8 @@ pub fn run_delaunay_routing(board: &mut Board, knobs: &Knobs) -> Result<RouteSum
             let v = path[step + 1];
             let l0 = u / per_layer;
             let l1 = v / per_layer;
-            let (x0, y0) = slot_override.get(&(p_idx, step)).copied().unwrap_or(node_xy[u]);
-            let (x1, y1) = slot_override.get(&(p_idx, step + 1)).copied().unwrap_or(node_xy[v]);
+            let (x0, y0) = slot_pos.get(&(p_idx, step)).copied().unwrap_or(node_xy[u]);
+            let (x1, y1) = slot_pos.get(&(p_idx, step + 1)).copied().unwrap_or(node_xy[v]);
             if l0 != l1 {
                 vias.push(Via {
                     x: x0,
