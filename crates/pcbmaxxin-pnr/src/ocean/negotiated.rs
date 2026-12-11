@@ -1,9 +1,11 @@
 //! Board-wide negotiated routing. Each net owns its paths and the exact set
 //! of lattice resources they reserve. A round revisits only competing nets.
 //! Temporary overlap is allowed during search, never during legalization.
+mod escape;
 mod grid;
 mod search;
 use super::{Board, Circuit, Knobs, OceanSummary, Pin2Pin, TrackSegment, Via};
+pub use escape::shift_passives;
 use grid::Grid;
 use pcbmaxxin_core::Side;
 use search::{Mode, Search};
@@ -194,13 +196,13 @@ impl Path {
         rules: &Rules,
         tracks: &mut Vec<TrackSegment>,
         vias: &mut Vec<Via>,
-        edges: &mut HashSet<(usize, usize)>,
+        copper: &mut Edges,
     ) {
         // Multiple branches may converge on a via. Emit each piece of
         // copper only once, including partial overlap in reverse direction.
         let mut fresh = |i: usize| {
             let (a, b) = (self.nodes[i], self.nodes[i + 1]);
-            edges.insert((a.min(b), a.max(b)))
+            copper.pending.remove(&(a.min(b), a.max(b)))
         };
         for &id in &self.drills {
             let (x, y) = grid.xy(id);
@@ -222,6 +224,7 @@ impl Path {
             let delta = self.nodes[i + 1] as isize - self.nodes[i] as isize;
             let mut j = i + 1;
             while j + 1 < self.nodes.len()
+                && !copper.junctions.contains(&self.nodes[j])
                 && self.nodes[j + 1] as isize - self.nodes[j] as isize == delta
                 && fresh(j)
             {
@@ -240,6 +243,34 @@ impl Path {
             });
             i = j;
         }
+    }
+}
+
+/// Collinear compression must stop at a T junction, including one created
+/// by a later branch. Otherwise KiCad sees a dangling track at its split.
+struct Edges {
+    pending: HashSet<(usize, usize)>,
+    junctions: HashSet<usize>,
+}
+
+impl Edges {
+    fn new(paths: &[Path]) -> Self {
+        let mut pending = HashSet::new();
+        let mut degree = BTreeMap::<usize, usize>::new();
+        for path in paths {
+            for pair in path.nodes.windows(2) {
+                let (a, b) = (pair[0], pair[1]);
+                if pending.insert((a.min(b), a.max(b))) {
+                    *degree.entry(a).or_default() += 1;
+                    *degree.entry(b).or_default() += 1;
+                }
+            }
+        }
+        let junctions = degree
+            .into_iter()
+            .filter_map(|(i, d)| (d > 2).then_some(i))
+            .collect();
+        Self { pending, junctions }
     }
 }
 
@@ -530,7 +561,7 @@ pub fn route(board: &mut Board, rules: &Rules, rounds: usize) -> Option<OceanSum
     let mut power_vias = 0;
     for net in &nets {
         total += net.tasks.len();
-        let mut edges = HashSet::new();
+        let mut edges = Edges::new(&net.route.paths);
         if net.tasks.len() != net.route.paths.len() {
             eprintln!(
                 "[negotiate] incomplete {}: {}/{}",

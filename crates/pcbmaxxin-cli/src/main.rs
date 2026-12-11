@@ -163,6 +163,10 @@ enum Cmd {
         /// Maximum demand negotiation rounds. Stops early on convergence.
         #[arg(long, default_value_t = 160)]
         rounds: usize,
+        /// Permit small unlocked resistors and capacitors to move out of
+        /// blocked IC escape channels by this many mm (0 < d <= 1).
+        #[arg(long)]
+        escape_shift_mm: Option<f64>,
         #[arg(long)]
         drc: bool,
         #[arg(long)]
@@ -649,6 +653,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             gpu_wave,
             solver,
             rounds,
+            escape_shift_mm,
             drc,
             render,
         } => {
@@ -677,8 +682,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 use pcbmaxxin_pnr::ocean::negotiated::{Rules,route};
                 let rules=Rules::for_project(&board,&knobs,&board_path,pitch,knobs_path.is_some())?;
                 eprintln!("[ocean] negotiated {rules:?}");
+                if let Some(distance) = escape_shift_mm {
+                    pcbmaxxin_pnr::ocean::negotiated::shift_passives(&mut board, &rules, &knobs, distance)?;
+                }
                 route(&mut board,&rules,rounds).ok_or("unsupported layer stack or grid too large")?
             } else {
+                if escape_shift_mm.is_some() {return Err("--escape-shift-mm requires negotiated routing".into());}
                 run_ocean_routing(&mut board, &knobs, universes, pitch, shove_iters, gpu_wave)
             };
             stage_rules(&board_path, &output)?;
