@@ -570,7 +570,7 @@ pub fn run_ocean_routing(
     };
     let via_halo_cells = (((knobs.route.via_diameter_mm + knobs.route.clearance_mm + 0.05) / pitch).ceil() as isize).max(2);
 
-    let via_cost_steps = ((knobs.route.via_cost.max(18.0) as f64 / pitch) * 10.0).round() as u32;
+    let via_cost_steps = ((knobs.route.via_cost.max(28.0) as f64 / pitch) * 10.0).round() as u32;
     let num_u = universes.max(1);
 
     let best_universe: UniverseResult = if use_gpu_wave {
@@ -1075,8 +1075,7 @@ pub fn run_ocean_routing(
     // crosses another net (prefer unrouted over a short/crossing!).
     prune_hard_shorts(&mut chains, &mut sig_vias, &obstacles, &sig_layers);
 
-    // Closed-loop rstar clearance polish: rip up ONLY the ~10-25 chains still violating
-    // exact clearance and reroute them cleanly around all locked 0-DRC chains on a 0.25mm grid!
+    // Closed-loop rstar clearance polish + Stage 2C Post-Prune Fine-Pitch (0.20mm) Completion Rescue!
     if !chains.is_empty() {
         ripup_clearance_violators(
             &mut chains,
@@ -1087,6 +1086,23 @@ pub fn run_ocean_routing(
             &sig_layers,
             all_layers_mask,
         );
+        // Rescue any connections that are STILL unconnected (either failed Stage 2A/2B or were pruned).
+        rescue_unconnected_conns(
+            &conns,
+            &mut chains,
+            &mut sig_vias,
+            &obstacles,
+            board,
+            knobs,
+            &sig_layers,
+            all_layers_mask,
+        );
+        pull_tight_chains(
+            &mut chains,
+            &obstacles,
+            &sig_layers,
+            knobs.route.clearance_mm,
+        );
         if shove_iters > 0 {
             gpu_shove_ms += run_gpu_shove_pass(
                 &mut chains,
@@ -1094,9 +1110,16 @@ pub fn run_ocean_routing(
                 board,
                 knobs,
                 &sig_layers,
-                120,
+                160,
             );
         }
+        let _ = eliminate_redundant_vias(
+            &mut chains,
+            &mut sig_vias,
+            &obstacles,
+            &sig_layers,
+            knobs.route.clearance_mm,
+        );
         prune_hard_shorts(&mut chains, &mut sig_vias, &obstacles, &sig_layers);
     }
 
@@ -1122,17 +1145,24 @@ pub fn run_ocean_routing(
     let octi_ok = all_octilinear(&sig_segs, 0.05);
     final_segs.extend(sig_segs);
 
-    let mut final_vias = locked_vias;
-    for fv in fanout_sig_vias {
-        let connected = routed_endpoints.iter().any(|&(nid, x, y)| {
-            nid == fv.net_id && (x - fv.x).hypot(y - fv.y) < 0.08
-        });
-        if connected {
-            sig_vias.push(fv);
+    // Deduplicate vias (within 0.15 mm) so no duplicate drills ever trigger `hole_to_hole`.
+    let mut final_vias: Vec<Via> = locked_vias;
+    let mut dedup_sig_vias: Vec<Via> = Vec::with_capacity(sig_vias.len());
+    for v in sig_vias.into_iter().chain(fanout_sig_vias.into_iter().filter(|fv| {
+        routed_endpoints
+            .iter()
+            .any(|&(nid, x, y)| nid == fv.net_id && (x - fv.x).hypot(y - fv.y) < 0.08)
+    })) {
+        let dup = final_vias
+            .iter()
+            .chain(dedup_sig_vias.iter())
+            .any(|e| (e.x - v.x).hypot(e.y - v.y) < 0.15);
+        if !dup {
+            dedup_sig_vias.push(v);
         }
     }
-    let signal_vias = sig_vias.len();
-    final_vias.extend(sig_vias);
+    let signal_vias = dedup_sig_vias.len();
+    final_vias.extend(dedup_sig_vias);
 
     let total_segments = final_segs.len();
     board.append_routes(final_segs, final_vias);
@@ -3128,4 +3158,268 @@ fn ripup_clearance_violators(
         chains[ci] = new_ch;
     }
     chains.extend(extra_chains);
+}
+
+/// Stage 2C Post-Prune Fine-Pitch (`0.20 mm`) Rescue: finds every connection in `conns`
+/// whose `src_xy` and `dst_xy` are not currently linked in `chains` (including connections
+/// dropped by `prune_hard_shorts`) and routes them cleanly on a `0.20 mm` grid with full
+/// Euclidean clearance around all locked chains, vias, and obstacles!
+#[allow(clippy::too_many_arguments)]
+fn rescue_unconnected_conns(
+    conns: &[Pin2Pin],
+    chains: &mut Vec<OctiChain>,
+    sig_vias: &mut Vec<Via>,
+    obstacles: &[StaticObs],
+    board: &Board,
+    knobs: &Knobs,
+    sig_layers: &[String],
+    all_layers_mask: u32,
+) {
+    // Check which connections are missing by testing whether both endpoints appear in `chains`.
+    let missing: Vec<&Pin2Pin> = conns
+        .iter()
+        .filter(|c| {
+            let has_src = chains.iter().any(|ch| {
+                ch.net_id == c.net_id
+                    && ((ch.start.0 - c.src_xy.0).hypot(ch.start.1 - c.src_xy.1) < 0.12
+                        || (ch.end.0 - c.src_xy.0).hypot(ch.end.1 - c.src_xy.1) < 0.12)
+            });
+            let has_dst = chains.iter().any(|ch| {
+                ch.net_id == c.net_id
+                    && ((ch.start.0 - c.dst_xy.0).hypot(ch.start.1 - c.dst_xy.1) < 0.12
+                        || (ch.end.0 - c.dst_xy.0).hypot(ch.end.1 - c.dst_xy.1) < 0.12)
+            });
+            !(has_src && has_dst)
+        })
+        .collect();
+    if missing.is_empty() {
+        return;
+    }
+
+    let f_pitch = 0.20f64;
+    let x0 = board.outline.x0;
+    let y0 = board.outline.y0;
+    let nx = ((board.outline.width() / f_pitch).ceil() as usize).max(4);
+    let ny = ((board.outline.height() / f_pitch).ceil() as usize).max(4);
+    let nlayers = sig_layers.len().min(8);
+    let n2d = nx * ny;
+    let total = n2d * nlayers;
+
+    let to_grid = |xy: (f64, f64)| -> (usize, usize) {
+        let gx = (((xy.0 - x0) / f_pitch).round() as isize).clamp(0, (nx - 1) as isize) as usize;
+        let gy = (((xy.1 - y0) / f_pitch).round() as isize).clamp(0, (ny - 1) as isize) as usize;
+        (gx, gy)
+    };
+    let to_world = |gx: usize, gy: usize| -> (f64, f64) {
+        (x0 + gx as f64 * f_pitch, y0 + gy as f64 * f_pitch)
+    };
+
+    let mut f_static = vec![0u32; total];
+    let mut f_hard = vec![false; total];
+    let mut f_via_static = vec![0u32; n2d];
+
+    let pad_inf = 0.5 * knobs.route.trace_width_mm + 0.85 * knobs.route.clearance_mm;
+    let via_inf = 0.5 * knobs.route.via_diameter_mm + knobs.route.clearance_mm + 0.05;
+    for obs in obstacles {
+        let rx = obs.hw as f64 + pad_inf;
+        let ry = obs.hh as f64 + pad_inf;
+        let gx0 = (((obs.x as f64 - rx - x0) / f_pitch).floor() as isize).clamp(0, (nx - 1) as isize) as usize;
+        let gx1 = (((obs.x as f64 + rx - x0) / f_pitch).ceil() as isize).clamp(0, (nx - 1) as isize) as usize;
+        let gy0 = (((obs.y as f64 - ry - y0) / f_pitch).floor() as isize).clamp(0, (ny - 1) as isize) as usize;
+        let gy1 = (((obs.y as f64 + ry - y0) / f_pitch).ceil() as isize).clamp(0, (ny - 1) as isize) as usize;
+        for l in 0..nlayers {
+            if (obs.layer_mask & (1u32 << l)) == 0 {
+                continue;
+            }
+            let base = l * n2d;
+            for gy in gy0..=gy1 {
+                let row = base + gy * nx;
+                for gx in gx0..=gx1 {
+                    let cur = f_static[row + gx];
+                    f_static[row + gx] = if obs.net_id == 0 {
+                        f_hard[row + gx] = true;
+                        u32::MAX
+                    } else if cur == 0 || cur == obs.net_id {
+                        obs.net_id
+                    } else {
+                        u32::MAX
+                    };
+                }
+            }
+        }
+        let vrx = obs.hw as f64 + via_inf;
+        let vry = obs.hh as f64 + via_inf;
+        let vgx0 = (((obs.x as f64 - vrx - x0) / f_pitch).floor() as isize).clamp(0, (nx - 1) as isize) as usize;
+        let vgx1 = (((obs.x as f64 + vrx - x0) / f_pitch).ceil() as isize).clamp(0, (nx - 1) as isize) as usize;
+        let vgy0 = (((obs.y as f64 - vry - y0) / f_pitch).floor() as isize).clamp(0, (ny - 1) as isize) as usize;
+        let vgy1 = (((obs.y as f64 + vry - y0) / f_pitch).ceil() as isize).clamp(0, (ny - 1) as isize) as usize;
+        let is_drill = obs.net_id == 0 || obs.layer_mask == all_layers_mask;
+        for gy in vgy0..=vgy1 {
+            for gx in vgx0..=vgx1 {
+                let cur = f_via_static[gy * nx + gx];
+                f_via_static[gy * nx + gx] = if is_drill {
+                    u32::MAX
+                } else if cur == 0 || cur == obs.net_id {
+                    obs.net_id
+                } else {
+                    u32::MAX
+                };
+            }
+        }
+    }
+
+    // Rasterize all surviving chains with 0.44mm Euclidean clearance circle.
+    for ch in chains.iter() {
+        let Some(li) = sig_layers.iter().position(|l| l == &ch.layer) else {
+            continue;
+        };
+        let base = li * n2d;
+        for seg in ch.to_track_segments() {
+            let len = (seg.x1 - seg.x0).hypot(seg.y1 - seg.y0);
+            let steps = (len / (f_pitch * 0.5)).ceil().max(1.0) as usize;
+            for k in 0..=steps {
+                let t = k as f64 / steps as f64;
+                let (cx, cy) = to_grid((seg.x0 + t * (seg.x1 - seg.x0), seg.y0 + t * (seg.y1 - seg.y0)));
+                for dy in -2isize..=2 {
+                    for dx in -2isize..=2 {
+                        if dx * dx + dy * dy > 5 {
+                            continue;
+                        }
+                        let gx = cx as isize + dx;
+                        let gy = cy as isize + dy;
+                        if gx >= 0 && gx < nx as isize && gy >= 0 && gy < ny as isize {
+                            let idx = base + (gy as usize) * nx + (gx as usize);
+                            let cur = f_static[idx];
+                            f_static[idx] = if cur == 0 || cur == seg.net_id {
+                                seg.net_id
+                            } else {
+                                u32::MAX
+                            };
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for v in sig_vias.iter() {
+        let rx = 0.5 * v.size + via_inf;
+        let gx0 = (((v.x - rx - x0) / f_pitch).floor() as isize).clamp(0, (nx - 1) as isize) as usize;
+        let gx1 = (((v.x + rx - x0) / f_pitch).ceil() as isize).clamp(0, (nx - 1) as isize) as usize;
+        let gy0 = (((v.y - rx - y0) / f_pitch).floor() as isize).clamp(0, (ny - 1) as isize) as usize;
+        let gy1 = (((v.y + rx - y0) / f_pitch).ceil() as isize).clamp(0, (ny - 1) as isize) as usize;
+        for gy in gy0..=gy1 {
+            for gx in gx0..=gx1 {
+                f_via_static[gy * nx + gx] = u32::MAX;
+                for l in 0..nlayers {
+                    let idx = l * n2d + gy * nx + gx;
+                    let cur = f_static[idx];
+                    f_static[idx] = if cur == 0 || cur == v.net_id {
+                        v.net_id
+                    } else {
+                        u32::MAX
+                    };
+                }
+            }
+        }
+    }
+    let edge_c = ((0.60 / f_pitch).ceil() as usize).max(1);
+    for l in 0..nlayers {
+        let base = l * n2d;
+        for gy in 0..ny {
+            for gx in 0..nx {
+                if gx < edge_c || gx + edge_c >= nx || gy < edge_c || gy + edge_c >= ny {
+                    f_static[base + gy * nx + gx] = u32::MAX;
+                    f_hard[base + gy * nx + gx] = true;
+                    f_via_static[gy * nx + gx] = u32::MAX;
+                }
+            }
+        }
+    }
+
+    let missing_owned: Vec<Pin2Pin> = missing.into_iter().cloned().collect();
+    let f_via_r = (knobs.route.via_diameter_mm + knobs.route.clearance_mm + 0.05) / f_pitch;
+    let f_via_halo_cells = (f_via_r.ceil() as isize).max(2);
+    let f_via_halo_r2 = (f_via_r * f_via_r).ceil() as isize;
+    let f_via_cost = ((knobs.route.via_cost.max(24.0) as f64 / f_pitch) * 10.0).round() as u32;
+
+    let res = run_single_universe(
+        2,
+        nx,
+        ny,
+        nlayers,
+        &f_static,
+        &f_hard,
+        &f_via_static,
+        f_via_halo_cells,
+        f_via_halo_r2,
+        &missing_owned,
+        to_grid,
+        f_via_cost,
+    );
+
+    for (mi, path) in res.paths.iter().enumerate() {
+        if path.is_empty() {
+            continue;
+        }
+        let conn = &missing_owned[mi];
+        if path.len() == 1 {
+            if let Some(ch) = OctiChain::from_polyline(
+                conn.net_id,
+                sig_layers[path[0].2].clone(),
+                knobs.route.trace_width_mm,
+                &[conn.src_xy, conn.dst_xy],
+                0.25,
+            ) {
+                chains.push(ch);
+            }
+            continue;
+        }
+        let mut run_start = 0usize;
+        for k in 1..path.len() {
+            if path[k].2 != path[k - 1].2 {
+                let mut pts = Vec::new();
+                if run_start == 0 {
+                    pts.push(conn.src_xy);
+                }
+                for &(gx, gy, _) in &path[run_start..k] {
+                    pts.push(to_world(gx, gy));
+                }
+                if let Some(ch) = OctiChain::from_polyline(
+                    conn.net_id,
+                    sig_layers[path[run_start].2].clone(),
+                    knobs.route.trace_width_mm,
+                    &pts,
+                    0.30,
+                ) {
+                    chains.push(ch);
+                }
+                let (vx, vy) = to_world(path[k - 1].0, path[k - 1].1);
+                sig_vias.push(Via {
+                    x: vx,
+                    y: vy,
+                    size: knobs.route.via_diameter_mm,
+                    drill: knobs.route.via_drill_mm,
+                    net_id: conn.net_id,
+                });
+                run_start = k;
+            }
+        }
+        let mut pts = Vec::new();
+        if run_start == 0 {
+            pts.push(conn.src_xy);
+        }
+        for &(gx, gy, _) in &path[run_start..] {
+            pts.push(to_world(gx, gy));
+        }
+        pts.push(conn.dst_xy);
+        if let Some(ch) = OctiChain::from_polyline(
+            conn.net_id,
+            sig_layers[path[run_start].2].clone(),
+            knobs.route.trace_width_mm,
+            &pts,
+            0.30,
+        ) {
+            chains.push(ch);
+        }
+    }
 }

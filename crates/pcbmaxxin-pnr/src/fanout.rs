@@ -152,8 +152,27 @@ pub fn run_template_fanout(board: &Board, knobs: &Knobs) -> FanoutResult {
             && y <= board.outline.y1 - m
     };
 
+    let pt_seg_dist = |px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64| -> f64 {
+        let vx = bx - ax;
+        let vy = by - ay;
+        let l2 = vx * vx + vy * vy;
+        let u = if l2 > 1e-12 {
+            (((px - ax) * vx + (py - ay) * vy) / l2).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        (px - (ax + u * vx)).hypot(py - (ay + u * vy))
+    };
+
     let via_clear = |x: f64, y: f64, net_id: u32, placed_vias: &[Via]| -> bool {
-        if !in_board(x, y, 0.55) {
+        if !in_board(x, y, 0.55 + via_r) {
+            return false;
+        }
+        if board
+            .edge_cuts
+            .iter()
+            .any(|&(ax, ay, bx, by)| pt_seg_dist(x, y, ax, ay, bx, by) < 0.52 + via_r)
+        {
             return false;
         }
         if placed_vias
@@ -176,8 +195,14 @@ pub fn run_template_fanout(board: &Board, knobs: &Knobs) -> FanoutResult {
         true
     };
 
-    let seg_clear = |x0: f64, y0: f64, x1: f64, y1: f64, net_id: u32, lbit: u32| -> bool {
-        if !in_board(x1, y1, 0.45) {
+    let seg_clear_with_vias = |x0: f64, y0: f64, x1: f64, y1: f64, net_id: u32, lbit: u32, placed_vias: &[Via]| -> bool {
+        if !in_board(x1, y1, 0.55 + 0.5 * tw) {
+            return false;
+        }
+        if placed_vias
+            .iter()
+            .any(|v| v.net_id != net_id && pt_seg_dist(v.x, v.y, x0, y0, x1, y1) < via_r + seg_clr + 0.02)
+        {
             return false;
         }
         let env = AABB::from_corners(
@@ -188,8 +213,8 @@ pub fn run_template_fanout(board: &Board, knobs: &Knobs) -> FanoutResult {
             if o.net_id == net_id || (o.layer_mask & lbit) == 0 {
                 continue;
             }
-            // Check 3 interior points along the stub (skipping pad center at t=0).
-            for t in [0.4, 0.7, 1.0] {
+            // Check interior points along the stub (skipping pad center at t=0).
+            for t in [0.35, 0.65, 1.0] {
                 let px = x0 + (x1 - x0) * t;
                 let py = y0 + (y1 - y0) * t;
                 let dx = ((o.x0 - px).max(0.0)).max((px - o.x1).max(0.0));
@@ -234,7 +259,7 @@ pub fn run_template_fanout(board: &Board, knobs: &Knobs) -> FanoutResult {
                     let vx = wx + dx * dist;
                     let vy = wy + dy * dist;
                     if via_clear(vx, vy, pad.net_id, &vias)
-                        && seg_clear(wx, wy, vx, vy, pad.net_id, lbit)
+                        && seg_clear_with_vias(wx, wy, vx, vy, pad.net_id, lbit, &vias)
                     {
                         segments.push(TrackSegment {
                             x0: wx,
@@ -298,46 +323,39 @@ pub fn run_template_fanout(board: &Board, knobs: &Knobs) -> FanoutResult {
             let stub_w = tw;
             let mut placed_escape = false;
 
-            // On dense >= 32-pin ICs (QFP-64 / QFN-32), try dogbone fanout via on every 3rd pin
-            // (or any pin whose F.Cu axial stub is blocked) to split escape density across F.Cu & B.Cu!
-            let prefer_via = fp.pads.len() >= 32 && nlayers > 1 && pad_idx % 3 == 2;
-            if !prefer_via {
-                for &extra in extras {
-                    let len = 0.5 * pad_long + extra;
-                    let ex = wx + ux * len;
-                    let ey = wy + uy * len;
-                    if seg_clear(wx, wy, ex, ey, pad.net_id, lbit)
-                        && !all_placed_vias
-                            .iter()
-                            .any(|v| v.net_id != pad.net_id && (v.x - ex).hypot(v.y - ey) < via_r + seg_clr)
-                    {
-                        segments.push(TrackSegment {
-                            x0: wx,
-                            y0: wy,
-                            x1: ex,
-                            y1: ey,
-                            width: stub_w,
-                            layer: layers[fp_layer].clone(),
-                            net_id: pad.net_id,
-                        });
-                        ports.push(EscapePort {
-                            fp_refdes: fp.refdes.clone(),
-                            pad_name: pad.name.clone(),
-                            net_id: pad.net_id,
-                            layer: layers[fp_layer].clone(),
-                            x: ex,
-                            y: ey,
-                            dir: (ux, uy),
-                            has_via: false,
-                        });
-                        signal_escapes += 1;
-                        placed_escape = true;
-                        break;
-                    }
+            // Try F.Cu staggered axial stub first; only drop a dogbone via when F.Cu is blocked
+            // (keeps signal via count low while still rescuing trapped QFP/QFN pins!).
+            for &extra in extras {
+                let len = 0.5 * pad_long + extra;
+                let ex = wx + ux * len;
+                let ey = wy + uy * len;
+                if seg_clear_with_vias(wx, wy, ex, ey, pad.net_id, lbit, &all_placed_vias) {
+                    segments.push(TrackSegment {
+                        x0: wx,
+                        y0: wy,
+                        x1: ex,
+                        y1: ey,
+                        width: stub_w,
+                        layer: layers[fp_layer].clone(),
+                        net_id: pad.net_id,
+                    });
+                    ports.push(EscapePort {
+                        fp_refdes: fp.refdes.clone(),
+                        pad_name: pad.name.clone(),
+                        net_id: pad.net_id,
+                        layer: layers[fp_layer].clone(),
+                        x: ex,
+                        y: ey,
+                        dir: (ux, uy),
+                        has_via: false,
+                    });
+                    signal_escapes += 1;
+                    placed_escape = true;
+                    break;
                 }
             }
 
-            // Dogbone fanout via to opposite layer (tries outward axial, +/-45 deg, and inward into QFP belly!).
+            // Dogbone fanout via to opposite layer ONLY if F.Cu axial stub was blocked!
             if !placed_escape && fp.pads.len() >= 16 && nlayers > 1 {
                 let s45 = std::f64::consts::FRAC_1_SQRT_2;
                 let dirs = [
@@ -351,7 +369,7 @@ pub fn run_template_fanout(board: &Board, knobs: &Knobs) -> FanoutResult {
                         let vx = wx + dx * dist;
                         let vy = wy + dy * dist;
                         if via_clear(vx, vy, pad.net_id, &all_placed_vias)
-                            && seg_clear(wx, wy, vx, vy, pad.net_id, lbit)
+                            && seg_clear_with_vias(wx, wy, vx, vy, pad.net_id, lbit, &all_placed_vias)
                         {
                             let v = Via {
                                 x: vx,
@@ -382,45 +400,8 @@ pub fn run_template_fanout(board: &Board, knobs: &Knobs) -> FanoutResult {
                                 has_via: true,
                             });
                             signal_escapes += 1;
-                            placed_escape = true;
                             break 'via_search;
                         }
-                    }
-                }
-            }
-
-            // Fallback to F.Cu axial stub if prefer_via couldn't fit a via.
-            if !placed_escape && prefer_via {
-                for &extra in extras {
-                    let len = 0.5 * pad_long + extra;
-                    let ex = wx + ux * len;
-                    let ey = wy + uy * len;
-                    if seg_clear(wx, wy, ex, ey, pad.net_id, lbit)
-                        && !all_placed_vias
-                            .iter()
-                            .any(|v| v.net_id != pad.net_id && (v.x - ex).hypot(v.y - ey) < via_r + seg_clr)
-                    {
-                        segments.push(TrackSegment {
-                            x0: wx,
-                            y0: wy,
-                            x1: ex,
-                            y1: ey,
-                            width: stub_w,
-                            layer: layers[fp_layer].clone(),
-                            net_id: pad.net_id,
-                        });
-                        ports.push(EscapePort {
-                            fp_refdes: fp.refdes.clone(),
-                            pad_name: pad.name.clone(),
-                            net_id: pad.net_id,
-                            layer: layers[fp_layer].clone(),
-                            x: ex,
-                            y: ey,
-                            dir: (ux, uy),
-                            has_via: false,
-                        });
-                        signal_escapes += 1;
-                        break;
                     }
                 }
             }
