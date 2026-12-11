@@ -94,7 +94,7 @@ pub fn run_ocean_routing(
 ) -> OceanSummary {
     let t_total = Instant::now();
 
-    // Stage 1: Strip existing routes and place deterministic 0-DRC power stitching vias.
+    // Stage 1: Strip existing routes and place deterministic 0-DRC power stitching + axial IC escapes.
     board.strip_routes();
     let fan = run_template_fanout(board, knobs);
     let plane_nets: HashSet<u32> = board
@@ -104,12 +104,19 @@ pub fn run_ocean_routing(
         .filter(|&id| id != 0)
         .collect();
     let locked_vias: Vec<Via> = fan.vias;
-    let locked_segs: Vec<TrackSegment> = fan
-        .segments
-        .into_iter()
-        .take(fan.summary.power_stubs)
-        .collect();
+    let locked_segs: Vec<TrackSegment> = fan.segments;
     let power_vias = locked_vias.len();
+    // Map (fp_refdes, pad_name) -> EscapePort for multi-pin ICs so Stage 2 routes cleanly from ports.
+    let escape_by_pad: HashMap<(&str, &str), (f64, f64, &str)> = fan
+        .ports
+        .iter()
+        .map(|p| {
+            (
+                (p.fp_refdes.as_str(), p.pad_name.as_str()),
+                (p.x, p.y, p.layer.as_str()),
+            )
+        })
+        .collect();
 
     // Determine signal routing layers (exclude dedicated internal power/GND planes).
     let plane_layers: HashSet<String> = board
@@ -198,6 +205,23 @@ pub fn run_ocean_routing(
             net_id: v.net_id,
         });
     }
+    // Add locked Stage-1 axial escape stubs as static obstacles so other nets clear them.
+    for s in &locked_segs {
+        if let Some(li) = layer_idx_of(&s.layer) {
+            let cx = 0.5 * (s.x0 + s.x1);
+            let cy = 0.5 * (s.y0 + s.y1);
+            let hw = 0.5 * (s.x1 - s.x0).abs() + 0.5 * s.width;
+            let hh = 0.5 * (s.y1 - s.y0).abs() + 0.5 * s.width;
+            obstacles.push(StaticObs {
+                x: cx as f32,
+                y: cy as f32,
+                hw: hw as f32,
+                hh: hh as f32,
+                layer_mask: 1u32 << li,
+                net_id: s.net_id,
+            });
+        }
+    }
 
     // Build MST pin-to-pin connections for all signal nets + unstitched plane-net SMD pads.
     let ignore_upper: HashSet<String> = knobs
@@ -256,7 +280,18 @@ pub fn run_ocean_routing(
                     continue;
                 }
             }
-            pads_by_net.entry(pad.net_id).or_default().push((pos, mask));
+            let (route_pos, route_mask) = if let Some(&(ex, ey, elayer)) =
+                escape_by_pad.get(&(fp.refdes.as_str(), pad.name.as_str()))
+            {
+                let emask = layer_idx_of(elayer).map_or(mask, |li| 1u32 << li);
+                ((ex, ey), emask)
+            } else {
+                (pos, mask)
+            };
+            pads_by_net
+                .entry(pad.net_id)
+                .or_default()
+                .push((route_pos, route_mask));
         }
     }
 
@@ -385,8 +420,8 @@ pub fn run_ocean_routing(
             }
         }
     }
-    // Block board edge border cells (`0.4 mm` edge clearance).
-    let edge_cells = ((0.4 / pitch).floor() as usize).max(1);
+    // Block board edge border cells (`0.60 mm` edge clearance to satisfy KiCad 0.50 mm rule).
+    let edge_cells = ((0.60 / pitch).ceil() as usize).max(1);
     for l in 0..nlayers {
         let base = l * n2d;
         for gy in 0..ny {
@@ -399,7 +434,42 @@ pub fn run_ocean_routing(
         }
     }
 
-    let via_cost_steps = ((knobs.route.via_cost.max(10.0) as f64 / pitch) * 10.0).round() as u32;
+    // Precompute via-clearance static owner per 2D cell (vias need larger radius than traces!).
+    let mut via_static_owner = vec![0u32; n2d];
+    let via_inflate = 0.5 * knobs.route.via_diameter_mm + knobs.route.clearance_mm + 0.05;
+    for obs in &obstacles {
+        let rx = obs.hw as f64 + via_inflate;
+        let ry = obs.hh as f64 + via_inflate;
+        let gx0 = (((obs.x as f64 - rx - x0) / pitch).floor() as isize).clamp(0, (nx - 1) as isize) as usize;
+        let gx1 = (((obs.x as f64 + rx - x0) / pitch).ceil() as isize).clamp(0, (nx - 1) as isize) as usize;
+        let gy0 = (((obs.y as f64 - ry - y0) / pitch).floor() as isize).clamp(0, (ny - 1) as isize) as usize;
+        let gy1 = (((obs.y as f64 + ry - y0) / pitch).ceil() as isize).clamp(0, (ny - 1) as isize) as usize;
+        for gy in gy0..=gy1 {
+            let row = gy * nx;
+            for gx in gx0..=gx1 {
+                let cur = via_static_owner[row + gx];
+                let next = if obs.net_id == 0 {
+                    u32::MAX
+                } else if cur == 0 || cur == obs.net_id {
+                    obs.net_id
+                } else {
+                    u32::MAX
+                };
+                via_static_owner[row + gx] = next;
+            }
+        }
+    }
+    let via_edge = ((0.60 + 0.5 * knobs.route.via_diameter_mm) / pitch).ceil() as usize;
+    for gy in 0..ny {
+        for gx in 0..nx {
+            if gx < via_edge || gx + via_edge >= nx || gy < via_edge || gy + via_edge >= ny {
+                via_static_owner[gy * nx + gx] = u32::MAX;
+            }
+        }
+    }
+    let via_halo_cells = (((knobs.route.via_diameter_mm + knobs.route.clearance_mm + 0.05) / pitch).ceil() as isize).max(2);
+
+    let via_cost_steps = ((knobs.route.via_cost.max(12.0) as f64 / pitch) * 10.0).round() as u32;
     let num_u = universes.max(1);
 
     let best_universe: UniverseResult = (0..num_u)
@@ -412,6 +482,8 @@ pub fn run_ocean_routing(
                 nlayers,
                 &static_owner,
                 &hard_blocked,
+                &via_static_owner,
+                via_halo_cells,
                 &conns,
                 to_grid,
                 via_cost_steps,
@@ -599,7 +671,7 @@ pub fn run_ocean_routing(
             obs_layer_mask: obstacles.iter().map(|o| o.layer_mask).collect(),
             obs_net: obstacles.iter().map(|o| o.net_id).collect(),
             clearance: knobs.route.clearance_mm as f32,
-            edge_clearance: 0.45,
+            edge_clearance: 0.60,
             iterations: shove_iters,
         };
 
@@ -686,6 +758,8 @@ fn run_single_universe<F>(
     nlayers: usize,
     static_owner: &[u32],
     hard_blocked: &[bool],
+    via_static_owner: &[u32],
+    via_halo_cells: isize,
     conns: &[Pin2Pin],
     to_grid: F,
     via_cost_steps: u32,
@@ -722,6 +796,8 @@ where
     // Occupancy: count of distinct nets using each cell + owner net (for same-net sharing).
     let mut occ_count = vec![0u16; total];
     let mut occ_owner = vec![0u32; total];
+    let mut via_occ_count = vec![0u16; n2d];
+    let mut via_occ_owner = vec![0u32; n2d];
     let mut hist = vec![0u32; total];
     let mut paths: Vec<Vec<(usize, usize, usize)>> = vec![Vec::new(); conns.len()];
 
@@ -743,9 +819,10 @@ where
         (-1, -1, 14),
     ];
 
-    let passes = 16usize;
+    let passes = 20usize;
     for pass in 0..passes {
-        let present_pen = 45u32 + (pass as u32) * 35;
+        let hard_planar = pass >= passes - 2;
+        let present_pen = 50u32 + (pass as u32) * 40;
         let mut any_congested = false;
 
         for &ci in &order {
@@ -759,7 +836,16 @@ where
                     continue;
                 }
             }
-            // Rip up old path.
+            // Rip up old path + its vias.
+            for w in paths[ci].windows(2) {
+                if w[0].2 != w[1].2 {
+                    let v2 = w[0].1 * nx + w[0].0;
+                    via_occ_count[v2] = via_occ_count[v2].saturating_sub(1);
+                    if via_occ_count[v2] == 0 {
+                        via_occ_owner[v2] = 0;
+                    }
+                }
+            }
             for &(gx, gy, l) in &paths[ci] {
                 let idx = l * n2d + gy * nx + gx;
                 occ_count[idx] = occ_count[idx].saturating_sub(1);
@@ -849,8 +935,15 @@ where
                             && occ_owner[c1] == occ_owner[c2]
                             && occ_owner[c1] != conn.net_id
                         {
-                            diag_pen = present_pen * 3;
+                            if hard_planar {
+                                continue;
+                            }
+                            diag_pen = present_pen * 4;
                         }
+                    }
+
+                    if hard_planar && !is_dst && occ_count[v] > 0 && occ_owner[v] != conn.net_id {
+                        continue;
                     }
 
                     // Preferred layer direction bias.
@@ -890,20 +983,37 @@ where
                     }
                 }
 
-                // Via layer transition (high unclamped via cost!).
+                // Via layer transition (high unclamped via cost + strict via-pad & via-via halo!).
                 if nlayers > 1 {
-                    // Vias cannot be placed on top of a foreign static obstacle on any layer.
-                    let via_ok = (0..nlayers).all(|nl| {
-                        let nv = nl * n2d + gy * nx + gx;
-                        let own = static_owner[nv];
-                        own == 0 || own == conn.net_id
-                    });
+                    let v2 = gy * nx + gx;
+                    let vown = via_static_owner[v2];
+                    let mut via_ok = vown == 0 || vown == conn.net_id;
+                    if via_ok {
+                        // Check via-to-via halo against already placed foreign signal vias.
+                        let x_lo = (gx as isize - via_halo_cells).max(0) as usize;
+                        let x_hi = (gx as isize + via_halo_cells).min(nx as isize - 1) as usize;
+                        let y_lo = (gy as isize - via_halo_cells).max(0) as usize;
+                        let y_hi = (gy as isize + via_halo_cells).min(ny as isize - 1) as usize;
+                        'halo: for hy in y_lo..=y_hi {
+                            let hrow = hy * nx;
+                            for hx in x_lo..=x_hi {
+                                let hc = via_occ_count[hrow + hx];
+                                if hc > 0 && via_occ_owner[hrow + hx] != conn.net_id {
+                                    via_ok = false;
+                                    break 'halo;
+                                }
+                            }
+                        }
+                    }
                     if via_ok {
                         for nl in 0..nlayers {
                             if nl == l {
                                 continue;
                             }
                             let v = nl * n2d + gy * nx + gx;
+                            if hard_planar && occ_count[v] > 0 && occ_owner[v] != conn.net_id {
+                                continue;
+                            }
                             let mut cong = hist[v];
                             if occ_count[v] > 0 && occ_owner[v] != conn.net_id {
                                 cong += present_pen * (occ_count[v] as u32);
@@ -941,6 +1051,15 @@ where
                     cur = p as usize;
                 }
                 rev.reverse();
+                for w in rev.windows(2) {
+                    if w[0].2 != w[1].2 {
+                        let v2 = w[0].1 * nx + w[0].0;
+                        via_occ_count[v2] = via_occ_count[v2].saturating_add(1);
+                        if via_occ_count[v2] == 1 {
+                            via_occ_owner[v2] = conn.net_id;
+                        }
+                    }
+                }
                 for &(gx, gy, l) in &rev {
                     let idx = l * n2d + gy * nx + gx;
                     occ_count[idx] = occ_count[idx].saturating_add(1);
