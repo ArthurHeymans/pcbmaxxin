@@ -23,7 +23,14 @@ enum Annulus {
 }
 
 #[derive(Clone, Copy, Debug)]
+enum SearchOrder {
+    Alternate,
+    EscapeDenseArray,
+}
+
+#[derive(Clone, Copy, Debug)]
 pub struct Rules {
+    order: SearchOrder,
     annulus: Annulus,
     width: f64,
     clearance: f64,
@@ -117,6 +124,11 @@ impl Rules {
             .max(0.025);
         let close = 0.5 * (diameter - drill) + 1e-7 < clearance;
         Ok(Self {
+            order: if dense {
+                SearchOrder::EscapeDenseArray
+            } else {
+                SearchOrder::Alternate
+            },
             annulus: if close {
                 Annulus::AllowContact
             } else {

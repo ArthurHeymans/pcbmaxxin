@@ -1,5 +1,5 @@
 use super::grid::Cell;
-use super::{Goal, Grid, Job, Path, Rules};
+use super::{Goal, Grid, Job, Path, Pin, Rules, SearchOrder};
 use pcbmaxxin_core::Board;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -83,6 +83,30 @@ impl Frontier {
     }
 }
 
+// Entering an expensive ring of BGA escapes late in a search can flood
+// the open side of the board first. Start inside the more costly ring.
+// This score orders searches only; legality still comes from Mode::price.
+fn pin_pressure(grid: &Grid, net: u32, pin: Pin) -> u32 {
+    if !pin.mask.is_power_of_two() {
+        return 0;
+    }
+    let layer = pin.mask.trailing_zeros() as usize * grid.area;
+    let (x, y) = (pin.cell % grid.nx, pin.cell / grid.nx);
+    let mut score = 0;
+    // Sample one via diameter in each direction on the dense grid.
+    for row in y.saturating_sub(5)..=(y + 5).min(grid.ny - 1) {
+        for col in x.saturating_sub(5)..=(x + 5).min(grid.nx - 1) {
+            let c = grid.cells[layer + row * grid.nx + col];
+            // Weight a fixed obstruction half as much as an occupied cell
+            // at the initial negotiation price. History dominates later.
+            score += 3 * u32::from(c.owner != 0 && c.owner != net)
+                + 6 * u32::from(c.demand)
+                + u32::from(c.history);
+        }
+    }
+    score
+}
+
 pub(super) struct Search {
     cost: Vec<u32>,
     parent: Vec<u32>,
@@ -144,6 +168,16 @@ impl Search {
         for i in self.touched.drain(..) {
             self.cost[i as usize] = u32::MAX;
         }
+        let reverse = match (rules.order, mode, job.goal) {
+            (SearchOrder::EscapeDenseArray, Mode::Negotiate(_), Goal::Pin(other)) => {
+                let a = pin_pressure(grid, job.net, job.start);
+                let b = pin_pressure(grid, job.net, other);
+                // Preserve both directions when the difference is smaller
+                // than five orthogonal steps.
+                if a.abs_diff(b) > 50 { b > a } else { reverse }
+            }
+            _ => reverse,
+        };
         let (start, goal) = match job.goal {
             Goal::Pin(other) if reverse => (other, Goal::Pin(job.start)),
             _ => (job.start, job.goal),
