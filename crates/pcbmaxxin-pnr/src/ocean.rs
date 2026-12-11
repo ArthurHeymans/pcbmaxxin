@@ -830,6 +830,9 @@ where
     let mut occ_owner = vec![0u32; total];
     let mut via_occ_count = vec![0u16; n2d];
     let mut via_occ_owner = vec![0u32; n2d];
+    // 1-cell trace-clearance halo around every placed signal via (all layers).
+    let mut via_trace_halo = vec![0u16; n2d];
+    let mut via_trace_owner = vec![0u32; n2d];
     let mut hist = vec![0u32; total];
     let mut paths: Vec<Vec<(usize, usize, usize)>> = vec![Vec::new(); conns.len()];
 
@@ -851,30 +854,57 @@ where
         (-1, -1, 14),
     ];
 
-    let passes = 20usize;
+    let passes = 22usize;
     for pass in 0..passes {
-        let hard_planar = pass >= passes - 2;
+        let hard_planar = pass >= passes - 3;
         let present_pen = 50u32 + (pass as u32) * 40;
         let mut any_congested = false;
 
         for &ci in &order {
             let conn = &conns[ci];
-            // On pass > 0, only rip-up & reroute nets that are unrouted or hit a congested cell.
+            // On pass > 0, rip-up & reroute nets that are unrouted, congested, or have a diagonal/via-halo clash.
             if pass > 0 && !paths[ci].is_empty() {
-                let congested = paths[ci]
-                    .iter()
-                    .any(|&(gx, gy, l)| occ_count[l * n2d + gy * nx + gx] > 1);
+                let congested = paths[ci].iter().any(|&(gx, gy, l)| {
+                    let idx = l * n2d + gy * nx + gx;
+                    let v2 = gy * nx + gx;
+                    occ_count[idx] > 1
+                        || (via_trace_halo[v2] > 0 && via_trace_owner[v2] != conn.net_id)
+                }) || paths[ci].windows(2).any(|w| {
+                    let (ax, ay, al) = w[0];
+                    let (bx, by, bl) = w[1];
+                    if al != bl || ax == bx || ay == by {
+                        return false;
+                    }
+                    let c1 = al * n2d + ay * nx + bx;
+                    let c2 = al * n2d + by * nx + ax;
+                    (occ_count[c1] > 0 && occ_owner[c1] != conn.net_id)
+                        || (occ_count[c2] > 0 && occ_owner[c2] != conn.net_id)
+                });
                 if !congested {
                     continue;
                 }
             }
-            // Rip up old path + its vias.
+            // Rip up old path + its vias & via-trace halos.
             for w in paths[ci].windows(2) {
                 if w[0].2 != w[1].2 {
-                    let v2 = w[0].1 * nx + w[0].0;
+                    let (vx, vy) = (w[0].0, w[0].1);
+                    let v2 = vy * nx + vx;
                     via_occ_count[v2] = via_occ_count[v2].saturating_sub(1);
                     if via_occ_count[v2] == 0 {
                         via_occ_owner[v2] = 0;
+                    }
+                    for dy in -1isize..=1 {
+                        for dx in -1isize..=1 {
+                            let hx = vx as isize + dx;
+                            let hy = vy as isize + dy;
+                            if hx >= 0 && hx < nx as isize && hy >= 0 && hy < ny as isize {
+                                let h2 = (hy as usize) * nx + (hx as usize);
+                                via_trace_halo[h2] = via_trace_halo[h2].saturating_sub(1);
+                                if via_trace_halo[h2] == 0 {
+                                    via_trace_owner[h2] = 0;
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -951,28 +981,41 @@ where
                     let owner = static_owner[v];
                     let mut pad_exit_pen = 0u32;
                     if !is_dst && owner != 0 && owner != conn.net_id {
-                        if near_d <= 2 && !hard_blocked[v] {
-                            pad_exit_pen = 20 * (near_d as u32);
+                        if near_d <= 1 && !hard_blocked[v] {
+                            pad_exit_pen = 30;
                         } else {
                             continue;
                         }
                     }
 
-                    // Prevent 45° diagonal crossing over another net's orthogonal/diagonal edge!
+                    // Enforce 45° diagonal clearance (prevents both 0.297mm diagonal squeeze AND X-crossings!).
                     let mut diag_pen = 0u32;
                     if dx != 0 && dy != 0 {
                         let c1 = l * n2d + gy * nx + ngx;
                         let c2 = l * n2d + ngy * nx + gx;
-                        if occ_count[c1] > 0
-                            && occ_count[c2] > 0
-                            && occ_owner[c1] == occ_owner[c2]
-                            && occ_owner[c1] != conn.net_id
-                        {
+                        let clash1 = occ_count[c1] > 0 && occ_owner[c1] != conn.net_id;
+                        let clash2 = occ_count[c2] > 0 && occ_owner[c2] != conn.net_id;
+                        if clash1 || clash2 {
                             if hard_planar {
                                 continue;
                             }
-                            diag_pen = present_pen * 4;
+                            diag_pen = if clash1 && clash2 {
+                                present_pen * 4
+                            } else {
+                                present_pen * 2
+                            };
                         }
+                    }
+
+                    // Enforce 1-cell clearance halo around foreign signal vias!
+                    let v2_next = ngy * nx + ngx;
+                    let via_halo_clash =
+                        via_trace_halo[v2_next] > 0 && via_trace_owner[v2_next] != conn.net_id;
+                    if hard_planar && !is_dst && via_halo_clash {
+                        continue;
+                    }
+                    if via_halo_clash {
+                        diag_pen = diag_pen.saturating_add(present_pen * 2);
                     }
 
                     if hard_planar && !is_dst && occ_count[v] > 0 && occ_owner[v] != conn.net_id {
@@ -1037,6 +1080,25 @@ where
                             }
                         }
                     }
+                    // Also check 1-cell neighbor traces on all layers so we don't drop a via beside a foreign trace!
+                    if via_ok && hard_planar {
+                        'vtrace: for nl in 0..nlayers {
+                            let lbase = nl * n2d;
+                            for dy in -1isize..=1 {
+                                for dx in -1isize..=1 {
+                                    let hx = gx as isize + dx;
+                                    let hy = gy as isize + dy;
+                                    if hx >= 0 && hx < nx as isize && hy >= 0 && hy < ny as isize {
+                                        let idx = lbase + (hy as usize) * nx + (hx as usize);
+                                        if occ_count[idx] > 0 && occ_owner[idx] != conn.net_id {
+                                            via_ok = false;
+                                            break 'vtrace;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if via_ok {
                         for nl in 0..nlayers {
                             if nl == l {
@@ -1085,10 +1147,24 @@ where
                 rev.reverse();
                 for w in rev.windows(2) {
                     if w[0].2 != w[1].2 {
-                        let v2 = w[0].1 * nx + w[0].0;
+                        let (vx, vy) = (w[0].0, w[0].1);
+                        let v2 = vy * nx + vx;
                         via_occ_count[v2] = via_occ_count[v2].saturating_add(1);
                         if via_occ_count[v2] == 1 {
                             via_occ_owner[v2] = conn.net_id;
+                        }
+                        for dy in -1isize..=1 {
+                            for dx in -1isize..=1 {
+                                let hx = vx as isize + dx;
+                                let hy = vy as isize + dy;
+                                if hx >= 0 && hx < nx as isize && hy >= 0 && hy < ny as isize {
+                                    let h2 = (hy as usize) * nx + (hx as usize);
+                                    via_trace_halo[h2] = via_trace_halo[h2].saturating_add(1);
+                                    if via_trace_halo[h2] == 1 {
+                                        via_trace_owner[h2] = conn.net_id;
+                                    }
+                                }
+                            }
                         }
                     }
                 }
