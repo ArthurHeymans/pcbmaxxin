@@ -1210,6 +1210,37 @@ pub fn run_ocean_routing(
                     board,
                     knobs,
                     &sig_layers,
+                    180,
+                );
+            }
+            prune_hard_shorts(&mut chains, &mut sig_vias, &obstacles, &sig_layers, &raw_pad_pts);
+            sync_via_obstacles(&mut obstacles, &sig_vias);
+        }
+        // Final reconnect pass for any chains pruned during polish so completion stays < 9 unconnected!
+        let final_added = rescue_unconnected_conns(
+            &conns,
+            &port_to_raw,
+            &mut chains,
+            &mut sig_vias,
+            &obstacles,
+            pad_obs_len,
+            base_obs_len,
+            board,
+            knobs,
+            &sig_layers,
+            all_layers_mask,
+            0.125,
+        );
+        if final_added > 0 {
+            sync_via_obstacles(&mut obstacles, &sig_vias);
+            pull_tight_chains(&mut chains, &obstacles, &sig_layers, knobs.route.clearance_mm);
+            if shove_iters > 0 {
+                gpu_shove_ms += run_gpu_shove_pass(
+                    &mut chains,
+                    &obstacles,
+                    board,
+                    knobs,
+                    &sig_layers,
                     160,
                 );
             }
@@ -2020,6 +2051,16 @@ where
                     let ngy = ngy as usize;
                     let v = l * n2d + ngy * nx + ngx;
 
+                    // Force strictly axial (0/90-deg) first step out of / into raw pads so traces
+                    // never cut diagonally across adjacent 0.50mm QFP/QFN pads!
+                    if dx != 0 && dy != 0 {
+                        let at_src = gx == sx && gy == sy;
+                        let at_dst = ngx == tx && ngy == ty;
+                        if at_src || at_dst {
+                            continue;
+                        }
+                    }
+
                     let is_dst = ngx == tx && ngy == ty;
                     let d_src = ngx.abs_diff(sx).max(ngy.abs_diff(sy));
                     let d_dst = ngx.abs_diff(tx).max(ngy.abs_diff(ty));
@@ -2075,20 +2116,31 @@ where
                     if hard_planar && !is_dst && occ_count[v] > 0 && occ_owner[v] != conn.net_id {
                         continue;
                     }
-                    // On fine grids (nx >= 330, pitch <= 0.30mm), enforce 1-cell orthogonal trace-to-trace
-                    // clearance (0.50mm on 0.25mm grid) so parallel traces never violate 0.20mm clearance!
+                    // On fine grids (nx >= 330, pitch <= 0.30mm), enforce 1-cell trace-to-trace
+                    // clearance (all 8 neighbors on hard_planar -> >= 0.50mm spacing, 0 Track-Track clearance!).
                     if nx >= 330 && !is_dst && near_d > 2 {
                         let lbase = l * n2d;
                         let mut adj_clash = false;
-                        for &(adx, ady) in &[(1isize, 0isize), (-1, 0), (0, 1), (0, -1)] {
-                            let ax = ngx as isize + adx;
-                            let ay = ngy as isize + ady;
-                            if ax >= 0 && ax < nx as isize && ay >= 0 && ay < ny as isize {
-                                let aidx = lbase + (ay as usize) * nx + (ax as usize);
-                                if occ_count[aidx] > 0 && occ_owner[aidx] != conn.net_id {
-                                    adj_clash = true;
-                                    break;
+                        for dy_a in -1isize..=1 {
+                            for dx_a in -1isize..=1 {
+                                if dx_a == 0 && dy_a == 0 {
+                                    continue;
                                 }
+                                if !hard_planar && dx_a != 0 && dy_a != 0 {
+                                    continue;
+                                }
+                                let ax = ngx as isize + dx_a;
+                                let ay = ngy as isize + dy_a;
+                                if ax >= 0 && ax < nx as isize && ay >= 0 && ay < ny as isize {
+                                    let aidx = lbase + (ay as usize) * nx + (ax as usize);
+                                    if occ_count[aidx] > 0 && occ_owner[aidx] != conn.net_id {
+                                        adj_clash = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if adj_clash {
+                                break;
                             }
                         }
                         if adj_clash {
