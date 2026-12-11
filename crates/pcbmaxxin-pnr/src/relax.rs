@@ -21,11 +21,29 @@ pub struct RelaxSummary {
 }
 
 /// Run GPU continuous SDF + PBD trace relaxation (parallel push-and-shove) on all routed
-/// segments and vias currently in `board`.
+/// segments and vias currently in `board`, followed by automated layer-bridge crossing
+/// untangling and a quick post-bridge GPU polish pass.
 pub fn run_trace_relaxation(
     board: &mut Board,
     knobs: &Knobs,
     iterations: u32,
+) -> Result<RelaxSummary, PnrError> {
+    let mut summary = run_trace_relaxation_inner(board, knobs, iterations, true)?;
+    if summary.bridges_inserted > 0 {
+        let polish = run_trace_relaxation_inner(board, knobs, 250, false)?;
+        summary.segments_out = polish.segments_out;
+        summary.vias = polish.vias;
+        summary.crossings_after = polish.crossings_after;
+        summary.kernel_ms += polish.kernel_ms;
+    }
+    Ok(summary)
+}
+
+fn run_trace_relaxation_inner(
+    board: &mut Board,
+    knobs: &Knobs,
+    iterations: u32,
+    allow_bridges: bool,
 ) -> Result<RelaxSummary, PnrError> {
     let segments_in = board.segments.len();
     if segments_in == 0 {
@@ -379,7 +397,8 @@ pub fn run_trace_relaxation(
         .map(|l| l.name.clone())
         .collect();
     let crossings_before_bridge = count_crossings(&new_segs);
-    let bridges_inserted = if signal_layers.len() >= 2 && crossings_before_bridge > 0 {
+    let bridges_inserted = if allow_bridges && signal_layers.len() >= 2 && crossings_before_bridge > 0
+    {
         untangle_crossings_with_bridges(
             &mut new_segs,
             &mut new_vias,
@@ -588,4 +607,17 @@ fn untangle_crossings_with_bridges(
         }
     }
     bridges
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn segment_intersection_predicates() {
+        assert!(segs_intersect((0.0, 0.0), (2.0, 2.0), (0.0, 2.0), (2.0, 0.0)));
+        assert!(!segs_intersect((0.0, 0.0), (2.0, 0.0), (0.0, 1.0), (2.0, 1.0)));
+        // Shared endpoint should not count as an interior crossing.
+        assert!(!segs_intersect((0.0, 0.0), (2.0, 0.0), (0.0, 0.0), (0.0, 2.0)));
+    }
 }

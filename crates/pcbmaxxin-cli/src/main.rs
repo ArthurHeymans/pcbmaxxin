@@ -94,6 +94,8 @@ enum Cmd {
         #[arg(long, default_value_t = 128)]
         seeds: usize,
         #[arg(long)]
+        delaunay: bool,
+        #[arg(long)]
         pitch: Option<f64>,
         /// Run GPU continuous SDF + PBD trace relaxation for N iterations after routing
         #[arg(long, default_value_t = 0)]
@@ -407,6 +409,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         Cmd::Bench {
             boards,
             seeds,
+            delaunay,
             pitch,
             relax_iters,
             drc,
@@ -449,7 +452,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
                 let mut b_route = orig.clone();
                 b_route.strip_routes();
-                let s_route = run_routing(&mut b_route, &knobs, has_gpu)?;
+                let s_route = if delaunay {
+                    run_delaunay_routing(&mut b_route, &knobs)?
+                } else {
+                    run_routing(&mut b_route, &knobs, has_gpu)?
+                };
                 if has_gpu && relax_iters > 0 {
                     let _ = run_trace_relaxation(&mut b_route, &knobs, relax_iters)?;
                 }

@@ -282,3 +282,32 @@ impl Knobs {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn knobs_toml_roundtrip() {
+        let knobs = Knobs {
+            anchors: vec![Anchor {
+                refdes: "J1".into(),
+                x_mm: Some(10.0),
+                y_mm: Some(20.0),
+                rot_deg: Some(90.0),
+                edge: None,
+            }],
+            clusters: vec![Cluster {
+                name: "buck".into(),
+                members: vec!["U1".into(), "L1".into(), "C1".into()],
+                weight: 4.0,
+            }],
+            ..Knobs::default()
+        };
+        let s = toml::to_string_pretty(&knobs).unwrap();
+        let parsed: Knobs = toml::from_str(&s).unwrap();
+        assert_eq!(parsed.anchors.len(), 1);
+        assert_eq!(parsed.clusters[0].name, "buck");
+        assert_eq!(parsed.route.max_iterations, 50);
+    }
+}
