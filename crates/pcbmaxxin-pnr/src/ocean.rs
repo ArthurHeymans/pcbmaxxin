@@ -1486,6 +1486,16 @@ pub fn run_ocean_routing(
                 break;
             }
         }
+        if shove_iters > 0 {
+            gpu_shove_ms += run_gpu_shove_pass(
+                &mut chains,
+                &obstacles,
+                board,
+                knobs,
+                &sig_layers,
+                160,
+            );
+        }
         zero_clearance_nudge(&mut chains, &obstacles, &sig_layers, eff_clr);
     }
 
@@ -5305,7 +5315,12 @@ fn local_micro_astar(
             for gx in gx0..=gx1 {
                 let cx = bx0 + gx as f64 * pitch;
                 let ddx = ((cx - ox).abs() - ohw).max(0.0);
-                if ddx.hypot(ddy) < pad_inf {
+                // Relax pad inflation slightly within 0.85mm of start/end pads so 0.50mm QFP/QFN
+                // pads can exit cleanly along their centerline (axial stub ensures >=0.20mm clearance!).
+                let near_term = (cx - src_xy.0).hypot(cy - src_xy.1) < 0.85
+                    || (cx - dst_xy.0).hypot(cy - dst_xy.1) < 0.85;
+                let cur_pad_inf = if near_term { pad_inf.min(0.235) } else { pad_inf };
+                if ddx.hypot(ddy) < cur_pad_inf {
                     for l in 0..nlayers {
                         if (obs.layer_mask & (1u32 << l)) != 0 {
                             blocked[l * n2d + gy * nx + gx] = true;
@@ -5448,7 +5463,7 @@ fn local_micro_astar(
             break;
         }
         pops += 1;
-        if pops > 120_000 {
+        if pops > 250_000 {
             break;
         }
         let gu = g_cost[u];
@@ -5639,10 +5654,10 @@ fn micro_rescue_unconnected(
             sig_layers,
             all_layers_mask,
             pad_extents,
-            0.275,
+            0.215,
             knobs.route.trace_width_mm + 0.04,
             true,
-            4.0,
+            4.5,
         ) {
             chains.extend(new_ch);
             sig_vias.extend(new_v);
@@ -5651,7 +5666,7 @@ fn micro_rescue_unconnected(
             continue;
         }
 
-        // 2. Atomic 1-2 blocker chain rip-up & reroute at 0.0625mm (~20-40ms per attempt!).
+        // 2. Atomic 1-2 blocker chain/via rip-up & reroute at 0.0625mm (~20-40ms per attempt!).
         let mut cands: Vec<(usize, f64)> = Vec::new();
         for (ci, ch) in chains.iter().enumerate() {
             if ch.net_id == net_id {
@@ -5670,12 +5685,33 @@ fn micro_rescue_unconnected(
         cands.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(Ordering::Equal));
         let max_k = cands.len().min(2);
         for k in 1..=max_k {
-            let mut victims: Vec<usize> = cands.iter().take(k).map(|&(ci, _)| ci).collect();
+            let mut victim_set: HashSet<usize> = cands.iter().take(k).map(|&(ci, _)| ci).collect();
+            // Also include any chain attached to a blocking foreign signal via within 1.5mm of src/dst
+            // so blocking vias (like ETH_RST's via in front of ETH_REFCLK!) are actually cleared!
+            for v in sig_vias.iter() {
+                if v.net_id == net_id {
+                    continue;
+                }
+                let d = (v.x - src_xy.0)
+                    .hypot(v.y - src_xy.1)
+                    .min((v.x - dst_xy.0).hypot(v.y - dst_xy.1));
+                if d < 1.50 && victim_set.iter().any(|&vi| chains[vi].net_id == v.net_id) {
+                    for (ci, ch) in chains.iter().enumerate() {
+                        if ch.net_id == v.net_id
+                            && ((ch.start.0 - v.x).hypot(ch.start.1 - v.y) < 0.08
+                                || (ch.end.0 - v.x).hypot(ch.end.1 - v.y) < 0.08)
+                        {
+                            victim_set.insert(ci);
+                        }
+                    }
+                }
+            }
+            let mut victims: Vec<usize> = victim_set.into_iter().collect();
             victims.sort_unstable_by(|a, b| b.cmp(a));
 
             let saved_chains = chains.clone();
             let saved_vias = sig_vias.clone();
-            let mut ripped: Vec<OctiChain> = Vec::with_capacity(k);
+            let mut ripped: Vec<OctiChain> = Vec::with_capacity(victims.len());
             for vi in victims {
                 ripped.push(chains.remove(vi));
             }
@@ -5711,10 +5747,10 @@ fn micro_rescue_unconnected(
                 sig_layers,
                 all_layers_mask,
                 pad_extents,
-                0.275,
+                0.215,
                 knobs.route.trace_width_mm + 0.04,
                 true,
-                4.0,
+                4.5,
             ) {
                 chains.extend(new_ch);
                 sig_vias.extend(new_v);
@@ -5739,7 +5775,7 @@ fn micro_rescue_unconnected(
                         sig_layers,
                         all_layers_mask,
                         pad_extents,
-                        0.275,
+                        0.215,
                         knobs.route.trace_width_mm + 0.04,
                         true,
                         4.5,
