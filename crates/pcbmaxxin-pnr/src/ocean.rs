@@ -2196,7 +2196,13 @@ where
                     break;
                 }
                 expansions += 1;
-                let max_exp = if nx > 500 { 140_000 } else { 100_000 };
+                let max_exp = if nx > 500 {
+                    450_000
+                } else if nx > 320 {
+                    180_000
+                } else {
+                    100_000
+                };
                 if expansions > max_exp {
                     break;
                 }
@@ -3907,7 +3913,7 @@ fn ripup_clearance_violators(
                     sig_layers[decoded[run_start].2].clone(),
                     ch.width,
                     &pts,
-                    0.30,
+                    0.15,
                 ) {
                     new_parts.push(nc);
                 }
@@ -3935,7 +3941,7 @@ fn ripup_clearance_violators(
             sig_layers[decoded[run_start].2].clone(),
             ch.width,
             &pts,
-            0.30,
+            0.15,
         ) {
             new_parts.push(nc);
         }
@@ -4704,6 +4710,12 @@ fn insert_clearance_bumps(
             }
             let a = verts[s_idx];
             let b = verts[s_idx + 1];
+            let seg_len = (b.0 - a.0).hypot(b.1 - a.1);
+            // Never insert a 45-deg bump on a short pad-exit segment (keeps 0.50mm QFP/QFN exits dead-center!).
+            if (s_idx == 0 || s_idx + 1 == chain.segs.len()) && seg_len < 0.85 {
+                s_idx += 1;
+                continue;
+            }
             let env = AABB::from_corners(
                 [a.0.min(b.0) - req, a.1.min(b.1) - req],
                 [a.0.max(b.0) + req, a.1.max(b.1) + req],
@@ -4723,7 +4735,8 @@ fn insert_clearance_bumps(
                         -1.0
                     };
                     let r = (0.5 * (o.x1 - o.x0)).max(0.5 * (o.y1 - o.y0)) + req;
-                    hit_obs = Some(((ox, oy), r.clamp(0.22, 0.70), side));
+                    let span = (seg_len * 0.35).min(r).clamp(0.18, 0.55);
+                    hit_obs = Some(((ox, oy), span, side));
                     break;
                 }
             }
