@@ -151,11 +151,14 @@ fn restore_spokes(
     board.save(copy)?;
     let mut before = refill_copy(copy)?;
     let mut added = 0;
-    for pass in 0..3 {
+    let mut fills = Board::load(copy)?.saved_fills();
+    // The nearest fill may belong to a narrow projection that disappears
+    // when the new arm is refilled. Retry farther into the pour, then try
+    // the other clear directions. Each pass starts from the last commit.
+    for (skip, first) in [(0, 0), (0, 6), (1, 0), (2, 0)] {
         if before.thermals.is_empty() {
             break;
         }
-        let fills = Board::load(copy)?.saved_fills();
         let layers: Vec<_> = board.copper_layers.iter().map(|l| l.name.clone()).collect();
         if layers.len() > 31 {
             break;
@@ -205,7 +208,7 @@ fn restore_spokes(
             let mut candidates = Vec::new();
             for (dx, dy) in dirs {
                 let r = 0.5 * pad.size_x.max(pad.size_y);
-                for i in 0..=10 {
+                for i in first..=10 {
                     let len = r + 0.6 + 0.1 * i as f64;
                     let (u, v) = (x + dx * len, y + dy * len);
                     let arm = TrackSegment {
@@ -222,26 +225,27 @@ fn restore_spokes(
                     }
                     if islands
                         .iter()
-                        .any(|(_, p)| p.contains_disk(u, v, 0.5 * width))
+                        .any(|(_, p)| p.contains_disk(u, v, 0.))
                     {
                         candidates.push(arm);
                         break;
                     }
                 }
             }
-            if let Some(arm) = candidates.into_iter().nth(pass) {
+            if let Some(arm) = candidates.into_iter().nth(skip) {
                 circuit.lock(std::slice::from_ref(&arm), &[]);
                 proposals.push(arm);
             }
         }
         if proposals.is_empty() {
-            break;
+            continue;
         }
         let mut trial = board.clone();
         trial.append_routes(proposals.clone(), vec![]);
         trial.save(copy)?;
         let after = refill_copy(copy)?;
         if after.improves(&before) {
+            let attempted = proposals.len();
             // Do not add a redundant spoke when a different pad in the
             // same batch was responsible for the improvement.
             proposals.retain(|s| {
@@ -250,19 +254,24 @@ fn restore_spokes(
                     .iter()
                     .any(|t| t.center == (s.x0, s.y0) && t.layer == s.layer)
             });
-            let mut accepted = board.clone();
-            accepted.append_routes(proposals, vec![]);
-            accepted.save(copy)?;
-            let verified = refill_copy(copy)?;
+            if proposals.is_empty() {
+                continue;
+            }
+            let (accepted, verified) = if attempted == proposals.len() {
+                (trial, after)
+            } else {
+                let mut filtered = board.clone();
+                filtered.append_routes(proposals, vec![]);
+                filtered.save(copy)?;
+                (filtered, refill_copy(copy)?)
+            };
             if verified.improves(&before) {
                 added += accepted.segments.len() - board.segments.len();
                 *board = accepted;
                 before = verified;
-                continue;
+                fills = Board::load(copy)?.saved_fills();
             }
         }
-        board.save(copy)?;
-        before = refill_copy(copy)?;
     }
     Ok(added)
 }
