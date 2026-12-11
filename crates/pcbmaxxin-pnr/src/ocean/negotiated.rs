@@ -625,10 +625,9 @@ impl Solver<'_> {
                     }
                 }
                 if ok
-                    && !nets[idx]
-                        .route
-                        .used()
-                        .any(|id| self.grid.cells[id].demand > 1)
+                    && undo.iter().all(|&(i, _)| {
+                        nets[i].route.used().all(|id| self.grid.cells[id].demand == 1)
+                    })
                 {
                     eprintln!(
                         "[negotiate] rescued {} with {} reroutes",
