@@ -12,33 +12,125 @@ use std::time::Instant;
 
 type Point = (f64, f64);
 
-#[derive(Clone, Copy)]
+/// Only the copper ring may overlap its own SMD pad. The drill must
+/// remain outside the opening unless this is an exposed thermal land.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Annulus {
+    Separate,
+    AllowContact,
+}
+
+#[derive(Clone, Copy, Debug)]
 pub struct Rules {
-    pub width: f64,
-    pub clearance: f64,
-    pub diameter: f64,
-    pub drill: f64,
-    pub edge: f64,
-    pub hole_clearance: f64,
-    pub pitch: f64,
-    pub via_steps: u32,
-    pub expansions: usize,
+    annulus: Annulus,
+    width: f64,
+    clearance: f64,
+    diameter: f64,
+    drill: f64,
+    edge: f64,
+    hole_clearance: f64,
+    drill_spacing: f64,
+    pitch: f64,
+    via_steps: u32,
+    expansions: usize,
 }
 
 impl Rules {
-    pub fn new(knobs: &Knobs, pitch: f64) -> Self {
+    /// Use the project's routing dimensions as defaults, not as fabrication
+    /// limits. Never shrink an explicit knob or lower a clearance. For an
+    /// already routed input, the smallest used trace and via dimensions are
+    /// candidates, not paths: no trace geometry survives into the search.
+    pub fn for_project(
+        board: &Board,
+        knobs: &Knobs,
+        project: &std::path::Path,
+        requested_pitch: f64,
+        explicit: bool,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         let k = &knobs.route;
-        Self {
-            width: k.trace_width_mm,
-            clearance: k.clearance_mm,
-            diameter: k.via_diameter_mm,
-            drill: k.via_drill_mm,
-            edge: 0.5,
-            hole_clearance: 0.25,
+        let pro = project.with_extension("kicad_pro");
+        let json: serde_json::Value = if pro.try_exists()? {
+            serde_json::from_slice(&std::fs::read(pro)?)?
+        } else {
+            serde_json::Value::Null
+        };
+        let limits = &json["board"]["design_settings"]["rules"];
+        let min = |key: &str, default: f64| limits[key].as_f64().unwrap_or(default);
+        let min_drill = min("min_through_hole_diameter", 0.3);
+        let min_ring = min("min_via_annular_width", 0.1);
+        let min_dia = min("min_via_diameter", 0.4);
+        let mut width = k.trace_width_mm;
+        let mut diameter = k.via_diameter_mm;
+        let mut drill = k.via_drill_mm;
+        if !explicit {
+            for s in &board.segments {
+                if s.width >= 0.1 {
+                    width = width.min(s.width);
+                }
+            }
+            for v in &board.vias {
+                if v.drill >= 0.15 && v.size < diameter {
+                    diameter = v.size;
+                    drill = v.drill;
+                }
+            }
+            width = width
+                .max(min("min_track_width", 0.))
+                .max(min("min_connection", 0.));
+            drill = drill.max(min_drill);
+            diameter = diameter.max(min_dia).max(drill + 2. * min_ring);
+        }
+        if !(0.01..=5.).contains(&width)
+            || !(0.01..=5.).contains(&drill)
+            || !(0.05..=10.).contains(&diameter)
+            || !(0.01..=5.).contains(&k.clearance_mm)
+            || requested_pitch <= 0.
+            || !requested_pitch.is_finite()
+            || width < min("min_track_width", 0.)
+            || drill < min_drill
+            || diameter < min_dia
+            || diameter + 1e-8 < drill + 2. * min_ring
+        {
+            return Err("invalid routing dimensions or dimensions below fabrication limits".into());
+        }
+        let clearance = k.clearance_mm.max(min("min_clearance", 0.));
+        let dense = board.footprints.iter().any(|f| {
+            f.pads
+                .iter()
+                .filter(|p| {
+                    p.corner_radius > 0. && p.size_x == 2. * p.corner_radius && !p.thru_hole
+                })
+                .count()
+                >= 36
+        });
+        // Sample at least five positions across a drill land. Dense ball
+        // arrays need the 0.1 mm lattice to keep 0.8 mm channels centered.
+        let pitch = requested_pitch
+            .min(if dense { 0.1 } else { 0.095 })
+            .min(diameter / 5.)
+            .max(0.025);
+        let close = 0.5 * (diameter - drill) + 1e-7 < clearance;
+        Ok(Self {
+            annulus: if close {
+                Annulus::AllowContact
+            } else {
+                Annulus::Separate
+            },
+            width,
+            clearance,
+            diameter,
+            drill,
+            edge: min("min_copper_edge_clearance", 0.5).max(0.5),
+            hole_clearance: min("min_hole_clearance", 0.25).max(if close {
+                clearance
+            } else {
+                0.25
+            }),
+            drill_spacing: min("min_hole_to_hole", 0.25),
             pitch,
             via_steps: (20. / pitch).round() as u32,
             expansions: 400_000,
-        }
+        })
     }
     fn trace_via(&self) -> f64 {
         self.width * 0.5
@@ -47,6 +139,7 @@ impl Rules {
     fn via_via(&self) -> f64 {
         (self.diameter + self.clearance)
             .max(0.5 * (self.diameter + self.drill) + self.hole_clearance)
+            .max(self.drill + self.drill_spacing)
     }
     fn in_plane(&self, board: &Board, net: u32, (x, y): Point) -> bool {
         let Some(pours) = board.pours.get(&net) else {

@@ -23,6 +23,16 @@ struct Cli {
     cmd: Cmd,
 }
 
+#[derive(Clone, Copy, clap::ValueEnum, PartialEq, Eq)]
+enum Solver {
+    /// Choose negotiated routing for stacks with internal signal layers.
+    Auto,
+    /// Negotiate trace and drill clearance across the entire board.
+    Negotiated,
+    /// Coarse parallel search with optional CUDA shove and local rescue.
+    Classic,
+}
+
 #[derive(Subcommand)]
 enum Cmd {
     /// Inspect a KiCad board and optionally emit a starter knobs file
@@ -129,7 +139,7 @@ enum Cmd {
         #[arg(long)]
         knobs: Option<PathBuf>,
     },
-    /// Run Ocean GPU octilinear router (parallel-universe coarse PathFinder + CUDA 45-deg push-and-shove)
+    /// Route octilinear copper with the negotiated or classic Ocean engine
     Ocean {
         board: PathBuf,
         #[arg(short, long)]
@@ -148,9 +158,11 @@ enum Cmd {
         /// Use CUDA 8-direction batched octilinear wavefront for Stage 2 on RTX 3090
         #[arg(long)]
         gpu_wave: bool,
-        /// Use a fine-pitch negotiated search instead of the coarse portfolio.
-        #[arg(long, conflicts_with = "gpu_wave")]
-        negotiated: bool,
+        #[arg(long, value_enum, default_value_t = Solver::Auto)]
+        solver: Solver,
+        /// Maximum demand negotiation rounds. Stops early on convergence.
+        #[arg(long, default_value_t = 160)]
+        rounds: usize,
         #[arg(long)]
         drc: bool,
         #[arg(long)]
@@ -635,7 +647,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             shove_iters,
             place_seeds,
             gpu_wave,
-            negotiated,
+            solver,
+            rounds,
             drc,
             render,
         } => {
@@ -654,10 +667,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     evaluate_board(&board, &knobs).0.hpwl_mm
                 );
             }
+            let negotiated = match solver {
+                Solver::Auto => !gpu_wave && board.copper_layers.iter().any(|l| l.name.starts_with("In") && l.kind == "signal"),
+                Solver::Classic => false,
+                Solver::Negotiated if gpu_wave => return Err("--gpu-wave requires the classic engine".into()),
+                Solver::Negotiated => true,
+            };
             let summary: OceanSummary = if negotiated {
                 use pcbmaxxin_pnr::ocean::negotiated::{Rules,route};
-                let rules=Rules::new(&knobs,pitch.clamp(0.025,0.10));
-                route(&mut board,&rules,knobs.route.max_iterations).ok_or("unsupported layer stack or grid too large")?
+                let rules=Rules::for_project(&board,&knobs,&board_path,pitch,knobs_path.is_some())?;
+                eprintln!("[ocean] negotiated {rules:?}");
+                route(&mut board,&rules,rounds).ok_or("unsupported layer stack or grid too large")?
             } else {
                 run_ocean_routing(&mut board, &knobs, universes, pitch, shove_iters, gpu_wave)
             };
@@ -673,7 +693,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 return Ok(());
             }
             println!(
-                "Ocean ({} universes, best #{}, pitch {:.2} mm): {}/{} explicit copper goals connected | {} sig vias (+ {} pwr vias) | {} segs ({} bumps) | octilinear {:.1}% | s2 {:.0} ms, GPU shove {:.1} ms, total {:.0} ms",
+                "Ocean {} ({} universes, best #{}, pitch {:.3} mm): {}/{} explicit copper goals connected | {} sig vias (+ {} pwr vias) | {} segs ({} bumps) | octilinear {:.1}% | s2 {:.0} ms, GPU shove {:.1} ms, total {:.0} ms",
+                if negotiated { "negotiated" } else { "classic" },
                 summary.universes,
                 summary.best_universe,
                 summary.coarse_pitch_mm,

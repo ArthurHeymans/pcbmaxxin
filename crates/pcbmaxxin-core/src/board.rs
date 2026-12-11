@@ -66,6 +66,12 @@ pub struct Pad {
     pub corner_radius: f64,
     #[serde(default)]
     pub heatsink: bool,
+    #[serde(default)]
+    pub mask_margin: f64,
+    /// Conservative local obstacle extents, separate from a custom pad's
+    /// conductive anchor. Never infer contact from a polygon bounding box.
+    #[serde(default)]
+    pub polygon_half_size: [f64; 2],
     /// KiCad absolute world rotation of the pad in degrees (3rd arg of `(pad ... (at x y [rot]))`, default 0).
     #[serde(default)]
     pub rot_deg: f64,
@@ -243,6 +249,7 @@ impl Board {
         let cst_courtyards = extract_courtyards_from_cst(doc.cst().nodes.first());
         let cst_pad_nets = extract_pad_nets_from_cst(doc.cst().nodes.first());
         let cst_pad_rots = extract_pad_rots_from_cst(doc.cst().nodes.first());
+        let custom = custom_pad_bounds(doc.cst().nodes.first());
 
         let footprints: Vec<Footprint> = ast
             .footprints
@@ -296,6 +303,8 @@ impl Board {
                                 _ => 0.0,
                             },
                             heatsink: p.property.as_deref() == Some("pad_prop_heatsink"),
+                            mask_margin: p.solder_mask_margin.unwrap_or_default(),
+                            polygon_half_size: custom.get(&(index, pad_idx)).copied().unwrap_or_default(),
                             rot_deg: pad_rot,
                             net_id,
                             thru_hole,
@@ -935,6 +944,25 @@ fn extract_zone_layers_from_cst(
         }
     }
     (map, pours)
+}
+
+fn custom_pad_bounds(root: Option<&Node>) -> HashMap<(usize, usize), [f64; 2]> {
+    let mut result = HashMap::new();
+    let Some(Node::List {items, ..}) = root else { return result; };
+    for (fi, fp) in children(items, "footprint").enumerate() {
+        for (pi, pad) in children(fp, "pad").enumerate() {
+            for polygon in children(pad, "primitives").flat_map(|p| children(p, "gr_poly")) {
+                let half = children(polygon, "width").next().and_then(|w| w.get(1))
+                    .and_then(atom_str).and_then(|s| s.parse::<f64>().ok()).unwrap_or_default() * 0.5;
+                let size = result.entry((fi, pi)).or_insert([0.0_f64; 2]);
+                for (x,y) in children(polygon, "pts").flatten().filter_map(node_xy) {
+                    size[0] = size[0].max(x.abs()+half);
+                    size[1] = size[1].max(y.abs()+half);
+                }
+            }
+        }
+    }
+    result
 }
 
 fn extract_pad_rots_from_cst(root: Option<&Node>) -> Vec<Vec<f64>> {

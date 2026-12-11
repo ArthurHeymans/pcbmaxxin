@@ -124,8 +124,11 @@ impl Grid {
         for fp in &board.footprints {
             for pad in &fp.pads {
                 let (x, y) = fp.pad_world_pos(pad);
-                let (w, h) = pad.world_size();
                 let (sin, cos) = pad.rot_deg.to_radians().sin_cos();
+                let half_x = (0.5 * pad.size_x).max(pad.polygon_half_size[0]);
+                let half_y = (0.5 * pad.size_y).max(pad.polygon_half_size[1]);
+                let w = 2. * (cos.abs() * half_x + sin.abs() * half_y);
+                let h = 2. * (sin.abs() * half_x + cos.abs() * half_y);
                 let r = pad.corner_radius;
                 let margin = via.max(radius + pitch * std::f64::consts::SQRT_2)
                     + clr.max(rules.hole_clearance);
@@ -142,8 +145,8 @@ impl Grid {
                     |id, (cx, cy)| {
                         let dx = cx - x;
                         let dy = cy - y;
-                        let a = ((cos * dx - sin * dy).abs() - pad.size_x * 0.5 + r).max(0.);
-                        let b = ((sin * dx + cos * dy).abs() - pad.size_y * 0.5 + r).max(0.);
+                        let a = ((cos * dx - sin * dy).abs() - half_x + r).max(0.);
+                        let b = ((sin * dx + cos * dy).abs() - half_y + r).max(0.);
                         let dist = a.hypot(b) - r;
                         let gap = if pad.thru_hole && pad.net_id == 0 {
                             clr.max(rules.hole_clearance)
@@ -159,7 +162,7 @@ impl Grid {
                         }
                         if dist >= radius + gap - 1e-7 && dist < radius + gap + 1.415 * pitch {
                             let start = (cos * dx - sin * dy, sin * dx + cos * dy);
-                            let (hx, hy) = (pad.size_x * 0.5 - r, pad.size_y * 0.5 - r);
+                            let (hx, hy) = (half_x - r, half_y - r);
                             for (k, y_step) in [-pitch, pitch].into_iter().enumerate() {
                                 let end = (
                                     start.0 + cos * pitch - sin * y_step,
@@ -185,7 +188,11 @@ impl Grid {
                             }
                         }
                         if dist < via + gap - 1e-7 {
-                            let allowed = if pad.heatsink && !pad.thru_hole {
+                            // The annulus may meet its own copper. The drill
+                            // must still stay outside the solder mask opening.
+                            let outside = rules.annulus == super::Annulus::AllowContact
+                                && dist >= rules.drill * 0.5 + pad.mask_margin.max(0.) + 0.020;
+                            let allowed = if !pad.thru_hole && (pad.heatsink || outside) {
                                 pad.net_id
                             } else {
                                 0
