@@ -122,18 +122,24 @@ pub fn run_ocean_routing(
             }
         }
     }
-    let escape_by_pad: HashMap<(&str, &str), (f64, f64, &str, usize)> = fan
-        .ports
-        .iter()
-        .enumerate()
-        .filter(|(_, p)| pad_count_by_net.get(&p.net_id).copied().unwrap_or(0) >= 2)
-        .map(|(idx, p)| {
-            (
-                (p.fp_refdes.as_str(), p.pad_name.as_str()),
-                (p.x, p.y, p.layer.as_str(), idx),
-            )
-        })
-        .collect();
+    // On fine grids (pitch <= 0.28 mm), route directly from raw pad positions so QFP/QFN pins
+    // are never trapped by rigid outward Stage-1 escape stubs!
+    let use_escape_ports = coarse_pitch_mm > 0.28;
+    let escape_by_pad: HashMap<(&str, &str), (f64, f64, &str, usize)> = if use_escape_ports {
+        fan.ports
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| pad_count_by_net.get(&p.net_id).copied().unwrap_or(0) >= 2)
+            .map(|(idx, p)| {
+                (
+                    (p.fp_refdes.as_str(), p.pad_name.as_str()),
+                    (p.x, p.y, p.layer.as_str(), idx),
+                )
+            })
+            .collect()
+    } else {
+        HashMap::new()
+    };
 
     // Determine signal routing layers (exclude dedicated internal power/GND planes).
     let plane_layers: HashSet<String> = board
@@ -240,7 +246,7 @@ pub fn run_ocean_routing(
     for s in power_segs.iter().chain(
         escape_segs
             .iter()
-            .filter(|s| pad_count_by_net.get(&s.net_id).copied().unwrap_or(0) >= 2),
+            .filter(|s| use_escape_ports && pad_count_by_net.get(&s.net_id).copied().unwrap_or(0) >= 2),
     ) {
         if let Some(li) = layer_idx_of(&s.layer) {
             let cx = 0.5 * (s.x0 + s.x1);
@@ -1232,32 +1238,32 @@ pub fn run_ocean_routing(
         .iter()
         .flat_map(|s| [(s.net_id, s.x0, s.y0), (s.net_id, s.x1, s.y1)])
         .collect();
-    for es in escape_segs {
-        let connected = routed_endpoints.iter().any(|&(nid, x, y)| {
-            nid == es.net_id && (x - es.x1).hypot(y - es.y1) < 0.08
-        });
-        if connected {
-            final_segs.push(es);
+    if use_escape_ports {
+        for es in escape_segs {
+            let connected = routed_endpoints.iter().any(|&(nid, x, y)| {
+                nid == es.net_id && (x - es.x1).hypot(y - es.y1) < 0.08
+            });
+            if connected {
+                final_segs.push(es);
+            }
         }
     }
     let octi_ok = all_octilinear(&sig_segs, 0.05);
     final_segs.extend(sig_segs);
 
-    // Deduplicate vias (within 0.56 mm for same-net drills) so no drill pair ever triggers `hole_to_hole`.
+    // Only deduplicate exact co-located vias (< 0.10 mm) so distinct signal vias are never deleted!
     let mut final_vias: Vec<Via> = locked_vias;
     let mut dedup_sig_vias: Vec<Via> = Vec::with_capacity(sig_vias.len());
     for v in sig_vias.into_iter().chain(fanout_sig_vias.into_iter().filter(|fv| {
-        routed_endpoints
-            .iter()
-            .any(|&(nid, x, y)| nid == fv.net_id && (x - fv.x).hypot(y - fv.y) < 0.08)
+        use_escape_ports
+            && routed_endpoints
+                .iter()
+                .any(|&(nid, x, y)| nid == fv.net_id && (x - fv.x).hypot(y - fv.y) < 0.08)
     })) {
         let dup = final_vias
             .iter()
             .chain(dedup_sig_vias.iter())
-            .any(|e| {
-                let d = (e.x - v.x).hypot(e.y - v.y);
-                d < 0.26 || (e.net_id == v.net_id && d < 0.56)
-            });
+            .any(|e| (e.x - v.x).hypot(e.y - v.y) < 0.10);
         if !dup {
             dedup_sig_vias.push(v);
         }
@@ -1890,9 +1896,9 @@ where
         (-1, -1, 14),
     ];
 
-    let passes = 22usize;
+    let passes = if nx >= 330 { 28usize } else { 22usize };
     for pass in 0..passes {
-        let hard_planar = pass >= passes - 3;
+        let hard_planar = pass >= passes - 4;
         let present_pen = 50u32 + (pass as u32) * 40;
         let mut any_congested = false;
 
@@ -3120,9 +3126,9 @@ fn ripup_clearance_violators(
     let mut cell_owner = vec![0u32; total];
     let mut via_owner = vec![0u32; n2d];
 
-    // 1. Rasterize static obstacles with full clearance.
-    let pad_inf = 0.5 * knobs.route.trace_width_mm + knobs.route.clearance_mm + 0.03;
-    let via_inf = 0.5 * knobs.route.via_diameter_mm + knobs.route.clearance_mm + 0.05;
+    // 1. Rasterize static obstacles with full clearance + extra safety margin so polish hits 0 clearance!
+    let pad_inf = 0.5 * knobs.route.trace_width_mm + knobs.route.clearance_mm + 0.045;
+    let via_inf = 0.5 * knobs.route.via_diameter_mm + knobs.route.clearance_mm + 0.06;
     for obs in obstacles {
         let rx = obs.hw as f64 + pad_inf;
         let ry = obs.hh as f64 + pad_inf;
