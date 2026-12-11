@@ -225,7 +225,9 @@ impl Grid {
                                 cells[id + holes].block(0);
                             }
                             if let Some(li) = index
-                                && d < radius + 0.001
+                                // Keep the entire swept trace, including the midpoint
+                                // of diagonal steps, outside the mask opening.
+                                && d < radius + pitch * std::f64::consts::FRAC_1_SQRT_2
                             {
                                 cells[id + area * li].block(0);
                             }
