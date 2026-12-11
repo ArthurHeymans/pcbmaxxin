@@ -439,6 +439,15 @@ impl<'a> Circuit<'a> {
     }
 
     pub(super) fn measure(&self, tracks: &[TrackSegment], vias: &[Via]) -> State {
+        self.measure_filled(tracks, vias, &[])
+    }
+
+    fn measure_filled(
+        &self,
+        tracks: &[TrackSegment],
+        vias: &[Via],
+        fills: &[(String, pcbmaxxin_core::board::Pour)],
+    ) -> State {
         let mut groups = Components::default();
         let mut tree = RTree::<Entry>::new();
         let mut sites = Vec::new();
@@ -478,6 +487,26 @@ impl<'a> Circuit<'a> {
             }
             tree.insert(Entry(i, body));
         }
+        // Each filled polygon is one island, not the whole net or layer.
+        // Sample actual landing points only. This is conservative for reliefs
+        // that contact the edge but not the center of a pad.
+        for (name, polygon) in fills {
+            let layer = self.mask(&polygon.layer);
+            let mut first = None;
+            for &(id, site) in &sites {
+                if layer & site.layers == 0 || self.names.get(&site.net) != Some(name) {
+                    continue;
+                }
+                let (x, y) = site.xy();
+                if polygon.contains_disk(x, y, 0.) {
+                    if let Some(i) = first {
+                        groups.join(i, id);
+                    } else {
+                        first = Some(id);
+                    }
+                }
+            }
+        }
         let roots: Vec<_> = self
             .pins
             .iter()
@@ -512,6 +541,71 @@ impl<'a> Circuit<'a> {
             sites: by_root,
         }
     }
+    /// Find short outer-layer bridges between distinct copper components of
+    /// a net KiCad reported open. Include PTHs, vias, pads and trace ends.
+    pub(super) fn plane_pairs(
+        &self,
+        board: &Board,
+        fills: &[(String, pcbmaxxin_core::board::Pour)],
+        opens: &[String],
+    ) -> Vec<Pin2Pin> {
+        let nets: std::collections::BTreeSet<_> = board
+            .pours
+            .keys()
+            .copied()
+            .filter(|n| {
+                let tag = format!("[{}]", self.names[n]);
+                opens.iter().any(|d| d.contains(&tag))
+            })
+            .collect();
+        if nets.is_empty() {
+            return vec![];
+        }
+        let state = self.measure_filled(&board.segments, &board.vias, fills);
+        let front = self.mask("F.Cu");
+        let back = self.mask("B.Cu");
+        let side =
+            |t: Terminal| u32::from(t.layers & front != 0) | (u32::from(t.layers & back != 0) << 1);
+        let mut pairs = Vec::new();
+        for net in nets {
+            let groups: Vec<_> = state.sites.values().filter(|v| v[0].net == net).collect();
+            for (i, a) in groups.iter().enumerate() {
+                for b in &groups[..i] {
+                    let mut closest = [None, None];
+                    for &s in a.iter() {
+                        for &t in b.iter() {
+                            let common = side(s) & side(t);
+                            if common == 0 {
+                                continue;
+                            }
+                            let (x, y) = s.xy();
+                            let (u, v) = t.xy();
+                            let d = (x - u).hypot(y - v);
+                            for (idx, choice) in closest.iter_mut().enumerate() {
+                                if common & (1 << idx) != 0
+                                    && choice.as_ref().is_none_or(|p: &Pin2Pin| d < p.hpwl)
+                                {
+                                    *choice = Some(Pin2Pin {
+                                        net_id: net,
+                                        net_name: String::new(),
+                                        src_xy: (x, y),
+                                        dst_xy: (u, v),
+                                        src_layers: 1 << idx,
+                                        dst_layers: 1 << idx,
+                                        hpwl: d,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    pairs.extend(closest.into_iter().flatten());
+                }
+            }
+        }
+        pairs.sort_by(|a, b| a.hpwl.total_cmp(&b.hpwl));
+        pairs
+    }
+
     /// Route between copper components rather than retracing full pad pairs.
     /// Preserve the layer of the chosen point, even when both XYs coincide.
     pub(super) fn missing(&self, state: &State) -> Vec<Pin2Pin> {

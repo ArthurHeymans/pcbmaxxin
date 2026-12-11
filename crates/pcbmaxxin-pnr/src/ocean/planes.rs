@@ -3,7 +3,6 @@
 use super::{Board, Circuit, Knobs, OctiChain, StaticObs, TrackSegment, local_micro_astar};
 use crate::drc::refill_copy;
 use pcbmaxxin_core::Side;
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 struct Scratch(PathBuf);
@@ -44,49 +43,15 @@ pub fn repair_planes(
             break;
         }
         let fills = Board::load(&copy)?.saved_fills();
-        let mut groups = BTreeMap::<(u32, String), Vec<Vec<usize>>>::new();
-        for (name, fill) in fills {
-            // An island may already be linked through another layer. Do
-            // not spend the bridge budget on nets with no reported opens.
-            let tag = format!("[{name}]");
-            if !fill.layer.starts_with("In") || !before.open_items.iter().any(|d| d.contains(&tag))
-            {
-                continue;
-            }
-            let Some(net) = board.nets.iter().find(|n| n.name == name && n.id != 0) else {
-                continue;
-            };
-            let hits: Vec<_> = board
-                .vias
-                .iter()
-                .enumerate()
-                .filter(|(_, v)| v.net_id == net.id && fill.contains_disk(v.x, v.y, 0.))
-                .map(|(i, _)| i)
-                .collect();
-            if !hits.is_empty() {
-                groups.entry((net.id, fill.layer)).or_default().push(hits);
-            }
+        let stack: Vec<_> = board.copper_layers.iter().map(|l| l.name.clone()).collect();
+        if stack.len() > 31 {
+            break;
         }
-        let mut pairs = Vec::new();
-        for islands in groups.values() {
-            for (i, a) in islands.iter().enumerate() {
-                for b in &islands[..i] {
-                    let mut edges = Vec::new();
-                    for &u in a {
-                        for &v in b {
-                            let (s, t) = (&board.vias[u], &board.vias[v]);
-                            edges.push(((s.x - t.x).hypot(s.y - t.y), u, v));
-                        }
-                    }
-                    edges.sort_by(|a, b| a.0.total_cmp(&b.0));
-                    pairs.extend(edges.into_iter().take(3));
-                }
-            }
-        }
+        let circuit = Circuit::new(board, &stack, &[], &Default::default(), &[], &[]);
+        let pairs = circuit.plane_pairs(board, &fills, &before.open_items);
         if pairs.is_empty() {
             break;
         }
-        pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
         let layers = ["F.Cu".to_owned(), "B.Cu".to_owned()];
         let mut obstacles = Vec::new();
         for fp in &board.footprints {
@@ -127,14 +92,13 @@ pub fn repair_planes(
         let w = knobs.route.trace_width_mm;
         let c = knobs.route.clearance_mm + 0.002;
         let mut accepted = None;
-        for (_, u, v) in pairs.into_iter().take(12) {
-            let (s, t) = (&board.vias[u], &board.vias[v]);
+        for task in pairs.into_iter().take(12) {
             let Some((path, _)) = local_micro_astar(
-                s.net_id,
-                (s.x, s.y),
-                3,
-                (t.x, t.y),
-                3,
+                task.net_id,
+                task.src_xy,
+                task.src_layers,
+                task.dst_xy,
+                task.dst_layers,
                 &tracks,
                 None,
                 &board.vias,
