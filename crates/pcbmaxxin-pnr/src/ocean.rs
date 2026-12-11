@@ -2190,7 +2190,11 @@ where
     };
     for pass in 0..passes {
         let hard_planar = passes == 1 || pass >= passes.saturating_sub(4);
-        let present_pen = 50u32 + (pass as u32) * 40;
+        let present_pen = if nx > 500 {
+            200u32 + (pass as u32) * 400
+        } else {
+            50u32 + (pass as u32) * 40
+        };
         let mut any_congested = false;
 
         for &ci in &order {
@@ -2295,7 +2299,7 @@ where
                     break;
                 }
                 expansions += 1;
-                let max_exp = if nx > 500 { 450_000 } else { 100_000 };
+                let max_exp = if nx > 500 { 220_000 } else { 100_000 };
                 if expansions > max_exp {
                     break;
                 }
@@ -4496,7 +4500,12 @@ fn rescue_unconnected_conns(
         let r = (0.5 * knobs.route.via_diameter_mm + 0.5 * knobs.route.trace_width_mm + knobs.route.clearance_mm) / f_pitch;
         (r * r).ceil() as isize
     };
-    let f_via_cost = ((knobs.route.via_cost.max(36.0) as f64 / f_pitch) * 10.0).round() as u32;
+    let f_via_mm = if f_pitch <= 0.15 {
+        12.0f64
+    } else {
+        knobs.route.via_cost.max(36.0) as f64
+    };
+    let f_via_cost = ((f_via_mm / f_pitch) * 10.0).round() as u32;
 
     let res = run_single_universe(
         2,
