@@ -24,6 +24,8 @@ impl Cell {
 }
 
 pub(super) struct Grid {
+    pub wide: Option<Box<Grid>>,
+    wide_nets: Vec<u32>,
     pub nx: usize,
     pub ny: usize,
     pub layers: Vec<String>,
@@ -43,7 +45,38 @@ pub(super) struct Grid {
 }
 
 impl Grid {
+    pub fn routing(board: &Board, rules: &Rules) -> Option<Self> {
+        let wide = Self::new(board, rules)?;
+        let Some(classes) = rules.classes.filter(|_| wide.holes <= 8_000_000) else {
+            return Some(wide);
+        };
+        let mut grid = Self::build(board, rules, Some(classes))?;
+        grid.wide = Some(Box::new(wide));
+        grid.wide_nets = classes.wide.into_iter().filter(|&id| id != 0).collect();
+        Some(grid)
+    }
+
+    pub fn for_net(&self, net: u32) -> &Grid {
+        self.wide
+            .as_deref()
+            .filter(|_| self.wide_nets.contains(&net))
+            .unwrap_or(self)
+    }
+
+    pub fn banks_mut(&mut self) -> impl Iterator<Item = &mut [Cell]> {
+        std::iter::once(self.cells.as_mut_slice())
+            .chain(self.wide.as_mut().map(|g| g.cells.as_mut_slice()))
+    }
+
     pub fn new(board: &Board, rules: &Rules) -> Option<Self> {
+        Self::build(board, rules, None)
+    }
+
+    fn build(
+        board: &Board,
+        rules: &Rules,
+        classes: Option<super::ClearanceClasses>,
+    ) -> Option<Self> {
         let layers: Vec<_> = board
             .copper_layers
             .iter()
@@ -94,7 +127,12 @@ impl Grid {
                 }
                 // A detour across a split supply layer is more likely to
                 // sever a narrow neck than one across a continuous plane.
-                match board.zone_layers_by_net.values().filter(|ls| ls.contains(name)).count() {
+                match board
+                    .zone_layers_by_net
+                    .values()
+                    .filter(|ls| ls.contains(name))
+                    .count()
+                {
                     0 => 0,
                     1 => 4,
                     _ => 9,
@@ -105,6 +143,8 @@ impl Grid {
         let mut solid = vec![false; area];
         let mut diagonal = vec![[0u32; 2]; holes];
         let mut grid = Self {
+            wide: None,
+            wide_nets: Vec::new(),
             nx,
             ny,
             area,
@@ -132,6 +172,9 @@ impl Grid {
                 let w = 2. * (cos.abs() * half_x + sin.abs() * half_y);
                 let h = 2. * (sin.abs() * half_x + cos.abs() * half_y);
                 let r = pad.corner_radius;
+                let clr = classes
+                    .filter(|c| pad.net_id != 0 && !c.wide.contains(&pad.net_id))
+                    .map_or(clr, |c| c.normal);
                 let gap = if pad.thru_hole && pad.net_id == 0 {
                     clr.max(rules.hole_clearance)
                 } else {
@@ -268,10 +311,10 @@ impl Grid {
                 rect.center(),
                 (0.5 * rect.width() + via, 0.5 * rect.height() + via),
                 |id, (x, y)| {
-                    if ko.no_vias && ko.intersects_disk(x,y,via+0.001) {
+                    if ko.no_vias && ko.intersects_disk(x, y, via + 0.001) {
                         cells[holes + id].block(0);
                     }
-                    if ko.no_tracks && ko.intersects_disk(x,y,radius+0.001) {
+                    if ko.no_tracks && ko.intersects_disk(x, y, radius + 0.001) {
                         for (i, l) in grid.layers.iter().enumerate() {
                             if ko.layers.is_empty()
                                 || ko.layers.iter().any(|s| s == l || s == "*.Cu")
@@ -342,6 +385,11 @@ impl Grid {
                 },
             );
         }
+        let clr = classes.map_or(clr, |c| c.normal);
+        let rules = Rules {
+            clearance: clr,
+            ..*rules
+        };
         let tv = rules.trace_via();
         let vv = rules.via_via();
         let range = (vv.max(tv) / pitch).ceil() as isize;

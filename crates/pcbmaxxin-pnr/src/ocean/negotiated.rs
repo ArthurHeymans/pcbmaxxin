@@ -32,8 +32,81 @@ enum SearchOrder {
     EscapeDenseArray,
 }
 
+// Bound the exception list so Rules stays a small, copyable value. Projects
+// outside this subset retain the maximum clearance for every interaction.
+#[derive(Clone, Copy, Debug)]
+struct ClearanceClasses {
+    normal: f64,
+    wide: [u32; 32],
+}
+
+impl ClearanceClasses {
+    fn resolve(
+        board: &Board,
+        settings: &serde_json::Value,
+        floor: f64,
+        maximum: f64,
+    ) -> Option<Self> {
+        let classes = settings["classes"].as_array()?;
+        let default = classes.iter().find(|c| c["name"] == "Default")?;
+        let normal = floor.max(default["clearance"].as_f64()?);
+        if normal >= maximum
+            || classes
+                .iter()
+                .any(|c| !c["nets"].is_null() && !c["nets"].as_array().is_some_and(Vec::is_empty))
+        {
+            return None;
+        }
+        let assignments = &settings["netclass_assignments"];
+        if !assignments.is_null() && !assignments.is_object() {
+            return None;
+        }
+        // KiCad also supports regex and wildcard selectors. Never guess at
+        // their meaning. Only literal power names and single-character
+        // substitutions after a leading '+' are unambiguous here.
+        let mut selectors = Vec::new();
+        let patterns = &settings["netclass_patterns"];
+        if !patterns.is_null() {
+            for entry in patterns.as_array()? {
+                let class = classes.iter().find(|c| c["name"] == entry["netclass"])?;
+                if class["clearance"].as_f64().is_some_and(|gap| gap <= normal) {
+                    continue;
+                }
+                let pattern = entry["pattern"].as_str()?;
+                let body = pattern.strip_prefix('+').unwrap_or(pattern);
+                if body.is_empty()
+                    || !body.bytes().all(|b| {
+                        b.is_ascii_alphanumeric()
+                            || b == b'_'
+                            || (b == b'?' && pattern.starts_with('+'))
+                    })
+                {
+                    return None;
+                }
+                selectors.push(pattern);
+            }
+        }
+        let mut wide = [0; 32];
+        let mut slots = wide.iter_mut();
+        for (&id, name) in &board.net_name_by_id {
+            if id != 0
+                && (assignments.get(name).is_some()
+                    || selectors.iter().any(|p| {
+                        name.chars().count() == p.len()
+                            && p.chars().zip(name.chars()).all(|(a, b)| a == '?' || a == b)
+                    }))
+            {
+                *slots.next()? = id;
+            }
+        }
+        wide.sort_unstable();
+        (wide.last() != Some(&0)).then_some(Self { normal, wide })
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Rules {
+    classes: Option<ClearanceClasses>,
     order: SearchOrder,
     pair_gap: Option<f64>,
     annulus: Annulus,
@@ -147,8 +220,7 @@ impl Rules {
         {
             return Err("invalid routing dimensions or dimensions below fabrication limits".into());
         }
-        // The current grid has one symmetric clearance halo. The default
-        // class alone is unsafe when e.g. Ethernet requires more space.
+        // The maximum is also the fallback for unsupported class selectors.
         let clearance = json["net_settings"]["classes"]
             .as_array()
             .into_iter()
@@ -191,6 +263,15 @@ impl Rules {
             .max(0.025);
         let close = 0.5 * (diameter - drill) + 1e-7 < clearance;
         Ok(Self {
+            classes: match source {
+                Dimensions::FromBoard => ClearanceClasses::resolve(
+                    board,
+                    &json["net_settings"],
+                    k.clearance_mm.max(min("min_clearance", default_min)),
+                    clearance,
+                ),
+                _ => None,
+            },
             pair_gap: None,
             order: if dense {
                 SearchOrder::EscapeDenseArray
@@ -451,13 +532,20 @@ impl Edges {
 struct NetRoute {
     paths: Vec<Path>,
     halo: Vec<u32>,
+    wide_halo: Vec<u32>,
 }
 impl NetRoute {
     fn used(&self) -> impl Iterator<Item = usize> + '_ {
         self.paths.iter().flat_map(Path::used)
     }
     fn occupy(&self, grid: &mut Grid, add: bool) {
-        for &id in &self.halo {
+        Self::update(grid, &self.halo, add);
+        if let Some(wide) = grid.wide.as_mut() {
+            Self::update(wide, &self.wide_halo, add);
+        }
+    }
+    fn update(grid: &mut Grid, halo: &[u32], add: bool) {
+        for &id in halo {
             let d = &mut grid.cells[id as usize].demand;
             if add {
                 *d += 1;
@@ -513,6 +601,13 @@ struct Net {
     contested: usize,
 }
 
+impl Net {
+    fn conflicts<'a>(&'a self, grid: &'a Grid) -> impl Iterator<Item = usize> + 'a {
+        let cells = &grid.for_net(self.id).cells;
+        self.route.used().filter(|&id| cells[id].demand > 1)
+    }
+}
+
 fn requests(grid: &Grid, board: &Board, rules: &Rules) -> Vec<Net> {
     let mut groups = BTreeMap::<u32, Vec<Pin>>::new();
     let all = (1 << grid.layers.len()) - 1;
@@ -521,6 +616,7 @@ fn requests(grid: &Grid, board: &Board, rules: &Rules) -> Vec<Net> {
             if pad.net_id == 0 {
                 continue;
             }
+            let grid = grid.for_net(pad.net_id);
             let center = fp.pad_world_pos(pad);
             let mut cell = grid.at(center);
             let mask = if pad.thru_hole {
@@ -575,6 +671,7 @@ fn requests(grid: &Grid, board: &Board, rules: &Rules) -> Vec<Net> {
     }
     let mut nets = Vec::new();
     for (net, pins) in groups {
+        let grid = grid.for_net(net);
         if pins.len() < 2 {
             continue;
         }
@@ -680,7 +777,7 @@ struct Seed {
 
 impl<'a> Solver<'a> {
     fn new(board: &'a Board, rules: &'a Rules) -> Option<Self> {
-        let grid = Grid::new(board, rules)?;
+        let grid = Grid::routing(board, rules)?;
         Some(Self {
             search: Search::new(&grid),
             stamp: vec![false; grid.cells.len()],
@@ -691,12 +788,13 @@ impl<'a> Solver<'a> {
     }
 
     fn propose(&mut self, net: &Net, mode: Mode, reverse: bool) -> NetRoute {
+        let grid = self.grid.for_net(net.id);
         let mut paths = Vec::new();
         for &index in &net.routable {
             let task = &net.tasks[index];
             if let Some(mut path) = self
                 .search
-                .route(&self.grid, self.board, self.rules, task, mode, reverse)
+                .route(grid, self.board, self.rules, task, mode, reverse)
             {
                 path.task = index;
                 self.search.reserve(&self.grid, &path, true);
@@ -706,25 +804,42 @@ impl<'a> Solver<'a> {
         for p in &paths {
             self.search.reserve(&self.grid, p, false);
         }
-        self.stamp_paths(paths)
+        self.stamp_paths(net.id, paths)
     }
 
-    fn stamp_paths(&mut self, paths: Vec<Path>) -> NetRoute {
+    fn stamp_paths(&mut self, net: u32, paths: Vec<Path>) -> NetRoute {
+        // A wide source blocks both classes at the larger radius. A normal
+        // source only needs that radius when viewed by a wide destination.
+        let halo = Self::stamp(self.grid.for_net(net), &mut self.stamp, &paths);
+        let wide_halo = self
+            .grid
+            .wide
+            .as_ref()
+            .map(|g| Self::stamp(g, &mut self.stamp, &paths))
+            .unwrap_or_default();
+        NetRoute {
+            paths,
+            halo,
+            wide_halo,
+        }
+    }
+
+    fn stamp(grid: &Grid, stamp: &mut [bool], paths: &[Path]) -> Vec<u32> {
         let mut halo = Vec::new();
-        for p in &paths {
+        for p in paths {
             for cell in p.used() {
-                self.grid.halo(cell, |i| {
-                    if !self.stamp[i] {
-                        self.stamp[i] = true;
+                grid.halo(cell, |i| {
+                    if !stamp[i] {
+                        stamp[i] = true;
                         halo.push(i as u32);
                     }
                 });
             }
         }
         for &i in &halo {
-            self.stamp[i as usize] = false;
+            stamp[i as usize] = false;
         }
-        NetRoute { paths, halo }
+        halo
     }
 
     fn straighten(&mut self, nets: &mut [Net]) {
@@ -739,8 +854,8 @@ impl<'a> Solver<'a> {
             }
             net.route.occupy(&mut self.grid, false);
             let mut paths = std::mem::take(&mut net.route.paths);
-            paths[0].straighten(&self.grid, net.id);
-            net.route = self.stamp_paths(paths);
+            paths[0].straighten(self.grid.for_net(net.id), net.id);
+            net.route = self.stamp_paths(net.id, paths);
             net.route.occupy(&mut self.grid, true);
         }
     }
@@ -938,8 +1053,10 @@ impl<'a> Solver<'a> {
         seed: Option<&Seed>,
     ) {
         let mut saved = if let Some(seed) = seed {
-            for (cell, &history) in self.grid.cells.iter_mut().zip(&seed.history) {
-                cell.history = history;
+            for cells in self.grid.banks_mut() {
+                for (cell, &history) in cells.iter_mut().zip(&seed.history) {
+                    cell.history = history;
+                }
             }
             seed.routes.clone()
         } else {
@@ -950,7 +1067,7 @@ impl<'a> Solver<'a> {
             if self.add_bridges(nets, feedback) > 0 {
                 // The old conflicts describe a different set of jobs. Keep
                 // a small tie-breaking bias, not a wall around a new goal.
-                for c in &mut self.grid.cells {
+                for c in self.grid.banks_mut().flatten() {
                     c.history /= 100;
                 }
                 // Try unambiguous contacts first. A follow-up report lets
@@ -968,11 +1085,7 @@ impl<'a> Solver<'a> {
     fn restart(&mut self, nets: &mut [Net], saved: &[NetRoute]) {
         self.restore(nets, saved);
         for net in nets {
-            net.contested = net
-                .route
-                .used()
-                .filter(|&id| self.grid.cells[id].demand > 1)
-                .count();
+            net.contested = net.conflicts(&self.grid).count();
         }
     }
 
@@ -1013,10 +1126,12 @@ impl<'a> Solver<'a> {
             for net in nets.iter_mut() {
                 let mut overlap = 0;
                 for id in net.route.used() {
-                    let c = &mut self.grid.cells[id];
-                    if c.demand > 1 {
+                    if self.grid.for_net(net.id).cells[id].demand > 1 {
                         overlap += 1;
-                        c.history = c.history.saturating_add(increment).min(2000);
+                        for cells in self.grid.banks_mut() {
+                            let c = &mut cells[id];
+                            c.history = c.history.saturating_add(increment).min(2000);
+                        }
                     }
                 }
                 net.contested = overlap;
@@ -1052,12 +1167,7 @@ impl<'a> Solver<'a> {
         let mut order: Vec<_> = (0..nets.len()).collect();
         let competing = order
             .iter()
-            .filter(|&&i| {
-                nets[i]
-                    .route
-                    .used()
-                    .any(|id| self.grid.cells[id].demand > 1)
-            })
+            .filter(|&&i| nets[i].conflicts(&self.grid).next().is_some())
             .count();
         self.legalize(nets, &order);
         if competing > 1 {
@@ -1068,11 +1178,7 @@ impl<'a> Solver<'a> {
             self.restore(nets, saved);
             order.sort_by_cached_key(|&i| {
                 let net = &nets[i];
-                let excess = net
-                    .route
-                    .used()
-                    .filter(|&id| self.grid.cells[id].demand > 1)
-                    .count();
+                let excess = net.conflicts(&self.grid).count();
                 std::cmp::Reverse(excess * 100 / net.tasks.len())
             });
             self.legalize(nets, &order);
@@ -1107,8 +1213,7 @@ impl<'a> Solver<'a> {
                     .iter()
                     .enumerate()
                     .filter_map(|(i, n)| {
-                        (i != idx && n.route.used().any(|id| self.grid.cells[id].demand > 1))
-                            .then_some(i)
+                        (i != idx && n.conflicts(&self.grid).next().is_some()).then_some(i)
                     })
                     .collect();
                 let mut ok = blockers.len() <= 4;
@@ -1130,7 +1235,7 @@ impl<'a> Solver<'a> {
                         nets[i]
                             .route
                             .used()
-                            .all(|id| self.grid.cells[id].demand == 1)
+                            .all(|id| self.grid.for_net(nets[i].id).cells[id].demand == 1)
                     })
                 {
                     eprintln!(
@@ -1162,7 +1267,7 @@ impl<'a> Solver<'a> {
         // untouched. Only demand-free cells may be used for the last pass.
         for &idx in order {
             let net = &mut nets[idx];
-            if !net.route.used().any(|id| self.grid.cells[id].demand > 1) {
+            if net.conflicts(&self.grid).next().is_none() {
                 continue;
             }
             net.route.occupy(&mut self.grid, false);
@@ -1333,7 +1438,7 @@ fn solve(
     // contested wire or drill. Fail closed instead of exporting a short.
     if nets
         .iter()
-        .any(|n| n.route.used().any(|i| solver.grid.cells[i].demand > 1))
+        .any(|n| n.conflicts(&solver.grid).next().is_some())
     {
         return None;
     }
