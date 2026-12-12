@@ -80,17 +80,14 @@ pub fn export_specctra_dsn(
         "    (rule\n      (width {tw})\n      (clearance {clr})\n    )\n  )\n"
     ));
 
-    // Placement: one image per footprint at world origin so pad world coords are exact.
+    // Pin positions and layer names are already in world space. Placing
+    // these images on the back would mirror their X coordinates again.
+    // Use simple local IDs: the separator in FP0-P0 must be unquoted.
     out.push_str("  (placement\n");
     for fp in &board.footprints {
-        let side = match fp.side {
-            Side::Front => "front",
-            Side::Back => "back",
-        };
-        let img = format!("IMG_{}", fp.index);
+        let id = fp.index;
         out.push_str(&format!(
-            "    (component \"{img}\"\n      (place \"{}\" 0 0 {side} 0)\n    )\n",
-            escape_dsn(&fp.refdes)
+            "    (component \"IMG_{id}\"\n      (place FP{id} 0 0 front 0)\n    )\n"
         ));
     }
     out.push_str("  )\n");
@@ -101,18 +98,15 @@ pub fn export_specctra_dsn(
     for fp in &board.footprints {
         let img = format!("IMG_{}", fp.index);
         out.push_str(&format!("    (image \"{img}\"\n"));
-        let fp_layer = match fp.side {
-            Side::Front => layers[0],
-            Side::Back => layers[layers.len() - 1],
-        };
-        let rad = fp.rot_deg.to_radians();
-        let c_r = rad.cos().abs();
-        let s_r = rad.sin().abs();
-
         for (p_idx, pad) in fp.pads.iter().enumerate() {
+            let fp_layer = match pad.copper_side.unwrap_or(fp.side) {
+                Side::Front => layers[0],
+                Side::Back => layers[layers.len() - 1],
+            };
             let (wx, wy) = fp.pad_world_pos(pad);
-            let hw = to_um(0.5 * (pad.size_x * c_r + pad.size_y * s_r)).max(50);
-            let hh = to_um(0.5 * (pad.size_x * s_r + pad.size_y * c_r)).max(50);
+            let (w, h) = pad.world_size();
+            let hw = to_um(0.5 * w).max(50);
+            let hh = to_um(0.5 * h).max(50);
             let ps_name = if pad.thru_hole {
                 format!("TH_{hw}_{hh}")
             } else {
@@ -136,14 +130,8 @@ pub fn export_specctra_dsn(
                 s.push_str("      (attach off)\n    )\n");
                 s
             });
-            let pin_id = if pad.name.is_empty() {
-                format!("P{p_idx}")
-            } else {
-                format!("{}_{}", pad.name, p_idx)
-            };
             out.push_str(&format!(
-                "      (pin \"{ps_name}\" \"{}\" {} {})\n",
-                escape_dsn(&pin_id),
+                "      (pin \"{ps_name}\" P{p_idx} {} {})\n",
                 to_um(wx),
                 y_um(wy)
             ));
@@ -175,15 +163,10 @@ pub fn export_specctra_dsn(
             if pad.net_id == 0 || plane_nets.contains(&pad.net_id) {
                 continue;
             }
-            let pin_id = if pad.name.is_empty() {
-                format!("P{p_idx}")
-            } else {
-                format!("{}_{}", pad.name, p_idx)
-            };
             net_pins
                 .entry(pad.net_id)
                 .or_default()
-                .push(format!("\"{}-{}\"", escape_dsn(&fp.refdes), escape_dsn(&pin_id)));
+                .push(format!("FP{}-P{p_idx}", fp.index));
         }
     }
 
