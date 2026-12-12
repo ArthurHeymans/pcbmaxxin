@@ -858,9 +858,8 @@ impl<'a> Solver<'a> {
         }
     }
 
-    // A KiCad track position is not necessarily a pad center. If both
-    // ends snap to the same pad, follow the routed branches at those
-    // coordinates back to their actual starting terminals instead.
+    // KiCad can name different points along the same broken branch after
+    // a refill. A nearby unrelated pad is not necessarily its terminal.
     fn add_bridges(&self, nets: &mut [Net], feedback: &PlaneFeedback) -> usize {
         let mut added = 0;
         for net in nets {
@@ -897,18 +896,23 @@ impl<'a> Solver<'a> {
                 };
                 let mut a = nearest(src);
                 let mut b = nearest(dst);
-                if a.cell == b.cell && feedback.reports > 1 {
-                    let origin = |point| {
-                        let xy = self.grid.at(point);
-                        net.route
-                            .paths
-                            .iter()
-                            .find(|path| path.nodes.iter().any(|id| id % self.grid.area == xy))
-                            .map(|path| net.tasks[path.task].start)
-                            .unwrap_or_else(|| nearest(point))
-                    };
-                    a = origin(src);
-                    b = origin(dst);
+                let origin = |point, fallback| {
+                    let xy = self.grid.at(point);
+                    net.route
+                        .paths
+                        .iter()
+                        .find(|path| path.nodes.iter().any(|id| id % self.grid.area == xy))
+                        .map_or(fallback, |path| net.tasks[path.task].start)
+                };
+                let (from, to) = (origin(src, a), origin(dst, b));
+                // Defer ambiguous contacts during the survey. On refinement
+                // use their actual paths, treating pads within one land
+                // diameter as equivalent candidates at a shared drop.
+                if a.cell == b.cell || !same(a.center, from.center) || !same(b.center, to.center) {
+                    if feedback.reports == 1 {
+                        continue;
+                    }
+                    (a, b) = (from, to);
                 }
                 if a.cell == b.cell || !seen.insert((a.cell.min(b.cell), a.cell.max(b.cell))) {
                     continue;
