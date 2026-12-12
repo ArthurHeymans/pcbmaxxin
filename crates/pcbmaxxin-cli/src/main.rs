@@ -170,6 +170,9 @@ enum Cmd {
         /// Use KiCad refills to replan split supplies in memory, then repair thermals.
         #[arg(long, conflicts_with_all = ["plane_feedback", "plane_snapshot", "gpu_wave", "escape_shift_mm"])]
         auto_feedback: bool,
+        /// Try to bring complementary traces together at this edge gap in mm.
+        #[arg(long, conflicts_with = "gpu_wave")]
+        pair_gap: Option<f64>,
         /// Saved KiCad refill for locating zone-to-zone opens in the report.
         #[arg(long, requires = "plane_feedback")]
         plane_snapshot: Option<PathBuf>,
@@ -665,6 +668,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             rounds,
             plane_feedback,
             auto_feedback,
+            pair_gap,
             plane_snapshot,
             escape_shift_mm,
             drc,
@@ -689,7 +693,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 );
             }
             let mut negotiated = match solver {
-                Solver::Auto if auto_feedback => true,
+                Solver::Auto if auto_feedback || pair_gap.is_some() => true,
+                Solver::Classic if pair_gap.is_some() => return Err("--pair-gap requires negotiated routing".into()),
                 Solver::Classic if auto_feedback => return Err("--auto-feedback requires negotiated routing".into()),
                 Solver::Auto => !gpu_wave && board.copper_layers.iter().any(|l| {
                     l.name.starts_with("In") && matches!(l.kind.as_str(), "signal" | "power")
@@ -704,7 +709,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 for report in &plane_feedback {
                     feedback.add_report(&std::fs::read_to_string(report)?)?;
                 }
-                let rules=Rules::for_project(&board,&knobs,&board_path,pitch,knobs_path.is_some())?;
+                let mut rules=Rules::for_project(&board,&knobs,&board_path,pitch,knobs_path.is_some())?;
+                if let Some(gap) = pair_gap {rules.refine_pairs(gap)?;}
                 if let Some(snapshot) = plane_snapshot {
                     feedback.locate_islands(&Board::load(&snapshot)?, &rules);
                 }
@@ -719,7 +725,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 } else {
                     match route_with_feedback(&mut board, &rules, rounds, &feedback) {
                         Some(summary) => summary,
-                        None if solver == Solver::Auto && escape_shift_mm.is_none() && plane_feedback.is_empty() => {
+                        None if solver == Solver::Auto && escape_shift_mm.is_none() && plane_feedback.is_empty() && pair_gap.is_none() => {
                             eprintln!("[ocean] no negotiated solution available, using classic");
                             negotiated = false;
                             run_ocean_routing(&mut board, &knobs, universes, pitch, shove_iters, gpu_wave)

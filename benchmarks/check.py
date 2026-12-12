@@ -54,6 +54,36 @@ def drc(board, baseline=None):
             'new_errors': added}, errors
 
 
+def quality(binary, board, timeout):
+    # Inspect the exported file, not the pre-export routing graph. Keep
+    # per-pair numbers so a change in coverage cannot hide in an average.
+    raw = subprocess.check_output([binary.resolve(), '--json', 'inspect', board], timeout=timeout)
+    try:
+        inspection = json.loads(raw)
+        metrics = inspection['metrics']
+        pairs = metrics['pair_candidates']
+    except (ValueError, KeyError) as error:
+        raise RuntimeError(f'Inspector did not report pair geometry for {board}') from error
+    opens = read_report(board.with_suffix('.json'))['unconnected_items']
+    items = [i['description'] for issue in opens for i in issue['items']]
+    for pair in pairs:
+        pair['has_open'] = any(f'[{net}]' in item for net in pair['nets'] for item in items)
+    eligible = [pair for pair in pairs if not pair['has_open'] and min(pair['trace_mm']) > 0]
+    lengths = [abs(a-b) for a,b in (pair['trace_mm'] for pair in eligible)]
+    copper = sum(sum(pair['trace_mm']) for pair in eligible)
+    parallel = sum(sum(pair['parallel_mm']) for pair in eligible)
+    board.with_suffix('.quality.json').write_text(json.dumps(inspection, indent=2)+'\n')
+    return {
+        'layers': len(inspection['copper_layers']), 'footprints': metrics['footprint_count'],
+        'trace_mm': round(metrics['routed_length_mm'], 3), 'vias': metrics['via_count'],
+        'candidates': len(pairs), 'measured_pairs': len(eligible),
+        'mean_mismatch_mm': round(sum(lengths)/len(lengths), 4) if lengths else None,
+        'worst_mismatch_mm': round(max(lengths), 4) if lengths else None,
+        'parallel_pct': round(100*parallel/copper, 2) if copper else None,
+        'pair_vias': sum(sum(pair['vias']) for pair in eligible),
+    }
+
+
 def run(args, name):
     folder = args.output.resolve() / name
     folder.mkdir(parents=True, exist_ok=False)
@@ -84,6 +114,8 @@ def run(args, name):
     result = {'board': name, 'kicad': subprocess.check_output(['kicad-cli', 'version'], text=True).strip(),
               'original': original_report, 'solver': args.solver, 'escape_shift_mm': args.escape_shift_mm,
               'upgraded': args.upgrade_copy, 'rounds': args.rounds}
+    if args.pair_gap is not None:
+        result['pair_gap_mm'] = args.pair_gap
     if args.auto_feedback:
         result['auto_feedback'] = True
     if args.plane_snapshot:
@@ -104,6 +136,8 @@ def run(args, name):
                     '--solver', args.solver, '--rounds', str(args.rounds)]
             if args.auto_feedback:
                 cmd.append('--auto-feedback')
+            if args.pair_gap is not None:
+                cmd += ['--pair-gap', str(args.pair_gap)]
             if args.escape_shift_mm is not None:
                 cmd += ['--escape-shift-mm', str(args.escape_shift_mm)]
             for path in args.plane_feedback:
@@ -138,6 +172,10 @@ def run(args, name):
             final, _ = drc(repaired, baseline)
             result['repaired'] = dict(final, seconds=round(time.monotonic() - start, 2),
                                       sha256=hashlib.sha256(repaired.read_bytes()).hexdigest())
+    if args.quality or args.pair_gap is not None:
+        for stage_name in ('original', 'ocean', 'repaired', 'freeroute'):
+            if stage_name in result:
+                result[stage_name]['quality'] = quality(args.binary, folder/(stage_name+'.kicad_pcb'), args.timeout)
     print(json.dumps(result, sort_keys=True), flush=True)
     (folder/'results.json').write_text(json.dumps(result, indent=2, sort_keys=True)+'\n')
     return failed_check(result)
@@ -208,6 +246,8 @@ if __name__ == '__main__':
     p.add_argument('--upgrade-copy', action='store_true', help='Normalize legacy inputs with KiCad on the staged copy')
     p.add_argument('--escape-shift-mm', type=float, help='Opt into a separate placement experiment')
     p.add_argument('--repair-planes', action='store_true')
+    p.add_argument('--quality', action='store_true', help='Measure route geometry and named pair candidates')
+    p.add_argument('--pair-gap', type=float, help='Refine complementary nets at this edge gap in mm; implies --quality')
     p.add_argument('--auto-feedback', action='store_true',
                    help='Reuse initial negotiation across KiCad feedback passes; time includes repair.')
     p.add_argument('--feedback-cycle', action='store_true',
@@ -217,6 +257,8 @@ if __name__ == '__main__':
                    help='KiCad JSON for a previous run at the same placement. Repeat for more reports.')
     p.add_argument('--timeout', type=int, default=1200)
     args = p.parse_args()
+    if args.pair_gap is not None and (args.solver == 'classic' or 'ocean' not in args.engines.split(',')):
+        p.error('--pair-gap requires negotiated Ocean routing')
     if args.auto_feedback:
         if (args.feedback_cycle or args.plane_feedback or args.repair_planes or args.engines != 'ocean'
                 or args.escape_shift_mm is not None or args.solver == 'classic'):

@@ -16,20 +16,23 @@ const DIRS: [(isize, isize, u32); 8] = [
 ];
 
 #[derive(Clone, Copy)]
-pub(super) enum Mode {
+pub(super) enum Mode<'a> {
     Negotiate(u32),
     // Rescue tries both directions explicitly, even on dense boards.
     Rescue(u32),
     Legal,
+    // Same hard constraints as Legal, plus a cost for leaving the
+    // same-layer corridor of a previously routed complementary net.
+    Follow(&'a [u8]),
 }
 
-impl Mode {
+impl Mode<'_> {
     fn price(self, cell: Cell, net: u32) -> Option<u32> {
         if cell.owner != 0 && cell.owner != net {
             return None;
         }
         match self {
-            Self::Legal => (cell.demand == 0).then_some(0),
+            Self::Legal | Self::Follow(_) => (cell.demand == 0).then_some(0),
             Self::Negotiate(price) | Self::Rescue(price) => {
                 Some(cell.history as u32 + price * (cell.demand as u32).min(4))
             }
@@ -272,7 +275,13 @@ impl Search {
                         }
                     }
                     Goal::Pin(_) => {
-                        let via_cost = if reuse { 1 } else { rules.via_steps };
+                        let via_cost = if reuse {
+                            1
+                        } else if matches!(mode, Mode::Follow(_)) {
+                            2 * rules.via_steps
+                        } else {
+                            rules.via_steps
+                        };
                         for other in 0..grid.layers.len() {
                             if other == layer {
                                 continue;
@@ -311,7 +320,11 @@ impl Search {
                 let Some(price) = mode.price(grid.cells[next], net) else {
                     continue;
                 };
-                self.step(id, next, cost + price, estimate(u, v));
+                let separation = match mode {
+                    Mode::Follow(field) => u32::from(field[next]),
+                    _ => 0,
+                };
+                self.step(id, next, cost + price + separation, estimate(u, v));
             }
         }
         let (mut id, plane) = end?;

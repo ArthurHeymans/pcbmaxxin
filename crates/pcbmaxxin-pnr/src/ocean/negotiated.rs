@@ -8,7 +8,10 @@ mod search;
 use super::{Board, Circuit, Knobs, OceanSummary, Pin2Pin, TrackSegment, Via};
 pub use escape::shift_passives;
 use grid::Grid;
-use pcbmaxxin_core::Side;
+use pcbmaxxin_core::{
+    Side,
+    metrics::{PairMetrics, differential_pairs},
+};
 use search::{Mode, Search};
 use std::collections::{BTreeMap, HashSet};
 use std::time::Instant;
@@ -32,6 +35,7 @@ enum SearchOrder {
 #[derive(Clone, Copy, Debug)]
 pub struct Rules {
     order: SearchOrder,
+    pair_gap: Option<f64>,
     annulus: Annulus,
     width: f64,
     clearance: f64,
@@ -174,6 +178,7 @@ impl Rules {
             .max(0.025);
         let close = 0.5 * (diameter - drill) + 1e-7 < clearance;
         Ok(Self {
+            pair_gap: None,
             order: if dense {
                 SearchOrder::EscapeDenseArray
             } else {
@@ -207,6 +212,15 @@ impl Rules {
     ) -> Result<Self, Box<dyn std::error::Error>> {
         // Don't shrink a requested repair to match narrower existing traces.
         Self::resolve(board, knobs, project, 0.05, Dimensions::Repair)
+    }
+
+    /// Enable geometric pair refinement without lowering any spacing rule.
+    pub fn refine_pairs(&mut self, gap: f64) -> Result<(), &'static str> {
+        if !(0.0..=2.0).contains(&gap) {
+            return Err("pair gap must be in [0, 2] mm");
+        }
+        self.pair_gap = Some(gap.max(self.clearance));
+        Ok(())
     }
 
     fn trace_via(&self) -> f64 {
@@ -438,6 +452,41 @@ impl NetRoute {
                 *d -= 1;
             }
         }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PairScore {
+    length: f64,
+    mismatch: f64,
+    parallel: f64,
+    vias: usize,
+    imbalance: usize,
+}
+
+impl PairScore {
+    fn new(m: PairMetrics) -> Self {
+        let length = m.trace_mm.iter().sum::<f64>();
+        Self {
+            length,
+            mismatch: (m.trace_mm[0] - m.trace_mm[1]).abs(),
+            parallel: m.parallel_mm.iter().sum::<f64>() / length.max(1e-9),
+            vias: m.vias.iter().sum(),
+            imbalance: m.vias[0].abs_diff(m.vias[1]),
+        }
+    }
+    fn improves(self, old: Self) -> bool {
+        // Let the shorter leg catch up, never lengthen the longer one.
+        // Sum plus absolute mismatch equals twice the longer leg.
+        self.length + self.mismatch <= old.length + old.mismatch + 1e-6
+            && self.mismatch <= old.mismatch + 1e-6
+            && self.parallel + 1e-6 >= old.parallel
+            && self.vias <= old.vias
+            && self.imbalance <= old.imbalance
+            && (self.mismatch + 0.001 < old.mismatch
+                || self.parallel > old.parallel + 0.001
+                || self.vias < old.vias
+                || self.imbalance < old.imbalance)
     }
 }
 
@@ -680,6 +729,108 @@ impl<'a> Solver<'a> {
             paths[0].straighten(&self.grid, net.id);
             net.route = self.stamp_paths(paths);
             net.route.occupy(&mut self.grid, true);
+        }
+    }
+
+    fn pair_score(&self, pair: [&Net; 2]) -> PairScore {
+        // Score emitted copper, not grid samples: two branches may share
+        // part of a line or an existing via.
+        let mut tracks = Vec::new();
+        let mut vias = Vec::new();
+        for net in pair {
+            let mut edges = Edges::new(&net.route.paths);
+            for path in &net.route.paths {
+                path.emit(
+                    net.id,
+                    &self.grid,
+                    self.rules,
+                    &mut tracks,
+                    &mut vias,
+                    &mut edges,
+                );
+            }
+        }
+        PairScore::new(PairMetrics::measure(
+            self.board,
+            pair.map(|n| n.id),
+            &tracks,
+            &vias,
+        ))
+    }
+
+    fn refine_pairs(&mut self, nets: &mut [Net], gap: f64) {
+        let pairs = differential_pairs(self.board);
+        if pairs.is_empty() {
+            return;
+        }
+        let grid = &self.grid;
+        let pitch = grid.pitch;
+        let center = (self.rules.width + gap) / pitch;
+        let radius = (center + 1.).ceil() as isize;
+        let mut offsets = Vec::new();
+        for dx in -radius..=radius {
+            for dy in -radius..=radius {
+                let error = ((dx as f64).hypot(dy as f64) - center).abs();
+                if error <= 1. {
+                    offsets.push((dx, dy, (4. * error).round() as u8));
+                }
+            }
+        }
+        let mut field = vec![10u8; grid.holes];
+        let mut touched = Vec::new();
+        for (positive, negative) in pairs {
+            let find = |id| {
+                nets.iter().position(|n| {
+                    n.id == id
+                        && n.route.paths.len() == n.tasks.len()
+                        && n.tasks.len() <= 8
+                        && matches!(n.tasks[0].goal, Goal::Pin(_))
+                })
+            };
+            let (Some(a), Some(b)) = (find(positive), find(negative)) else {
+                continue;
+            };
+            let mut score = self.pair_score([&nets[a], &nets[b]]);
+            for (fixed, moving) in [(a, b), (b, a)] {
+                for id in nets[fixed]
+                    .route
+                    .paths
+                    .iter()
+                    .flat_map(|p| p.nodes.iter().copied())
+                {
+                    let xy = id % self.grid.area;
+                    let (x, y) = (xy % self.grid.nx, xy / self.grid.nx);
+                    for &(dx, dy, cost) in &offsets {
+                        let (u, v) = (x.wrapping_add_signed(dx), y.wrapping_add_signed(dy));
+                        if u >= self.grid.nx || v >= self.grid.ny {
+                            continue;
+                        }
+                        let next = id - xy + v * self.grid.nx + u;
+                        if field[next] == 10 {
+                            touched.push(next);
+                        }
+                        field[next] = field[next].min(cost);
+                    }
+                }
+                for reverse in [false, true] {
+                    let net = &mut nets[moving];
+                    net.route.occupy(&mut self.grid, false);
+                    let trial = self.propose(net, Mode::Follow(&field), reverse);
+                    if trial.paths.len() == net.tasks.len() {
+                        let old = std::mem::replace(&mut net.route, trial);
+                        let next = self.pair_score([&nets[a], &nets[b]]);
+                        if next.improves(score) {
+                            score = next;
+                        } else {
+                            nets[moving].route = old;
+                        }
+                    }
+                    nets[moving].route.occupy(&mut self.grid, true);
+                }
+                for id in touched.drain(..) {
+                    field[id] = 10;
+                }
+            }
         }
     }
 
@@ -1147,6 +1298,9 @@ fn solve(
     let mut nets = requests(&solver.grid, board, rules);
     solver.negotiate(&mut nets, rounds.clamp(1, 1000), feedback, seed);
     solver.straighten(&mut nets);
+    if let Some(gap) = rules.pair_gap {
+        solver.refine_pairs(&mut nets, gap);
+    }
     // Each path stamps its own clearance once. Anything above one is a
     // contested wire or drill. Fail closed instead of exporting a short.
     if nets
