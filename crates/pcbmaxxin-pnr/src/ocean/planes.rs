@@ -52,12 +52,14 @@ pub fn repair_planes(
         }
         let mut bridges = Vec::new();
         if !planar_only
-            && board
-                .pours
-                .keys()
-                .any(|n| before.open_items.contains_key(&board.net_name_by_id[n]))
+            && board.pours.keys().any(|n| {
+                board
+                    .net_name_by_id
+                    .get(n)
+                    .is_some_and(|name| before.open_items.contains_key(name))
+            })
         {
-            let rules = Rules::for_project(board, knobs, rules_path, 0.05, false)?;
+            let rules = Rules::for_repair(board, knobs, rules_path)?;
             bridges = stitch(board, &rules, &fills, &before.open_items);
         }
         if bridges.is_empty() {

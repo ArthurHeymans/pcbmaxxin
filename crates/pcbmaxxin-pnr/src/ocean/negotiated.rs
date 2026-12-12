@@ -45,6 +45,12 @@ pub struct Rules {
     expansions: usize,
 }
 
+enum Dimensions {
+    FromBoard,
+    Explicit,
+    Repair,
+}
+
 impl Rules {
     /// Use the project's routing dimensions as defaults, not as fabrication
     /// limits. Never shrink an explicit knob or lower a clearance. For an
@@ -57,6 +63,21 @@ impl Rules {
         requested_pitch: f64,
         explicit: bool,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        let source = if explicit {
+            Dimensions::Explicit
+        } else {
+            Dimensions::FromBoard
+        };
+        Self::resolve(board, knobs, project, requested_pitch, source)
+    }
+
+    fn resolve(
+        board: &Board,
+        knobs: &Knobs,
+        project: &std::path::Path,
+        requested_pitch: f64,
+        source: Dimensions,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         let k = &knobs.route;
         let pro = project.with_extension("kicad_pro");
         let json: serde_json::Value = if pro.try_exists()? {
@@ -67,7 +88,7 @@ impl Rules {
         let limits = &json["board"]["design_settings"]["rules"];
         // Standalone boards use KiCad's default 0.20 mm width and gap.
         // Existing copper is not evidence that smaller widths are legal.
-        let standalone = !explicit && json.is_null();
+        let standalone = !matches!(source, Dimensions::Explicit) && json.is_null();
         let default_min = if standalone { 0.20 } else { 0. };
         let min = |key: &str, default: f64| limits[key].as_f64().unwrap_or(default);
         let min_drill = min("min_through_hole_diameter", 0.3);
@@ -76,7 +97,7 @@ impl Rules {
         let mut width = k.trace_width_mm;
         let mut diameter = k.via_diameter_mm;
         let mut drill = k.via_drill_mm;
-        if !explicit {
+        if matches!(source, Dimensions::FromBoard) {
             for s in &board.segments {
                 if s.width >= 0.1 {
                     width = width.min(s.width);
@@ -88,6 +109,8 @@ impl Rules {
                     drill = v.drill;
                 }
             }
+        }
+        if !matches!(source, Dimensions::Explicit) {
             width = width
                 .max(min("min_track_width", default_min))
                 .max(min("min_connection", 0.));
@@ -151,6 +174,15 @@ impl Rules {
             expansions: 400_000,
         })
     }
+    pub(super) fn for_repair(
+        board: &Board,
+        knobs: &Knobs,
+        project: &std::path::Path,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        // Don't shrink a requested repair to match narrower existing traces.
+        Self::resolve(board, knobs, project, 0.05, Dimensions::Repair)
+    }
+
     fn trace_via(&self) -> f64 {
         self.width * 0.5
             + (self.diameter * 0.5 + self.clearance).max(self.drill * 0.5 + self.hole_clearance)
@@ -755,7 +787,10 @@ impl Solver<'_> {
     }
 
     fn legalize_best(&mut self, nets: &mut [Net], saved: &[NetRoute]) {
-        if nets.iter().all(|n| n.contested == 0 && n.route.paths.len() == n.tasks.len()) {
+        if nets
+            .iter()
+            .all(|n| n.contested == 0 && n.route.paths.len() == n.tasks.len())
+        {
             return;
         }
         self.restore(nets, saved);
