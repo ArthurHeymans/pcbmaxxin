@@ -14,7 +14,7 @@ pub(super) struct Cell {
 }
 
 impl Cell {
-    fn block(&mut self, net: u32) {
+    pub(super) fn block(&mut self, net: u32) {
         self.owner = if net != 0 && (self.owner == 0 || self.owner == net) {
             net
         } else {

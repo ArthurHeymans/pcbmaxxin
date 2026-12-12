@@ -1,5 +1,9 @@
-//! Connect pieces of a split inner pour using existing through vias and planar
-//! tracks. Only KiCad may certify a proposed bridge after the next refill.
+//! Connect split pours using planar tracks and through vias. Only KiCad
+//! may certify a proposed bridge after the next refill.
+use super::negotiated::{
+    Rules,
+    islands::{Bridge, stitch},
+};
 use super::{Board, Circuit, Knobs, OctiChain, StaticObs, TrackSegment, local_micro_astar};
 use crate::drc::refill_copy;
 use pcbmaxxin_core::Side;
@@ -41,119 +45,26 @@ pub fn repair_planes(
     // Keep reports and filled polygons from the same accepted candidate.
     // A rejected trial may have overwritten the on-disk scratch document.
     let mut fills = Board::load(&copy)?.saved_fills();
-    for _ in 0..3 {
+    let mut planar_only = false;
+    for _ in 0..6 {
         if before.report.unconnected_count == 0 {
             break;
         }
-        let stack: Vec<_> = board.copper_layers.iter().map(|l| l.name.clone()).collect();
-        if stack.is_empty() || stack.len() > 31 {
-            break;
-        }
-        let circuit = Circuit::new(board, &stack, &[], &Default::default(), &[], &[]);
-        let pairs = circuit.plane_pairs(board, &fills, &before.open_items);
-        if pairs.is_empty() {
-            break;
-        }
-        let layers = stack;
-        let all = (1 << layers.len()) - 1;
-        let mut obstacles = Vec::new();
-        for fp in &board.footprints {
-            for pad in &fp.pads {
-                let (x, y) = fp.pad_world_pos(pad);
-                let (w, h) = pad.world_size();
-                obstacles.push(StaticObs {
-                    x: x as f32,
-                    y: y as f32,
-                    hw: (w / 2.) as f32,
-                    hh: (h / 2.) as f32,
-                    radius: pad.corner_radius as f32,
-                    net_id: pad.net_id,
-                    layer_mask: if pad.thru_hole {
-                        all
-                    } else if pad.copper_side.unwrap_or(fp.side) == Side::Front {
-                        1
-                    } else {
-                        1 << (layers.len() - 1)
-                    },
-                });
-            }
-        }
-        let mut tracks: Vec<_> = board
-            .segments
-            .iter()
-            .filter(|s| layers.contains(&s.layer))
-            .filter_map(|s| {
-                OctiChain::from_polyline(
-                    s.net_id,
-                    s.layer.clone(),
-                    s.width,
-                    &[(s.x0, s.y0), (s.x1, s.y1)],
-                    0.,
-                )
-            })
-            .collect();
-        let w = knobs.route.trace_width_mm;
-        let c = knobs.route.clearance_mm + 0.002;
         let mut bridges = Vec::new();
-        let mut guard = Circuit::new(board, &layers, &[], &Default::default(), &[], &[]);
-        guard.lock(&board.segments, &board.vias);
-        guard.set_clearance(knobs.route.clearance_mm);
-        for options in pairs.into_iter().take(32) {
-            for task in options {
-                let idx = task.src_layers.trailing_zeros() as usize;
-                let layer = &layers[idx];
-                // Do not carve a signal channel through another net's plane.
-                if layer.starts_with("In")
-                    && board.pours.iter().any(|(&n, zones)| {
-                        n != task.net_id && zones.iter().any(|z| z.layer == *layer)
-                    })
-                {
-                    continue;
-                }
-                let local: Vec<_> = obstacles
-                    .iter()
-                    .filter(|o| o.layer_mask & task.src_layers != 0)
-                    .map(|o| StaticObs {
-                        layer_mask: 1,
-                        ..*o
-                    })
-                    .collect();
-                let Some((path, _)) = local_micro_astar(
-                    task.net_id,
-                    task.src_xy,
-                    1,
-                    task.dst_xy,
-                    1,
-                    &tracks,
-                    None,
-                    &board.vias,
-                    &local,
-                    board,
-                    knobs,
-                    std::slice::from_ref(layer),
-                    1,
-                    &[],
-                    w / 2. + c,
-                    w + c,
-                    false,
-                    3.,
-                    0.0625,
-                ) else {
-                    continue;
-                };
-                let segments: Vec<TrackSegment> =
-                    path.iter().flat_map(OctiChain::to_track_segments).collect();
-                if segments.is_empty() || segments.iter().any(|s| guard.clashes(s, &[])) {
-                    continue;
-                }
-                guard.lock(&segments, &[]);
-                tracks.extend(path);
-                bridges.push(segments);
-                break;
-            }
+        if !planar_only
+            && board
+                .pours
+                .keys()
+                .any(|n| before.open_items.contains_key(&board.net_name_by_id[n]))
+        {
+            let rules = Rules::for_project(board, knobs, rules_path, 0.05, false)?;
+            bridges = stitch(board, &rules, &fills, &before.open_items);
         }
-        // Try the whole batch first. On rejection bisect at bridge
-        // boundaries and retry from the unchanged, verified board.
+        if bridges.is_empty() {
+            planar_only = true;
+            bridges = planar_bridges(board, knobs, &fills, &before);
+        }
+        // Retry rejected batches without publishing any unverified copper.
         let mut pending = vec![bridges.as_slice()];
         let mut accepted = false;
         for _ in 0..12 {
@@ -164,15 +75,19 @@ pub fn repair_planes(
                 break;
             }
             let mut candidate = board.clone();
-            candidate.append_routes(batch.iter().flatten().cloned().collect(), vec![]);
+            for bridge in batch {
+                candidate.append_routes(bridge.tracks.clone(), bridge.vias.clone());
+            }
             candidate.save(&copy)?;
             let after = refill_copy(&copy)?;
             if after.improves(&before)
                 && after.report.unconnected_count < before.report.unconnected_count
             {
                 eprintln!(
-                    "[repair] opens {} -> {}",
-                    before.report.unconnected_count, after.report.unconnected_count
+                    "[repair] opens {} -> {}, added {} vias",
+                    before.report.unconnected_count,
+                    after.report.unconnected_count,
+                    candidate.vias.len() - board.vias.len()
                 );
                 added += candidate.segments.len() - board.segments.len();
                 *board = candidate;
@@ -187,11 +102,134 @@ pub fn repair_planes(
             }
         }
         if !accepted {
-            break;
+            if planar_only {
+                break;
+            }
+            planar_only = true;
         }
     }
     added += restore_spokes(board, knobs, &copy, before, fills)?;
     Ok(added)
+}
+
+fn planar_bridges(
+    board: &Board,
+    knobs: &Knobs,
+    fills: &[(String, pcbmaxxin_core::board::Pour)],
+    before: &crate::drc::Checked,
+) -> Vec<Bridge> {
+    let stack: Vec<_> = board.copper_layers.iter().map(|l| l.name.clone()).collect();
+    if stack.is_empty() || stack.len() > 31 {
+        return vec![];
+    }
+    let circuit = Circuit::new(board, &stack, &[], &Default::default(), &[], &[]);
+    let pairs = circuit.plane_pairs(board, fills, &before.open_items);
+    if pairs.is_empty() {
+        return vec![];
+    }
+    let layers = stack;
+    let all = (1 << layers.len()) - 1;
+    let mut obstacles = Vec::new();
+    for fp in &board.footprints {
+        for pad in &fp.pads {
+            let (x, y) = fp.pad_world_pos(pad);
+            let (w, h) = pad.world_size();
+            obstacles.push(StaticObs {
+                x: x as f32,
+                y: y as f32,
+                hw: (w / 2.) as f32,
+                hh: (h / 2.) as f32,
+                radius: pad.corner_radius as f32,
+                net_id: pad.net_id,
+                layer_mask: if pad.thru_hole {
+                    all
+                } else if pad.copper_side.unwrap_or(fp.side) == Side::Front {
+                    1
+                } else {
+                    1 << (layers.len() - 1)
+                },
+            });
+        }
+    }
+    let mut tracks: Vec<_> = board
+        .segments
+        .iter()
+        .filter(|s| layers.contains(&s.layer))
+        .filter_map(|s| {
+            OctiChain::from_polyline(
+                s.net_id,
+                s.layer.clone(),
+                s.width,
+                &[(s.x0, s.y0), (s.x1, s.y1)],
+                0.,
+            )
+        })
+        .collect();
+    let w = knobs.route.trace_width_mm;
+    let c = knobs.route.clearance_mm + 0.002;
+    let mut bridges = Vec::new();
+    let mut guard = Circuit::new(board, &layers, &[], &Default::default(), &[], &[]);
+    guard.lock(&board.segments, &board.vias);
+    guard.set_clearance(knobs.route.clearance_mm);
+    for options in pairs.into_iter().take(32) {
+        for task in options {
+            let idx = task.src_layers.trailing_zeros() as usize;
+            let layer = &layers[idx];
+            // Do not carve a signal channel through another net's plane.
+            if layer.starts_with("In")
+                && board
+                    .pours
+                    .iter()
+                    .any(|(&n, zones)| n != task.net_id && zones.iter().any(|z| z.layer == *layer))
+            {
+                continue;
+            }
+            let local: Vec<_> = obstacles
+                .iter()
+                .filter(|o| o.layer_mask & task.src_layers != 0)
+                .map(|o| StaticObs {
+                    layer_mask: 1,
+                    ..*o
+                })
+                .collect();
+            let Some((path, _)) = local_micro_astar(
+                task.net_id,
+                task.src_xy,
+                1,
+                task.dst_xy,
+                1,
+                &tracks,
+                None,
+                &board.vias,
+                &local,
+                board,
+                knobs,
+                std::slice::from_ref(layer),
+                1,
+                &[],
+                w / 2. + c,
+                w + c,
+                false,
+                3.,
+                0.0625,
+            ) else {
+                continue;
+            };
+            let segments: Vec<TrackSegment> =
+                path.iter().flat_map(OctiChain::to_track_segments).collect();
+            if segments.is_empty() || segments.iter().any(|s| guard.clashes(s, &[])) {
+                continue;
+            }
+            guard.lock(&segments, &[]);
+            tracks.extend(path);
+            bridges.push(Bridge {
+                tracks: segments,
+                vias: Vec::new(),
+            });
+            break;
+        }
+    }
+    bridges
 }
 
 /// Where a refill left only one thermal spoke, try an additional radial

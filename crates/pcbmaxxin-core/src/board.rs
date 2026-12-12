@@ -932,6 +932,34 @@ pub struct Pour {
 }
 
 impl Pour {
+    /// Rasterize filled copper using the same even-odd rule as disk queries.
+    /// Only edges crossing a scanline contribute, including those of cutouts.
+    pub fn rasterize(&self, origin: (f64, f64), pitch: f64, width: usize, pixels: &mut [bool]) {
+        if width == 0 || !pitch.is_finite() || pitch <= 0. {return;}
+        let (x0, y0) = origin;
+        let height = pixels.len() / width;
+        let mut rows = vec![Vec::new(); height];
+        for ring in &self.contours {
+            for (&(a, b), &(u, v)) in ring.iter().zip(ring.iter().cycle().skip(1)) {
+                let lo = (((b.min(v) - y0) / pitch).floor() as usize).min(height);
+                let hi = (((b.max(v) - y0) / pitch).ceil() as usize).saturating_add(1).min(height);
+                for (offset, row) in rows[lo..hi].iter_mut().enumerate() {
+                    let y = y0 + (lo + offset) as f64 * pitch;
+                    if (b > y) != (v > y) {
+                        row.push(a + (u - a) * (y - b) / (v - b));
+                    }
+                }
+            }
+        }
+        let column = |x: f64| (((x - x0) / pitch).ceil() as usize).min(width);
+        for (row, mut cuts) in pixels.chunks_exact_mut(width).zip(rows) {
+            cuts.sort_by(f64::total_cmp);
+            for &[left, right] in cuts.as_chunks::<2>().0 {
+                row[column(left)..column(right)].fill(true);
+            }
+        }
+    }
+
     /// Even-odd containment handles concavity and interior cutouts. Require the
     /// whole annulus to fit, not just its center.
     pub fn contains_disk(&self, x: f64, y: f64, radius: f64) -> bool {

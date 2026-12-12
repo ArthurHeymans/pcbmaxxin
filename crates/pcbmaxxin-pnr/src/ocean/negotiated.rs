@@ -3,6 +3,7 @@
 //! Temporary overlap is allowed during search, never during legalization.
 mod escape;
 mod grid;
+pub(super) mod islands;
 mod search;
 use super::{Board, Circuit, Knobs, OceanSummary, Pin2Pin, TrackSegment, Via};
 pub use escape::shift_passives;

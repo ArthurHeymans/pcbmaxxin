@@ -1,0 +1,358 @@
+//! Stitch refilled plane islands. Raster connectivity only proposes edits;
+//! KiCad must refill and verify them before they can replace the routed board.
+use super::{Board, Edges, Grid, Path, Rules, Side, TrackSegment, Via};
+use crate::drc::Endpoint;
+use pcbmaxxin_core::board::Pour;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap, VecDeque};
+
+pub(in crate::ocean) struct Bridge {
+    pub tracks: Vec<TrackSegment>,
+    pub vias: Vec<Via>,
+}
+
+// A wire reserves both wire and drill clearance. A drill also excludes
+// other holes of the same net. Never treat a via as a single-layer point.
+fn reserve(grid: &mut Grid, net: u32, cells: impl Iterator<Item = usize>) {
+    let mut halo = Vec::new();
+    for id in cells {
+        grid.halo(id, |i| halo.push(i));
+        for i in halo.drain(..) {
+            let drill_pair = id >= grid.holes && i >= grid.holes;
+            grid.cells[i].block(if drill_pair { 0 } else { net });
+        }
+    }
+}
+
+fn samples(grid: &Grid, s: &TrackSegment) -> Vec<usize> {
+    let Some(layer) = grid.layers.iter().position(|l| *l == s.layer) else {
+        return Vec::new();
+    };
+    let dx = s.x1 - s.x0;
+    let dy = s.y1 - s.y0;
+    let steps = (dx.abs().max(dy.abs()) / grid.pitch).round().max(1.) as usize;
+    (0..=steps)
+        .map(|i| {
+            let t = i as f64 / steps as f64;
+            layer * grid.area + grid.at((s.x0 + t * dx, s.y0 + t * dy))
+        })
+        .collect()
+}
+
+fn neighbors(grid: &Grid, id: usize) -> impl Iterator<Item = (usize, isize, isize)> + '_ {
+    const DIRS: [(isize, isize); 8] = [
+        (1, 0),
+        (0, 1),
+        (-1, 0),
+        (0, -1),
+        (-1, -1),
+        (1, 1),
+        (1, -1),
+        (-1, 1),
+    ];
+    let xy = id % grid.area;
+    let (x, y) = (xy % grid.nx, xy / grid.nx);
+    DIRS.into_iter().filter_map(move |(dx, dy)| {
+        let (u, v) = (x.wrapping_add_signed(dx), y.wrapping_add_signed(dy));
+        (u < grid.nx && v < grid.ny).then(|| (id - xy + v * grid.nx + u, dx, dy))
+    })
+}
+
+struct Copper {
+    present: Vec<bool>,
+    through: Vec<bool>,
+    contacts: Vec<usize>,
+}
+
+impl Copper {
+    fn new(grid: &Grid, board: &Board, net: u32, fills: &[(String, Pour)]) -> Self {
+        let mut copper = Self {
+            present: vec![false; grid.holes],
+            through: vec![false; grid.area],
+            contacts: Vec::new(),
+        };
+        for (name, polygon) in fills {
+            if name == &board.net_name_by_id[&net]
+                && let Some(l) = grid.layers.iter().position(|s| *s == polygon.layer)
+            {
+                polygon.rasterize(
+                    grid.xy(0),
+                    grid.pitch,
+                    grid.nx,
+                    &mut copper.present[l * grid.area..(l + 1) * grid.area],
+                );
+            }
+        }
+        for s in board.segments.iter().filter(|s| s.net_id == net) {
+            for id in samples(grid, s) {
+                copper.present[id] = true;
+            }
+        }
+        for via in board.vias.iter().filter(|v| v.net_id == net) {
+            let xy = grid.at((via.x, via.y));
+            copper.through[xy] = true;
+            copper.contacts.push(xy);
+            for layer in 0..grid.layers.len() {
+                copper.present[layer * grid.area + xy] = true;
+            }
+        }
+        for fp in &board.footprints {
+            for pad in fp.pads.iter().filter(|p| p.net_id == net) {
+                let (x, y) = fp.pad_world_pos(pad);
+                let xy = grid.at((x, y));
+                let (w, h) = pad.world_size();
+                let (sin, cos) = pad.rot_deg.to_radians().sin_cos();
+                let side = match pad.copper_side.unwrap_or(fp.side) {
+                    Side::Front => 0,
+                    Side::Back => grid.layers.len() - 1,
+                };
+                if pad.thru_hole {
+                    copper.through[xy] = true;
+                }
+                let lo = grid.at((x - w / 2., y - h / 2.));
+                let hi = grid.at((x + w / 2., y + h / 2.));
+                for l in 0..grid.layers.len() {
+                    if !pad.thru_hole && l != side {
+                        continue;
+                    }
+                    let base = l * grid.area;
+                    copper.contacts.push(base + xy);
+                    copper.present[base + xy] = true;
+                    for row in lo / grid.nx..=hi / grid.nx {
+                        for col in lo % grid.nx..=hi % grid.nx {
+                            let i = row * grid.nx + col;
+                            let (u, v) = grid.xy(i);
+                            let (dx, dy) = (u - x, v - y);
+                            let r = pad.corner_radius;
+                            let a = ((cos * dx - sin * dy).abs() - pad.size_x / 2. + r).max(0.);
+                            let b = ((sin * dx + cos * dy).abs() - pad.size_y / 2. + r).max(0.);
+                            if a.hypot(b) <= r + 1e-7 {
+                                copper.present[base + i] = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        copper
+    }
+
+    // Only islands with a pad or via require service. The flood may pass
+    // through filled polygons but only through plated holes between layers.
+    fn label(&self, grid: &Grid, net: u32) -> Fronts {
+        let mut fronts = Fronts {
+            region: vec![0; grid.holes],
+            count: 0,
+            sites: Vec::new(),
+        };
+        let mut queue = VecDeque::new();
+        for &seed in &self.contacts {
+            if fronts.region[seed] != 0 {
+                continue;
+            }
+            fronts.count += 1;
+            queue.push_back(seed);
+            fronts.region[seed] = fronts.count;
+            while let Some(id) = queue.pop_front() {
+                let xy = id % grid.area;
+                let mut border = false;
+                for (other, _, _) in neighbors(grid, id) {
+                    if !self.present[other] {
+                        border = true;
+                    } else if fronts.region[other] == 0 {
+                        fronts.region[other] = fronts.count;
+                        queue.push_back(other);
+                    }
+                }
+                if self.through[xy] {
+                    for l in 0..grid.layers.len() {
+                        let other = xy + l * grid.area;
+                        if fronts.region[other] == 0 {
+                            fronts.region[other] = fronts.count;
+                            queue.push_back(other);
+                        }
+                    }
+                }
+                let owner = grid.cells[grid.holes + xy].owner;
+                if (border || self.through[xy] || owner == 0 || owner == net)
+                    && grid.free_for_wire(id, net)
+                {
+                    fronts.sites.push(id);
+                }
+            }
+        }
+        fronts
+    }
+}
+
+struct Fronts {
+    region: Vec<u32>,
+    count: u32,
+    sites: Vec<usize>,
+}
+
+impl Fronts {
+    // Propagate all boundaries together. Each collision of settled fronts
+    // gives a possible bridge. Keep the cheapest crossing per island pair.
+    fn connect(mut self, grid: &mut Grid, copper: &Copper, net: u32, rules: &Rules) -> Vec<Bridge> {
+        if self.count < 2 {
+            return Vec::new();
+        }
+        let mut cost = vec![u32::MAX; grid.holes];
+        let mut parent = vec![u32::MAX; grid.holes];
+        let mut settled = vec![false; grid.holes];
+        let mut heap = BinaryHeap::new();
+        let mut links = BTreeMap::new();
+        for id in self.sites {
+            cost[id] = 0;
+            heap.push(Reverse((0u32, id)));
+        }
+        let limit = (300. / grid.pitch) as u32;
+        while let Some(Reverse((d, id))) = heap.pop() {
+            if d != cost[id] {
+                continue;
+            }
+            if d > limit {
+                break;
+            }
+            settled[id] = true;
+            let mut visit = |other: usize, step: u32| {
+                if !grid.free_for_wire(other, net) {
+                    return;
+                }
+                let (a, b) = (self.region[id], self.region[other]);
+                if settled[other] && a != b {
+                    let score = d + step + cost[other];
+                    let key = (a.min(b), a.max(b));
+                    let best = links.entry(key).or_insert((u32::MAX, id, other));
+                    if score < best.0 {
+                        *best = (score, id, other);
+                    }
+                }
+                if !copper.present[other] && d + step < cost[other] {
+                    parent[other] = id as u32;
+                    self.region[other] = a;
+                    cost[other] = d + step;
+                    heap.push(Reverse((d + step, other)));
+                }
+            };
+            for (other, dx, dy) in neighbors(grid, id) {
+                let diag = dx != 0 && dy != 0;
+                if !diag || grid.permits_diagonal(id, other, dx, dy, net) {
+                    visit(other, if diag { 14 } else { 10 });
+                }
+            }
+            let xy = id % grid.area;
+            let owner = grid.cells[grid.holes + xy].owner;
+            if owner == 0 || owner == net {
+                for l in 0..grid.layers.len() {
+                    if l != id / grid.area {
+                        visit(l * grid.area + xy, 240);
+                    }
+                }
+            }
+        }
+        let trace = |mut i: usize| {
+            let mut nodes = Vec::new();
+            while i != u32::MAX as usize {
+                nodes.push(i);
+                i = parent[i] as usize;
+            }
+            nodes
+        };
+        let mut links: Vec<_> = links.into_values().collect();
+        links.sort_unstable();
+        let mut groups: Vec<_> = (0..=self.count).collect();
+        let mut bridges = Vec::new();
+        for (_, i, j) in links {
+            let a = groups[self.region[i] as usize];
+            let b = groups[self.region[j] as usize];
+            if a == b {
+                continue;
+            }
+            let mut nodes = trace(i);
+            nodes.reverse();
+            nodes.extend(trace(j));
+            let drills: Vec<_> = nodes
+                .windows(2)
+                .filter_map(|s| {
+                    (s[0] / grid.area != s[1] / grid.area).then_some(grid.holes + s[0] % grid.area)
+                })
+                .collect();
+            if drills
+                .iter()
+                .any(|&id| grid.cells[id].owner == super::grid::WALL)
+            {
+                continue;
+            }
+            let path = Path {
+                task: 0,
+                nodes,
+                drills,
+            };
+            let mut edges = Edges::new(std::slice::from_ref(&path));
+            let mut bridge = Bridge {
+                tracks: Vec::new(),
+                vias: Vec::new(),
+            };
+            path.emit(
+                net,
+                grid,
+                rules,
+                &mut bridge.tracks,
+                &mut bridge.vias,
+                &mut edges,
+            );
+            reserve(grid, net, path.used());
+            bridges.push(bridge);
+            for group in &mut groups {
+                if *group == a {
+                    *group = b;
+                }
+            }
+        }
+        bridges
+    }
+}
+
+pub(in crate::ocean) fn stitch(
+    board: &Board,
+    rules: &Rules,
+    fills: &[(String, Pour)],
+    opens: &BTreeMap<String, Vec<[Endpoint; 2]>>,
+) -> Vec<Bridge> {
+    let nets: Vec<_> = opens
+        .keys()
+        .filter_map(|name| {
+            board
+                .pours
+                .keys()
+                .copied()
+                .find(|n| board.net_name_by_id.get(n) == Some(name))
+        })
+        .collect();
+    if nets.is_empty() || board.copper_layers.iter().any(|l| l.kind == "power") {
+        return vec![];
+    }
+    let Some(mut grid) = Grid::new(board, rules) else {
+        return vec![];
+    };
+    for s in &board.segments {
+        let nodes = samples(&grid, s);
+        reserve(&mut grid, s.net_id, nodes.into_iter());
+    }
+    for via in &board.vias {
+        let id = grid.holes + grid.at((via.x, via.y));
+        reserve(&mut grid, via.net_id, std::iter::once(id));
+    }
+    let mut bridges = Vec::new();
+    for net in nets {
+        let copper = Copper::new(&grid, board, net, fills);
+        bridges.extend(
+            copper
+                .label(&grid, net)
+                .connect(&mut grid, &copper, net, rules),
+        );
+    }
+    bridges
+}
