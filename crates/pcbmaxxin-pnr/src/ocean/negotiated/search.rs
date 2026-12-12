@@ -246,7 +246,9 @@ impl Search {
             let reuse = self.own_centers[xy];
             // Arrival through a via already relaxed every reachable layer
             // at this XY directly. A second paid transition cannot improve it.
-            let via_price = if !same_layer && prev != u32::MAX as usize {
+            let via_price = if job.crossover.is_some_and(|c| !c.vias.contains(&xy))
+                || (!same_layer && prev != u32::MAX as usize)
+            {
                 None
             } else if reuse {
                 Some(0)
@@ -304,6 +306,16 @@ impl Search {
                     continue;
                 }
                 let pos = v * nx + u;
+                if let Some(c) = job.crossover {
+                    let (along, across) = if c.vertical { (v, u) } else { (u, v) };
+                    let offset = along.abs_diff(c.middle);
+                    if (layer == c.layer && offset < c.lane)
+                        || offset > c.span
+                        || across.abs_diff(c.row) > 2 * c.span
+                    {
+                        continue;
+                    }
+                }
                 let next = base + pos;
                 let bend = if same_layer && prev + next != 2 * id {
                     6

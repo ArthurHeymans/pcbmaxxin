@@ -103,11 +103,14 @@ impl ClearanceClasses {
         let mut exceptions = [(0, 0.); 32];
         let mut slots = exceptions.iter_mut();
         for (&id, name) in &board.net_name_by_id {
-            let mut gap = if assignments.get(name).is_some() {
-                maximum
-            } else {
-                normal
-            };
+            let mut gap = normal;
+            if let Some(assigned) = assignments.get(name) {
+                let names = assigned.as_array()?;
+                for name in names {
+                    let class = classes.iter().find(|c| c["name"] == *name)?;
+                    gap = gap.max(class["clearance"].as_f64().unwrap_or(maximum));
+                }
+            }
             for &(pattern, clearance) in &selectors {
                 if name.chars().count() == pattern.len()
                     && pattern
@@ -437,7 +440,117 @@ struct Job {
     net: u32,
     start: Pin,
     goal: Goal,
+    crossover: Option<Crossover>,
 }
+
+// Four interleaved connector lands A B A B cannot both join directly on
+// their own face without enclosing a launch. Stagger the two drops for A
+// and keep the intervening B pad's exit clear. This is a search preference:
+// the normal maze search is still available if the drops cannot be used.
+#[derive(Clone, Copy)]
+struct Crossover {
+    vias: [usize; 2],
+    row: usize,
+    middle: usize,
+    lane: usize,
+    span: usize,
+    vertical: bool,
+    layer: usize,
+}
+
+impl Crossover {
+    fn for_pair(
+        board: &Board,
+        grid: &Grid,
+        rules: &Rules,
+        pair: (u32, u32),
+        a: Pin,
+        b: Pin,
+    ) -> Option<Self> {
+        if a.mask != b.mask || !a.mask.is_power_of_two() {
+            return None;
+        }
+        let vertical = (a.center.0 - b.center.0).abs() < 1e-6;
+        let axes = |(x, y): Point| if vertical { (y, x) } else { (x, y) };
+        let (u, v) = axes(a.center);
+        let (w, t) = axes(b.center);
+        let span = (w - u).abs();
+        if (v - t).abs() > 1e-6 || span < rules.via_via() || span > 3. * rules.diameter {
+            return None;
+        }
+        let mid = (u + w) * 0.5;
+        for fp in &board.footprints {
+            let land = |net, x: f64| {
+                fp.pads.iter().find(|pad| {
+                    let (s, h) = axes(fp.pad_world_pos(pad));
+                    !pad.thru_hole
+                        && pad.net_id == net
+                        && (s - x).abs() < 1e-6
+                        && (h - v).abs() < 1e-6
+                        && (pad.copper_side.unwrap_or(fp.side) == Side::Front) == (a.mask == 1)
+                })
+            };
+            let Some(first) = land(pair.0, u) else {
+                continue;
+            };
+            if land(pair.0, w).is_none() || land(pair.1, mid).is_none() {
+                continue;
+            }
+            let direction = match (land(pair.1, mid + span), land(pair.1, mid - span)) {
+                (Some(_), None) => 1.,
+                (None, Some(_)) => -1.,
+                _ => continue,
+            };
+            let outward = (v - axes((fp.x, fp.y)).1).signum();
+            let (width, height) = axes(first.world_size());
+            if height <= width || width >= span * 0.5 {
+                continue;
+            }
+            // With room behind the row the two links can fan out in
+            // opposite directions. Do not prescribe vias in that case.
+            let rear = v - outward * (height * 0.5 + grid.gap + rules.width * 0.5);
+            if !grid.solid[grid.at(axes((mid, rear)))] {
+                continue;
+            }
+            let drop = |x, depth| {
+                let p = grid.at(axes((x, v + outward * depth)));
+                if (axes(grid.xy(p)).1 - v) * outward + 1e-7 < depth {
+                    grid.at(axes((x, axes(grid.xy(p)).1 + outward * grid.pitch)))
+                } else {
+                    p
+                }
+            };
+            let edge = height * 0.5 + grid.gap;
+            let vias = [
+                drop(
+                    mid - direction * (rules.width * 0.5 + rules.diameter * 0.5 + grid.gap),
+                    edge + rules.diameter * 0.5,
+                ),
+                drop(mid + direction * span * 0.75, edge + rules.diameter),
+            ];
+            let axis = |cell| {
+                if vertical {
+                    (cell / grid.nx, cell % grid.nx)
+                } else {
+                    (cell % grid.nx, cell / grid.nx)
+                }
+            };
+            let (start, row) = axis(a.cell);
+            let (end, _) = axis(b.cell);
+            return Some(Self {
+                vias,
+                row,
+                middle: (start + end) / 2,
+                lane: ((rules.width + grid.gap) / grid.pitch).ceil() as usize,
+                span: (span / grid.pitch).floor() as usize,
+                vertical,
+                layer: a.mask.trailing_zeros() as usize,
+            });
+        }
+        None
+    }
+}
+
 #[derive(Default, Clone)]
 struct Path {
     task: usize,
@@ -680,6 +793,7 @@ impl Net {
 }
 
 fn requests(grid: &Grid, board: &Board, rules: &Rules) -> Vec<Net> {
+    let pairs = differential_pairs(board);
     let mut groups = BTreeMap::<u32, Vec<Pin>>::new();
     let all = (1 << grid.layers.len()) - 1;
     for fp in &board.footprints {
@@ -786,6 +900,7 @@ fn requests(grid: &Grid, board: &Board, rules: &Rules) -> Vec<Net> {
                     net,
                     start,
                     goal: Goal::Plane,
+                    crossover: None,
                 });
             }
         } else {
@@ -817,6 +932,9 @@ fn requests(grid: &Grid, board: &Board, rules: &Rules) -> Vec<Net> {
                     net,
                     start: pins[prev[next]],
                     goal: Goal::Pin(pins[next]),
+                    crossover: pairs.iter().find(|p| p.0 == net).and_then(|&pair| {
+                        Crossover::for_pair(board, grid, rules, pair, pins[prev[next]], pins[next])
+                    }),
                 });
                 u = next;
             }
@@ -888,12 +1006,19 @@ impl<'a> Solver<'a> {
         let grid = self.grid.for_net(net.id);
         let mut paths = Vec::new();
         for &index in &net.routable {
-            let task = &net.tasks[index];
-            if let Some(mut path) = self
-                .search
-                .route(grid, self.board, self.rules, task, mode, reverse)
-            {
+            let mut task = net.tasks[index];
+            let mut attempt = |job: &Job| {
+                self.search
+                    .route(grid, self.board, self.rules, job, mode, reverse)
+            };
+            let path = attempt(&task).or_else(|| {
+                task.crossover.take()?;
+                attempt(&task)
+            });
+            if let Some(mut path) = path {
                 path.task = index;
+                // Within one net only drill separation matters. The base
+                // stencil already enforces it, regardless of net class.
                 self.search.reserve(&self.grid, &path, true);
                 paths.push(path);
             }
@@ -1136,6 +1261,7 @@ impl<'a> Solver<'a> {
                     net: net.id,
                     start: a,
                     goal: Goal::Pin(b),
+                    crossover: None,
                 });
                 added += 1;
             }

@@ -24,6 +24,7 @@ pub fn differential_pairs(board: &Board) -> Vec<(u32, u32)> {
             ("TXP", "TXN"),
             ("RXP", "RXN"),
             ("D+", "D-"),
+            ("d+", "d-"),
             ("USB+", "USB-"),
         ] {
             if let Some(prefix) = name.strip_suffix(pos)

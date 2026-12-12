@@ -111,6 +111,9 @@ fn polygon_boxes(board: &Board, pitch: f64) -> std::collections::BTreeMap<(usize
             .parse::<f64>()
             .ok()?
             * 0.5;
+        if !half.is_finite() || half < 0. {
+            return None;
+        }
         let mut r = Rect {
             x0: -hx,
             y0: -hy,
@@ -122,6 +125,9 @@ fn polygon_boxes(board: &Board, pitch: f64) -> std::collections::BTreeMap<(usize
         for xy in lists(pts, "xy") {
             let x = text(xy.get(1)?)?.parse::<f64>().ok()?;
             let y = text(xy.get(2)?)?.parse::<f64>().ok()?;
+            if !x.is_finite() || !y.is_finite() {
+                return None;
+            }
             r.x0 = r.x0.min(x - half);
             r.x1 = r.x1.max(x + half);
             r.y0 = r.y0.min(y - half);
@@ -144,12 +150,22 @@ fn polygon_boxes(board: &Board, pitch: f64) -> std::collections::BTreeMap<(usize
             .pads
             .iter()
             .any(|p| p.size_x.max(p.size_y) < pitch && p.polygon_half_size != [0., 0.])
-            || lists(nodes, "pad").count() != fp.pads.len()
         {
             continue;
         }
-        for (pi, (p, raw)) in fp.pads.iter().zip(lists(nodes, "pad")).enumerate() {
+        // Match Board's copper-only pad indices, not raw stencil apertures.
+        let source = &board.doc.ast().footprints[fi];
+        let lands = lists(nodes, "pad")
+            .zip(&source.pads)
+            .filter_map(|(raw, pad)| {
+                (pad.drill.is_some()
+                    || pad.layers.is_empty()
+                    || pad.layers.iter().any(|l| l.ends_with(".Cu")))
+                .then_some(raw)
+            });
+        for (pi, (p, raw)) in fp.pads.iter().zip(lands).enumerate() {
             if !p.thru_hole
+                && raw.get(1).and_then(text) == Some(p.name.as_str())
                 && p.size_x.max(p.size_y) < pitch
                 && raw.get(3).and_then(text) == Some("custom")
                 && let Some(rect) = bounds(raw, p.size_x * 0.5, p.size_y * 0.5)
