@@ -42,6 +42,9 @@ enum Cmd {
         knobs: Option<PathBuf>,
         #[arg(long)]
         init_knobs: Option<PathBuf>,
+        /// Sample saved adjacent pour coverage under named pairs (JSON).
+        #[arg(long)]
+        reference_net: Option<String>,
         /// Optional root .kicad_sch for hierarchical cluster inference (defaults to sibling .kicad_sch)
         #[arg(long)]
         sch: Option<PathBuf>,
@@ -207,6 +210,7 @@ enum Cmd {
 
 #[derive(Serialize)]
 struct InspectOutput {
+    reference: Option<pcbmaxxin_core::metrics::ReferenceCoverage>,
     outline_mm: [f64; 4],
     copper_layers: Vec<String>,
     gpu_available: bool,
@@ -268,6 +272,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             board: board_path,
             knobs: knobs_path,
             init_knobs,
+            reference_net,
             sch,
             render,
         } => {
@@ -304,6 +309,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
 
             let out = InspectOutput {
+                reference: reference_net.as_deref().and_then(|name| pcbmaxxin_core::metrics::reference_coverage(&board, name)),
                 outline_mm: [
                     board.outline.x0,
                     board.outline.y0,

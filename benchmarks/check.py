@@ -54,7 +54,25 @@ def drc(board, baseline=None):
             'new_errors': added}, errors
 
 
-def quality(binary, board, timeout):
+def reference_coverage(binary, board, net, timeout):
+    # Never rely on stale saved fills from the routed input. Only KiCad
+    # may rewrite the scratch copy; keep the measured export byte-exact.
+    with tempfile.TemporaryDirectory(prefix='ocean-reference-') as tmp:
+        snapshot = Path(tmp)/board.name
+        for suffix in ('.kicad_pcb', '.kicad_pro', '.kicad_dru'):
+            src = board.with_suffix(suffix)
+            if src.is_file():
+                shutil.copyfile(src, snapshot.with_suffix(suffix))
+        subprocess.run(['kicad-cli', 'pcb', 'drc', '--refill-zones', '--save-board',
+                        '--format', 'json', '-o', Path(tmp)/'fill.json', snapshot],
+                       check=True, stdout=subprocess.DEVNULL, timeout=timeout)
+        with (Path(tmp)/'inspect.json').open('w') as stream:
+            subprocess.run([binary.resolve(), '--json', 'inspect', snapshot, '--reference-net', net],
+                           check=True, stdout=stream, timeout=timeout)
+        return read_report(Path(tmp)/'inspect.json')['reference']
+
+
+def quality(binary, board, timeout, reference_net=None):
     # Inspect the exported file, not the pre-export routing graph. Keep
     # per-pair numbers so a change in coverage cannot hide in an average.
     raw = subprocess.check_output([binary.resolve(), '--json', 'inspect', board], timeout=timeout)
@@ -72,6 +90,10 @@ def quality(binary, board, timeout):
     lengths = [abs(a-b) for a,b in (pair['trace_mm'] for pair in eligible)]
     copper = sum(sum(pair['trace_mm']) for pair in eligible)
     parallel = sum(sum(pair['parallel_mm']) for pair in eligible)
+    reference = None
+    if reference_net and eligible:
+        reference = reference_coverage(binary, board, reference_net, timeout)
+        inspection['reference'] = reference
     board.with_suffix('.quality.json').write_text(json.dumps(inspection, indent=2)+'\n')
     return {
         'layers': len(inspection['copper_layers']), 'footprints': metrics['footprint_count'],
@@ -81,6 +103,7 @@ def quality(binary, board, timeout):
         'worst_mismatch_mm': round(max(lengths), 4) if lengths else None,
         'parallel_pct': round(100*parallel/copper, 2) if copper else None,
         'pair_vias': sum(sum(pair['vias']) for pair in eligible),
+        'reference': reference,
     }
 
 
@@ -172,10 +195,11 @@ def run(args, name):
             final, _ = drc(repaired, baseline)
             result['repaired'] = dict(final, seconds=round(time.monotonic() - start, 2),
                                       sha256=hashlib.sha256(repaired.read_bytes()).hexdigest())
-    if args.quality or args.pair_gap is not None:
+    if args.quality or args.pair_gap is not None or args.reference_net:
         for stage_name in ('original', 'ocean', 'repaired', 'freeroute'):
             if stage_name in result:
-                result[stage_name]['quality'] = quality(args.binary, folder/(stage_name+'.kicad_pcb'), args.timeout)
+                result[stage_name]['quality'] = quality(args.binary, folder/(stage_name+'.kicad_pcb'),
+                                                        args.timeout, args.reference_net)
     print(json.dumps(result, sort_keys=True), flush=True)
     (folder/'results.json').write_text(json.dumps(result, indent=2, sort_keys=True)+'\n')
     return failed_check(result)
@@ -247,6 +271,7 @@ if __name__ == '__main__':
     p.add_argument('--escape-shift-mm', type=float, help='Opt into a separate placement experiment')
     p.add_argument('--repair-planes', action='store_true')
     p.add_argument('--quality', action='store_true', help='Measure route geometry and named pair candidates')
+    p.add_argument('--reference-net', help='Refill scratch copies to estimate adjacent reference copper on pairs')
     p.add_argument('--pair-gap', type=float, help='Refine complementary nets at this edge gap in mm; implies --quality')
     p.add_argument('--auto-feedback', action='store_true',
                    help='Reuse initial negotiation across KiCad feedback passes; time includes repair.')

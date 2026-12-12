@@ -112,6 +112,89 @@ impl PairMetrics {
     }
 }
 
+/// Adjacent saved pour copper under named pair segments, sampled every
+/// 0.1 mm. This is a geometric proxy, not a continuity or impedance test.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReferenceCoverage {
+    pub reference_net: String,
+    pub sampled_mm: f64,
+    pub backed_mm: f64,
+    pub longest_unbacked_run_mm: f64,
+}
+
+pub fn reference_coverage(board: &Board, reference: &str) -> Option<ReferenceCoverage> {
+    const PITCH: f64 = 0.1;
+    let pair_ids: HashSet<_> = differential_pairs(board)
+        .into_iter()
+        .flat_map(|(a, b)| [a, b])
+        .collect();
+    if pair_ids.is_empty() {
+        return None;
+    }
+    let layers = &board.copper_layers;
+    let origin = (board.outline.x0, board.outline.y0);
+    let nx = ((board.outline.width() / PITCH).ceil() as usize).checked_add(1)?;
+    let ny = ((board.outline.height() / PITCH).ceil() as usize).checked_add(1)?;
+    let area = nx.checked_mul(ny)?;
+    let volume = area.checked_mul(layers.len())?;
+    if volume > 32_000_000 {
+        return None;
+    }
+    let mut filled = vec![false; volume];
+    let mut found = false;
+    for (name, polygon) in board.saved_fills() {
+        if name == reference
+            && let Some(l) = layers.iter().position(|l| l.name == polygon.layer)
+        {
+            polygon.rasterize(origin, PITCH, nx, &mut filled[l * area..(l + 1) * area]);
+            found = true;
+        }
+    }
+    if !found {
+        return None;
+    }
+    let mut result = ReferenceCoverage {
+        reference_net: reference.to_owned(),
+        sampled_mm: 0.,
+        backed_mm: 0.,
+        longest_unbacked_run_mm: 0.,
+    };
+    for s in board
+        .segments
+        .iter()
+        .filter(|s| pair_ids.contains(&s.net_id))
+    {
+        let l = layers.iter().position(|l| l.name == s.layer)?;
+        let (dx, dy) = (s.x1 - s.x0, s.y1 - s.y0);
+        let length = dx.hypot(dy);
+        let samples = (length / PITCH).ceil() as usize;
+        if samples == 0 {
+            continue;
+        }
+        let step = length / samples as f64;
+        let mut unbacked: f64 = 0.;
+        for k in 0..samples {
+            let t = (k as f64 + 0.5) / samples as f64;
+            let x = ((s.x0 + t * dx - origin.0) / PITCH).round() as isize;
+            let y = ((s.y0 + t * dy - origin.1) / PITCH).round() as isize;
+            let backed = (x as usize) < nx
+                && (y as usize) < ny
+                && [l.wrapping_sub(1), l + 1]
+                    .iter()
+                    .any(|&i| i < layers.len() && filled[i * area + y as usize * nx + x as usize]);
+            result.sampled_mm += step;
+            if backed {
+                result.backed_mm += step;
+                unbacked = 0.;
+            } else {
+                unbacked += step;
+                result.longest_unbacked_run_mm = result.longest_unbacked_run_mm.max(unbacked);
+            }
+        }
+    }
+    (result.sampled_mm > 0.).then_some(result)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LayoutMetrics {
     pub footprint_count: usize,
