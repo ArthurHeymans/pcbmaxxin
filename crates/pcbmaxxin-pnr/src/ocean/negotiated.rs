@@ -583,7 +583,25 @@ struct Solver<'a> {
     stamp: Vec<bool>,
 }
 
-impl Solver<'_> {
+// Local to a single fixed-placement solve. Never reuse resource indices
+// across a change to the board, rules or grid.
+struct Seed {
+    routes: Vec<NetRoute>,
+    history: Vec<u16>,
+}
+
+impl<'a> Solver<'a> {
+    fn new(board: &'a Board, rules: &'a Rules) -> Option<Self> {
+        let grid = Grid::new(board, rules)?;
+        Some(Self {
+            search: Search::new(&grid),
+            stamp: vec![false; grid.cells.len()],
+            grid,
+            board,
+            rules,
+        })
+    }
+
     fn propose(&mut self, net: &Net, mode: Mode, reverse: bool) -> NetRoute {
         let mut paths = Vec::new();
         for &index in &net.routable {
@@ -707,8 +725,21 @@ impl Solver<'_> {
         added
     }
 
-    fn negotiate(&mut self, nets: &mut [Net], rounds: usize, feedback: &PlaneFeedback) {
-        let mut saved = self.compete(nets, rounds, Phase::Initial);
+    fn negotiate(
+        &mut self,
+        nets: &mut [Net],
+        rounds: usize,
+        feedback: &PlaneFeedback,
+        seed: Option<&Seed>,
+    ) {
+        let mut saved = if let Some(seed) = seed {
+            for (cell, &history) in self.grid.cells.iter_mut().zip(&seed.history) {
+                cell.history = history;
+            }
+            seed.routes.clone()
+        } else {
+            self.compete(nets, rounds, Phase::Initial)
+        };
         if !feedback.pairs.is_empty() {
             self.restart(nets, &saved);
             if self.add_bridges(nets, feedback) > 0 {
@@ -964,12 +995,17 @@ pub struct PlaneFeedback {
 
 impl PlaneFeedback {
     pub fn add_report(&mut self, text: &str) -> Result<(), crate::PnrError> {
+        self.observe(&crate::drc::parse_report(text)?);
+        Ok(())
+    }
+
+    fn observe(&mut self, report: &crate::drc::Checked) {
         use crate::drc::Endpoint::{Contact, Zone};
-        let report = crate::drc::parse_report(text)?;
         self.reports += 1;
-        for (name, opens) in report.open_items {
+        self.unlocated.clear();
+        for (name, opens) in &report.open_items {
             for pair in opens {
-                match pair {
+                match *pair {
                     [Contact(x, y), Contact(u, v)] => {
                         self.pairs
                             .entry(name.clone())
@@ -983,8 +1019,81 @@ impl PlaneFeedback {
                 }
             }
         }
-        Ok(())
     }
+}
+
+/// Start from one negotiated topology, then add supply trunks suggested
+/// by each verified refill. Keep the last accepted solution if a later
+/// pass cannot improve it. Compare only after thermal repair, since
+/// rerouted tracks can change which spokes need restoration.
+pub fn route_automatic(
+    board: &mut Board,
+    rules: &Rules,
+    rounds: usize,
+    project: &std::path::Path,
+    knobs: &Knobs,
+) -> Result<OceanSummary, Box<dyn std::error::Error>> {
+    use super::planes::repair_checked;
+    let start = Instant::now();
+    let rounds = rounds.clamp(1, 1000);
+    let seed = {
+        let mut initial =
+            Solver::new(board, rules).ok_or("unsupported layer stack or grid too large")?;
+        let mut nets = requests(&initial.grid, board, rules);
+        let routes = initial.compete(&mut nets, rounds, Phase::Initial);
+        let history = initial.grid.cells.iter().map(|c| c.history).collect();
+        Seed { routes, history }
+    };
+    let mut routing_ms = start.elapsed().as_secs_f64() * 1000.;
+    let mut feedback = PlaneFeedback::default();
+    let mut best: Option<(Board, OceanSummary, crate::drc::Checked)> = None;
+    for pass in 0..3 {
+        let mut trial = board.clone();
+        let Some(summary) = solve(&mut trial, rules, rounds, &feedback, Some(&seed)) else {
+            break;
+        };
+        routing_ms += summary.total_ms;
+        let state = repair_checked(&mut trial, project, knobs)?;
+        let opens = state.checked.report.unconnected_count;
+        eprintln!(
+            "[cycle] pass {pass}: {opens} opens, {:.0} ms routing so far",
+            routing_ms
+        );
+        if best
+            .as_ref()
+            .is_some_and(|(_, _, last)| !state.checked.improves(last))
+        {
+            eprintln!("[cycle] rejected non-improving refill");
+            break;
+        }
+        let retry = pass < 2
+            && opens != 0
+            && trial.pours.keys().any(|id| {
+                trial
+                    .net_name_by_id
+                    .get(id)
+                    .is_some_and(|name| state.checked.open_items.contains_key(name))
+            });
+        if retry {
+            feedback.observe(&state.checked);
+            // An island-only report has no contact coordinates to try
+            // first, so use the accepted polygons on the first pass too.
+            if pass == 1 || feedback.pairs.is_empty() {
+                feedback.locate_fills(&trial, rules, &state.fills);
+            }
+        }
+        best = Some((trial, summary, state.checked));
+        if !retry || feedback.pairs.is_empty() {
+            break;
+        }
+    }
+    let (output, mut summary, _) = best.ok_or("no legal routing candidate")?;
+    summary.power_vias = output.vias.len() - summary.signal_vias;
+    summary.total_segments = output.segments.len();
+    summary.stage2_ms = routing_ms;
+    summary.total_ms = start.elapsed().as_secs_f64() * 1000.;
+    *board = output;
+    Ok(summary)
 }
 
 pub fn route(board: &mut Board, rules: &Rules, rounds: usize) -> Option<OceanSummary> {
@@ -997,17 +1106,20 @@ pub fn route_with_feedback(
     rounds: usize,
     feedback: &PlaneFeedback,
 ) -> Option<OceanSummary> {
+    solve(board, rules, rounds, feedback, None)
+}
+
+fn solve(
+    board: &mut Board,
+    rules: &Rules,
+    rounds: usize,
+    feedback: &PlaneFeedback,
+    seed: Option<&Seed>,
+) -> Option<OceanSummary> {
     let start = Instant::now();
-    let grid = Grid::new(board, rules)?;
-    let mut nets = requests(&grid, board, rules);
-    let mut solver = Solver {
-        search: Search::new(&grid),
-        stamp: vec![false; grid.cells.len()],
-        grid,
-        board,
-        rules,
-    };
-    solver.negotiate(&mut nets, rounds.clamp(1, 1000), feedback);
+    let mut solver = Solver::new(board, rules)?;
+    let mut nets = requests(&solver.grid, board, rules);
+    solver.negotiate(&mut nets, rounds.clamp(1, 1000), feedback, seed);
     solver.straighten(&mut nets);
     // Each path stamps its own clearance once. Anything above one is a
     // contested wire or drill. Fail closed instead of exporting a short.

@@ -74,6 +74,8 @@ def run(args, name):
     result = {'board': name, 'kicad': subprocess.check_output(['kicad-cli', 'version'], text=True).strip(),
               'original': original_report, 'solver': args.solver, 'escape_shift_mm': args.escape_shift_mm,
               'upgraded': args.upgrade_copy, 'rounds': args.rounds}
+    if args.auto_feedback:
+        result['auto_feedback'] = True
     if args.plane_snapshot:
         result['snapshot_sha256'] = hashlib.sha256(args.plane_snapshot.read_bytes()).hexdigest()
     if args.plane_feedback:
@@ -90,6 +92,8 @@ def run(args, name):
             u, iters = (16, 360) if name == 'bl616cl-devboard' else (8, 300)
             cmd += ['--pitch', '0.25', '--universes', str(u), '--shove-iters', str(iters),
                     '--solver', args.solver, '--rounds', str(args.rounds)]
+            if args.auto_feedback:
+                cmd.append('--auto-feedback')
             if args.escape_shift_mm is not None:
                 cmd += ['--escape-shift-mm', str(args.escape_shift_mm)]
             for path in args.plane_feedback:
@@ -193,6 +197,8 @@ if __name__ == '__main__':
     p.add_argument('--upgrade-copy', action='store_true', help='Normalize legacy inputs with KiCad on the staged copy')
     p.add_argument('--escape-shift-mm', type=float, help='Opt into a separate placement experiment')
     p.add_argument('--repair-planes', action='store_true')
+    p.add_argument('--auto-feedback', action='store_true',
+                   help='Reuse initial negotiation across KiCad feedback passes; time includes repair.')
     p.add_argument('--feedback-cycle', action='store_true',
                    help='Start cold and run up to two feedback passes with KiCad refill checks.')
     p.add_argument('--plane-snapshot', type=Path, help='Saved refill for zone-to-zone feedback')
@@ -200,6 +206,11 @@ if __name__ == '__main__':
                    help='KiCad JSON for a previous run at the same placement. Repeat for more reports.')
     p.add_argument('--timeout', type=int, default=1200)
     args = p.parse_args()
+    if args.auto_feedback:
+        if (args.feedback_cycle or args.plane_feedback or args.repair_planes or args.engines != 'ocean'
+                or args.escape_shift_mm is not None or args.solver == 'classic'):
+            p.error('automatic feedback runs negotiated routing and repair together at fixed placement')
+        args.solver = 'negotiated'
     if args.plane_snapshot and not args.plane_feedback:
         p.error('--plane-snapshot requires --plane-feedback')
     if args.feedback_cycle:

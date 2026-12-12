@@ -320,6 +320,15 @@ impl Fronts {
 // pieces of that net. No copper geometry is imported into the new route.
 impl super::PlaneFeedback {
     pub fn locate_islands(&mut self, snapshot: &Board, rules: &Rules) {
+        self.locate_fills(snapshot, rules, &snapshot.saved_fills());
+    }
+
+    pub(super) fn locate_fills(
+        &mut self,
+        snapshot: &Board,
+        rules: &Rules,
+        fills: &[(String, Pour)],
+    ) {
         if self.unlocated.is_empty() {
             return;
         }
@@ -328,7 +337,6 @@ impl super::PlaneFeedback {
         let Some(grid) = Grid::new(snapshot, &fine) else {
             return;
         };
-        let fills = snapshot.saved_fills();
         for name in &self.unlocated {
             let Some((&net, _)) = snapshot.net_name_by_id.iter().find(|(_, n)| *n == name) else {
                 continue;
@@ -336,7 +344,7 @@ impl super::PlaneFeedback {
             if !fills.iter().any(|(n, _)| n == name) {
                 continue;
             }
-            let copper = Copper::new(&grid, snapshot, net, &fills);
+            let copper = Copper::new(&grid, snapshot, net, fills);
             let fronts = copper.label(&grid, net);
             let vias: Vec<_> = snapshot
                 .vias

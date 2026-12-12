@@ -38,7 +38,15 @@ KiCad checks each batch after a refill. Failed batches are split and retried. A 
 
 ## Feedback from an earlier placement-identical run
 
-For congested boards, try `--rounds 400`. After round 160 the router revisits its best topology with stronger congestion penalties. To run the entire feedback cycle starting with just the pinned input:
+For congested boards, try `--rounds 400`. After round 160 the router revisits its best topology with stronger congestion penalties. To start from the pinned input and reuse the initial negotiation across KiCad checks:
+
+```sh
+python3 benchmarks/check.py --rounds 400 --auto-feedback ulx3s
+```
+
+This mode keeps one topology and its congestion history in memory. It runs up to two additional negotiations based on KiCad's remaining plane opens. Each candidate gets a separate refill and repair. If a candidate does not improve the prior verified result, Ocean keeps the earlier board. `ocean.seconds` includes these internal checks and repairs, but not the final independent benchmark DRC. In `ocean.log`, `s2` counts time spent routing across all attempts. Do not combine `--auto-feedback` with `--repair-planes` or external reports.
+
+To keep a separate project and DRC report for each attempt, run the slower process-per-pass version instead:
 
 ```sh
 python3 benchmarks/check.py --rounds 400 --feedback-cycle ulx3s

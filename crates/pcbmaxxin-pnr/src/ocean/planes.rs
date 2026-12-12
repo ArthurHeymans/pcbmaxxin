@@ -5,7 +5,7 @@ use super::negotiated::{
     islands::{Bridge, stitch},
 };
 use super::{Board, Circuit, Knobs, OctiChain, StaticObs, TrackSegment, local_micro_astar};
-use crate::drc::refill_copy;
+use crate::drc::{Checked, refill_copy};
 use pcbmaxxin_core::Side;
 use std::path::{Path, PathBuf};
 
@@ -23,6 +23,23 @@ pub fn repair_planes(
     rules_path: &Path,
     knobs: &Knobs,
 ) -> Result<usize, Box<dyn std::error::Error>> {
+    let old_len = board.segments.len();
+    repair_checked(board, rules_path, knobs)?;
+    Ok(board.segments.len() - old_len)
+}
+
+// The scratch document may hold a rejected trial. Keep the report and
+// polygons of the last accepted board together, not just its file name.
+pub(super) struct CheckedPlanes {
+    pub checked: Checked,
+    pub fills: Vec<(String, pcbmaxxin_core::board::Pour)>,
+}
+
+pub(super) fn repair_checked(
+    board: &mut Board,
+    rules_path: &Path,
+    knobs: &Knobs,
+) -> Result<CheckedPlanes, Box<dyn std::error::Error>> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let path = std::env::temp_dir().join(format!(
@@ -39,7 +56,6 @@ pub fn repair_planes(
             std::fs::copy(source, copy.with_extension(ext))?;
         }
     }
-    let mut added = 0;
     board.save(&copy)?;
     let mut before = refill_copy(&copy)?;
     // Keep reports and filled polygons from the same accepted candidate.
@@ -91,7 +107,6 @@ pub fn repair_planes(
                     after.report.unconnected_count,
                     candidate.vias.len() - board.vias.len()
                 );
-                added += candidate.segments.len() - board.segments.len();
                 *board = candidate;
                 before = after;
                 fills = Board::load(&copy)?.saved_fills();
@@ -110,8 +125,7 @@ pub fn repair_planes(
             planar_only = true;
         }
     }
-    added += restore_spokes(board, knobs, &copy, before, fills)?;
-    Ok(added)
+    restore_spokes(board, knobs, &copy, before, fills)
 }
 
 fn planar_bridges(
@@ -243,8 +257,7 @@ fn restore_spokes(
     copy: &Path,
     mut before: crate::drc::Checked,
     mut fills: Vec<(String, pcbmaxxin_core::board::Pour)>,
-) -> Result<usize, Box<dyn std::error::Error>> {
-    let mut added = 0;
+) -> Result<CheckedPlanes, Box<dyn std::error::Error>> {
     // The nearest fill may belong to a narrow projection that disappears
     // when the new arm is refilled. Retry farther into the pour, then try
     // the other clear directions. Each pass starts from the last commit.
@@ -365,7 +378,6 @@ fn restore_spokes(
             if batch.len() != attempted {
                 pending.push(batch);
             } else if after.improves(&before) {
-                added += batch.len();
                 *board = trial;
                 before = after;
                 fills = Board::load(copy)?.saved_fills();
@@ -375,5 +387,8 @@ fn restore_spokes(
             }
         }
     }
-    Ok(added)
+    Ok(CheckedPlanes {
+        checked: before,
+        fills,
+    })
 }
