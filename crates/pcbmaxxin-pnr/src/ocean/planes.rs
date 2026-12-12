@@ -5,9 +5,27 @@ use super::negotiated::{
     islands::{Bridge, stitch},
 };
 use super::{Board, Circuit, Knobs, OctiChain, StaticObs, TrackSegment, local_micro_astar};
-use crate::drc::{Checked, refill_copy};
+use crate::drc::Checked;
 use pcbmaxxin_core::Side;
 use std::path::{Path, PathBuf};
+
+// Thermal descriptions use KiCad's display name, but saved polygons and
+// emitted tracks use the canonical layer name. Never rewrite DRC findings.
+fn refill_copy(copy: &Path, board: &Board) -> Result<Checked, crate::PnrError> {
+    let mut checked = crate::drc::refill_copy(copy)?;
+    for t in &mut checked.thermals {
+        let mut matches = board.doc.ast().layers.iter().filter(|l| {
+            l.user_name.as_deref() == Some(&t.layer) || l.name.as_deref() == Some(&t.layer)
+        });
+        if let Some(name) = matches.next().and_then(|l| l.name.as_ref())
+            && name.ends_with(".Cu")
+            && matches.next().is_none()
+        {
+            t.layer.clone_from(name);
+        }
+    }
+    Ok(checked)
+}
 
 struct Scratch(PathBuf);
 impl Drop for Scratch {
@@ -57,7 +75,7 @@ pub(super) fn repair_checked(
         }
     }
     board.save(&copy)?;
-    let mut before = refill_copy(&copy)?;
+    let mut before = refill_copy(&copy, board)?;
     // Keep reports and filled polygons from the same accepted candidate.
     // A rejected trial may have overwritten the on-disk scratch document.
     let mut fills = Board::load(&copy)?.saved_fills();
@@ -97,7 +115,7 @@ pub(super) fn repair_checked(
                 candidate.append_routes(bridge.tracks.clone(), bridge.vias.clone());
             }
             candidate.save(&copy)?;
-            let after = refill_copy(&copy)?;
+            let after = refill_copy(&copy, &candidate)?;
             if after.improves(&before)
                 && after.report.unconnected_count < before.report.unconnected_count
             {
@@ -216,7 +234,7 @@ fn stitch_isolated_thermal(
                 let mut trial = board.clone();
                 trial.append_routes(vec![track], vec![via]);
                 trial.save(copy)?;
-                let checked = refill_copy(copy)?;
+                let checked = refill_copy(copy, board)?;
                 if checked.improves(&state.checked)
                     && !checked
                         .thermals
@@ -475,7 +493,7 @@ fn restore_spokes(
             let mut trial = board.clone();
             trial.append_routes(batch.clone(), vec![]);
             trial.save(copy)?;
-            let after = refill_copy(copy)?;
+            let after = refill_copy(copy, &trial)?;
             // Remove ineffective arms even when the batch as a whole was
             // rejected. Recheck the smaller batch before publishing it.
             let attempted = batch.len();
