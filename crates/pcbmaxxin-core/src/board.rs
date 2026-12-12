@@ -1137,6 +1137,19 @@ fn custom_pad_bounds(root: Option<&Node>) -> HashMap<(usize, usize), [f64; 2]> {
             {
                 result.insert((fi,pi), [w/2. + dx.abs(), h/2. + dy.abs()]);
             }
+            // Custom QFN lands often extend a rectangular anchor with a
+            // circular toe. Include the stroke and the off-center radius.
+            for circle in children(pad, "primitives").flat_map(|p| children(p, "gr_circle")) {
+                let point = |key| circle.iter().find(|n| list_head(n) == Some(key)).and_then(node_xy);
+                if let (Some((x,y)), Some((u,v))) = (point("center"), point("end")) {
+                    let stroke = children(circle, "width").next().and_then(|w| w.get(1))
+                        .and_then(atom_str).and_then(|s| s.parse::<f64>().ok()).unwrap_or_default();
+                    let radius = (x-u).hypot(y-v) + stroke * 0.5;
+                    let size = result.entry((fi, pi)).or_insert([0.0_f64; 2]);
+                    size[0] = size[0].max(x.abs()+radius);
+                    size[1] = size[1].max(y.abs()+radius);
+                }
+            }
             for polygon in children(pad, "primitives").flat_map(|p| children(p, "gr_poly")) {
                 let half = children(polygon, "width").next().and_then(|w| w.get(1))
                     .and_then(atom_str).and_then(|s| s.parse::<f64>().ok()).unwrap_or_default() * 0.5;
