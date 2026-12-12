@@ -34,13 +34,26 @@ enum SearchOrder {
 
 // Bound the exception list so Rules remains copyable without allocation. Projects
 // outside this subset retain the maximum clearance for every interaction.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 struct ClearanceClasses {
     normal: f64,
     exceptions: [(u32, f64); 32],
 }
 
+impl std::fmt::Debug for ClearanceClasses {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_map()
+            .entry(&"default", &self.normal)
+            .entries(self.assigned())
+            .finish()
+    }
+}
+
 impl ClearanceClasses {
+    fn assigned(&self) -> impl Iterator<Item = (u32, f64)> + '_ {
+        self.exceptions.iter().copied().filter(|&(id, _)| id != 0)
+    }
+
     fn resolve(
         board: &Board,
         settings: &serde_json::Value,

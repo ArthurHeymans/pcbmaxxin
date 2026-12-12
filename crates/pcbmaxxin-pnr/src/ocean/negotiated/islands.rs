@@ -137,7 +137,7 @@ impl Copper {
         copper
     }
 
-    // Only islands with a pad or via require service. The flood may pass
+    // Start at known contacts. The flood may pass
     // through filled polygons but only through plated holes between layers.
     fn label(&self, grid: &Grid, net: u32) -> Fronts {
         let mut fronts = Fronts {
@@ -194,7 +194,14 @@ struct Fronts {
 impl Fronts {
     // Propagate all boundaries together. Each collision of settled fronts
     // gives a possible bridge. Keep the cheapest crossing per island pair.
-    fn connect(mut self, grid: &mut Grid, copper: &Copper, net: u32, rules: &Rules) -> Vec<Bridge> {
+    fn connect(
+        mut self,
+        grid: &mut Grid,
+        copper: &Copper,
+        net: u32,
+        rules: &Rules,
+        reach_mm: f64,
+    ) -> Vec<Bridge> {
         if self.count < 2 {
             return Vec::new();
         }
@@ -207,7 +214,7 @@ impl Fronts {
             cost[id] = 0;
             heap.push(Reverse((0u32, id)));
         }
-        let limit = (300. / grid.pitch) as u32;
+        let limit = (10. * reach_mm / grid.pitch) as u32;
         while let Some(Reverse((d, id))) = heap.pop() {
             if d != cost[id] {
                 continue;
@@ -393,10 +400,10 @@ pub(in crate::ocean) fn stitch(
                 .find(|n| board.net_name_by_id.get(n) == Some(name))
         })
         .collect();
-    if nets.is_empty() || board.copper_layers.iter().any(|l| l.kind == "power") {
+    if nets.is_empty() {
         return vec![];
     }
-    let Some(mut grid) = Grid::new(board, rules) else {
+    let Some(mut grid) = Grid::refill(board, rules) else {
         return vec![];
     };
     for s in &board.segments {
@@ -410,11 +417,18 @@ pub(in crate::ocean) fn stitch(
     let mut bridges = Vec::new();
     for net in nets {
         let copper = Copper::new(&grid, board, net, fills);
-        bridges.extend(
-            copper
-                .label(&grid, net)
-                .connect(&mut grid, &copper, net, rules),
-        );
+        let split_pour = opens[&board.net_name_by_id[&net]]
+            .iter()
+            .any(|pair| matches!(pair, [Endpoint::Zone, Endpoint::Zone]));
+        // Two separate pours can be farther apart than local fanouts.
+        // Both fronts pay for detours and layer changes before they meet.
+        bridges.extend(copper.label(&grid, net).connect(
+            &mut grid,
+            &copper,
+            net,
+            rules,
+            if split_pour { 80. } else { 30. },
+        ));
     }
     bridges
 }

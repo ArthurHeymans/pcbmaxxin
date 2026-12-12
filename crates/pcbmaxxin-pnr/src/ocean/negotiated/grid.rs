@@ -190,28 +190,26 @@ impl Grid {
             return Some(wide);
         };
         let mut gaps: Vec<_> = classes
-            .exceptions
-            .iter()
-            .filter_map(|&(id, gap)| (id != 0 && gap < rules.clearance).then_some(gap))
+            .assigned()
+            .filter_map(|(_, gap)| (gap < rules.clearance).then_some(gap))
             .collect();
         gaps.sort_by(f64::total_cmp);
         gaps.dedup();
         // Bound total cell count. If a level does not fit, round its nets
         // up to the strictest bank, never down to the default.
         gaps.truncate(16_000_000 / wide.holes - 2);
-        let mut grid = Self::build(board, rules, Some(classes.normal))?;
+        let mut grid = Self::build(board, rules, Some(classes.normal), wide.layers.clone())?;
         for gap in gaps {
-            grid.wider.push(Self::build(board, rules, Some(gap))?);
+            grid.wider
+                .push(Self::build(board, rules, Some(gap), wide.layers.clone())?);
         }
         grid.wider.push(wide);
-        for &(id, gap) in &classes.exceptions {
-            if id != 0 {
-                grid.wider
-                    .iter_mut()
-                    .find(|g| g.gap >= gap)?
-                    .members
-                    .push(id);
-            }
+        for (id, gap) in classes.assigned() {
+            grid.wider
+                .iter_mut()
+                .find(|g| g.gap >= gap)?
+                .members
+                .push(id);
         }
         Some(grid)
     }
@@ -233,11 +231,7 @@ impl Grid {
     }
 
     pub fn new(board: &Board, rules: &Rules) -> Option<Self> {
-        Self::build(board, rules, None)
-    }
-
-    fn build(board: &Board, rules: &Rules, gap: Option<f64>) -> Option<Self> {
-        let layers: Vec<_> = board
+        let layers = board
             .copper_layers
             .iter()
             // Outer copper is needed for component access even if the
@@ -245,6 +239,25 @@ impl Grid {
             .filter(|l| l.kind != "power" || matches!(l.name.as_str(), "F.Cu" | "B.Cu"))
             .map(|l| l.name.clone())
             .collect();
+        Self::build(board, rules, None, layers)
+    }
+
+    pub fn refill(board: &Board, rules: &Rules) -> Option<Self> {
+        // Flood existing fills across *all* layers. Mark dedicated inner
+        // planes unavailable for new wire, not absent from connectivity.
+        let layers = board.copper_layers.iter().map(|l| l.name.clone()).collect();
+        let mut grid = Self::build(board, rules, None, layers)?;
+        for (i, layer) in board.copper_layers.iter().enumerate() {
+            if layer.kind == "power" && i > 0 && i + 1 < grid.layers.len() {
+                for cell in &mut grid.cells[i * grid.area..(i + 1) * grid.area] {
+                    cell.block(0);
+                }
+            }
+        }
+        Some(grid)
+    }
+
+    fn build(board: &Board, rules: &Rules, gap: Option<f64>, layers: Vec<String>) -> Option<Self> {
         if !(2..=8).contains(&layers.len()) || layers.first()? != "F.Cu" || layers.last()? != "B.Cu"
         {
             return None;
@@ -354,9 +367,8 @@ impl Grid {
                     .filter(|&g| {
                         pad.net_id != 0
                             && !rules.classes.as_ref().is_some_and(|c| {
-                                c.exceptions
-                                    .iter()
-                                    .any(|&(id, clearance)| id == pad.net_id && clearance > g)
+                                c.assigned()
+                                    .any(|(id, clearance)| id == pad.net_id && clearance > g)
                             })
                     })
                     .unwrap_or(clr);
