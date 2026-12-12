@@ -167,6 +167,9 @@ enum Cmd {
         /// placement. Repeat for more reports. Adds up to 220 negotiation rounds.
         #[arg(long)]
         plane_feedback: Vec<PathBuf>,
+        /// Saved KiCad refill for locating zone-to-zone opens in the report.
+        #[arg(long, requires = "plane_feedback")]
+        plane_snapshot: Option<PathBuf>,
         /// Permit small unlocked resistors and capacitors to move out of
         /// blocked IC escape channels by this many mm (0 < d <= 1).
         #[arg(long)]
@@ -658,6 +661,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             solver,
             rounds,
             plane_feedback,
+            plane_snapshot,
             escape_shift_mm,
             drc,
             render,
@@ -695,6 +699,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     feedback.add_report(&std::fs::read_to_string(report)?)?;
                 }
                 let rules=Rules::for_project(&board,&knobs,&board_path,pitch,knobs_path.is_some())?;
+                if let Some(snapshot) = plane_snapshot {
+                    feedback.locate_islands(&Board::load(&snapshot)?, &rules);
+                }
                 eprintln!("[ocean] negotiated {rules:?}");
                 if let Some(distance) = escape_shift_mm {
                     pcbmaxxin_pnr::ocean::negotiated::shift_passives(&mut board, &rules, &knobs, distance)?;

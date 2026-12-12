@@ -315,6 +315,60 @@ impl Fronts {
     }
 }
 
+// A zone-to-zone DRC entry gives the same outline corner twice. Use a
+// saved refill to locate the closest pair of via barrels on different
+// pieces of that net. No copper geometry is imported into the new route.
+impl super::PlaneFeedback {
+    pub fn locate_islands(&mut self, snapshot: &Board, rules: &Rules) {
+        if self.unlocated.is_empty() {
+            return;
+        }
+        let mut fine = *rules;
+        fine.pitch = 0.05;
+        let Some(grid) = Grid::new(snapshot, &fine) else {
+            return;
+        };
+        let fills = snapshot.saved_fills();
+        for name in &self.unlocated {
+            let Some((&net, _)) = snapshot.net_name_by_id.iter().find(|(_, n)| *n == name) else {
+                continue;
+            };
+            if !fills.iter().any(|(n, _)| n == name) {
+                continue;
+            }
+            let copper = Copper::new(&grid, snapshot, net, &fills);
+            let fronts = copper.label(&grid, net);
+            let vias: Vec<_> = snapshot
+                .vias
+                .iter()
+                .filter(|v| v.net_id == net)
+                .map(|v| {
+                    let point = (v.x, v.y);
+                    (point, fronts.region[grid.at(point)])
+                })
+                .collect();
+            let mut best = None;
+            let mut distance = f64::INFINITY;
+            for (i, &(a, region)) in vias.iter().enumerate() {
+                for &(b, other) in &vias[i + 1..] {
+                    if region == other {
+                        continue;
+                    }
+                    let d = (a.0 - b.0).hypot(a.1 - b.1);
+                    if d < distance {
+                        best = Some([a, b]);
+                        distance = d;
+                    }
+                }
+            }
+            if let Some(pair) = best {
+                eprintln!("[feedback] isolated vias on {name}: {pair:?}");
+                self.pairs.entry(name.clone()).or_default().push(pair);
+            }
+        }
+    }
+}
+
 pub(in crate::ocean) fn stitch(
     board: &Board,
     rules: &Rules,

@@ -20,14 +20,18 @@ def stage(name, src, dest):
     shutil.copyfile(src, dest)
 
 
+def read_report(path):
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError) as error:
+        raise RuntimeError(f'Cannot read report {path}') from error
+
+
 def drc(board, baseline=None):
     report = board.with_suffix('.json')
     subprocess.run(['kicad-cli', 'pcb', 'drc', '--format', 'json', '--severity-all',
                     '--refill-zones', '-o', report, board], check=True, stdout=subprocess.DEVNULL)
-    try:
-        data = json.loads(report.read_text())
-    except (OSError, ValueError) as error:
-        raise RuntimeError(f'Cannot read KiCad report {report}') from error
+    data = read_report(report)
     violations = collections.Counter(v['type'] for v in data['violations'])
     # UUIDs can change on export and can repeat across footprints. Do not
     # cancel a new error against a fixed error elsewhere on the board.
@@ -70,6 +74,8 @@ def run(args, name):
     result = {'board': name, 'kicad': subprocess.check_output(['kicad-cli', 'version'], text=True).strip(),
               'original': original_report, 'solver': args.solver, 'escape_shift_mm': args.escape_shift_mm,
               'upgraded': args.upgrade_copy, 'rounds': args.rounds}
+    if args.plane_snapshot:
+        result['snapshot_sha256'] = hashlib.sha256(args.plane_snapshot.read_bytes()).hexdigest()
     if args.plane_feedback:
         result['feedback_sha256'] = [hashlib.sha256(path.read_bytes()).hexdigest()
                                      for path in args.plane_feedback]
@@ -88,6 +94,8 @@ def run(args, name):
                 cmd += ['--escape-shift-mm', str(args.escape_shift_mm)]
             for path in args.plane_feedback:
                 cmd += ['--plane-feedback', str(path.resolve())]
+            if args.plane_snapshot:
+                cmd += ['--plane-snapshot', str(args.plane_snapshot.resolve())]
         elif engine == 'freeroute':
             cmd += ['--passes', '12']
         else:
@@ -124,6 +132,51 @@ def run(args, name):
     return False
 
 
+def feedback_cycle(args, name):
+    """Cold route, contact survey, then branch refinement. Never reuse old reports."""
+    started = time.monotonic()
+    root = args.output.resolve() / name
+    root.mkdir(parents=True, exist_ok=False)
+    reports = []
+    snapshot = None
+    attempts = []
+    for phase in ('cold', 'survey', 'refine'):
+        trial = argparse.Namespace(**vars(args))
+        trial.output = root / phase
+        trial.plane_feedback = reports.copy()
+        trial.plane_snapshot = snapshot
+        failed = run(trial, name)
+        folder = trial.output / name
+        result = read_report(folder/'results.json')
+        stage = 'repaired' if 'repaired' in result else 'ocean'
+        final = result[stage]
+        attempts.append({'phase': phase, 'stage': stage, 'router_seconds': result['ocean']['seconds'],
+                         'unconnected': final['unconnected'], 'new_errors': final['new_errors']})
+        if not final['unconnected']:
+            break
+        report = folder / (stage + '.json')
+        reports.append(report)
+        if phase == 'survey':
+            # Zone positions are outline corners, not contacts. Save a
+            # filled copy so the router can locate vias on distinct islands.
+            # Only the unmodified benchmark report determines the score.
+            opens = read_report(report)['unconnected_items']
+            if any(sum(i['description'].startswith('Zone ') for i in v['items']) == 2 for v in opens):
+                snapshot = folder / 'contacts.kicad_pcb'
+                for ext in ('.kicad_pcb', '.kicad_pro', '.kicad_dru'):
+                    source = folder / (stage + ext)
+                    if source.exists():
+                        shutil.copyfile(source, snapshot.with_suffix(ext))
+                contacts = snapshot.with_suffix('.json')
+                subprocess.run(['kicad-cli', 'pcb', 'drc', '--refill-zones', '--save-board',
+                                '--format', 'json', '-o', contacts, snapshot],
+                               check=True, stdout=subprocess.DEVNULL, timeout=args.timeout)
+    summary = {'attempts': attempts, 'total_seconds': round(time.monotonic() - started, 2)}
+    (root/'cycle.json').write_text(json.dumps(summary, indent=2)+'\n')
+    print(json.dumps(summary), flush=True)
+    return failed
+
+
 if __name__ == '__main__':
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('names', nargs='+', choices=[Path(f).stem for f in PINS if f.endswith('.kicad_pcb')])
@@ -136,18 +189,29 @@ if __name__ == '__main__':
     p.add_argument('--upgrade-copy', action='store_true', help='Normalize legacy inputs with KiCad on the staged copy')
     p.add_argument('--escape-shift-mm', type=float, help='Opt into a separate placement experiment')
     p.add_argument('--repair-planes', action='store_true')
+    p.add_argument('--feedback-cycle', action='store_true',
+                   help='Start cold and run up to two feedback passes with KiCad refill checks.')
+    p.add_argument('--plane-snapshot', type=Path, help='Saved refill for zone-to-zone feedback')
     p.add_argument('--plane-feedback', type=Path, action='append', default=[],
                    help='KiCad JSON for a previous run at the same placement. Repeat for more reports.')
     p.add_argument('--timeout', type=int, default=1200)
     args = p.parse_args()
+    if args.plane_snapshot and not args.plane_feedback:
+        p.error('--plane-snapshot requires --plane-feedback')
+    if args.feedback_cycle:
+        if args.plane_feedback or args.engines != 'ocean' or args.escape_shift_mm is not None or args.solver == 'classic':
+            p.error('feedback cycles require fixed placement and start without previous reports')
+        args.solver = 'negotiated'
+        args.repair_planes = True
     if args.plane_feedback and (len(args.names) != 1 or args.engines != 'ocean' or args.escape_shift_mm is not None):
         p.error('plane feedback requires one fixed-placement Ocean benchmark')
     args.output = args.output or Path(tempfile.mkdtemp(prefix='ocean-'))
     print(args.output, flush=True)
     failures = []
+    check_board = feedback_cycle if args.feedback_cycle else run
     for name in args.names:
         try:
-            if run(args, name):
+            if check_board(args, name):
                 failures.append(name)
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
             print(f'{name}: {error}', flush=True)

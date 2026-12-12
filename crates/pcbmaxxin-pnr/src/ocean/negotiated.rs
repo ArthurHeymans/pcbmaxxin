@@ -654,7 +654,19 @@ impl Solver<'_> {
             }
             let pin_count = net.tasks.len();
             let mut seen = HashSet::new();
+            let mut earlier: Vec<[Point; 2]> = Vec::new();
             for &[src, dst] in pairs {
+                // KiCad may report a neighboring track end at the same
+                // contact after a refill. Don't request two trunks because
+                // an endpoint moved within the diameter of a single land.
+                let same = |p: Point, q: Point| (p.0 - q.0).hypot(p.1 - q.1) <= self.rules.diameter;
+                if earlier
+                    .iter()
+                    .any(|&[a, b]| (same(a, src) && same(b, dst)) || (same(a, dst) && same(b, src)))
+                {
+                    continue;
+                }
+                earlier.push([src, dst]);
                 let nearest = |(x, y): Point| {
                     let distance =
                         |job: &Job| (job.start.center.0 - x).hypot(job.start.center.1 - y);
@@ -666,7 +678,7 @@ impl Solver<'_> {
                 };
                 let mut a = nearest(src);
                 let mut b = nearest(dst);
-                if a.cell == b.cell {
+                if a.cell == b.cell && feedback.reports > 1 {
                     let origin = |point| {
                         let xy = self.grid.at(point);
                         net.route
@@ -705,7 +717,13 @@ impl Solver<'_> {
                 for c in &mut self.grid.cells {
                     c.history /= 100;
                 }
-                saved = self.compete(nets, rounds.min(220), Phase::Feedback);
+                // Try unambiguous contacts first. A follow-up report lets
+                // us spend a larger budget on the harder branch matches.
+                saved = if feedback.reports == 1 {
+                    self.compete(nets, rounds.min(100), Phase::Survey)
+                } else {
+                    self.compete(nets, rounds.min(220), Phase::Feedback)
+                };
             }
         }
         self.legalize_best(nets, &saved);
@@ -739,6 +757,7 @@ impl Solver<'_> {
             let (price, increment) = match phase {
                 Phase::Initial if round < RESTART => ((6 + round as u32 * 3).min(100), 12),
                 Phase::Initial => ((60 + (round - RESTART) as u32 * 3).min(400), 30),
+                Phase::Survey => ((180 + round as u32 * 3).min(400), 30),
                 Phase::Feedback => ((250 + round as u32 * 3).min(500), 30),
             };
             for &idx in &order {
@@ -930,6 +949,7 @@ impl Solver<'_> {
 
 enum Phase {
     Initial,
+    Survey,
     Feedback,
 }
 
@@ -937,19 +957,29 @@ enum Phase {
 /// connection between existing terminals, never change the netlist.
 #[derive(Default)]
 pub struct PlaneFeedback {
+    reports: usize,
+    unlocated: std::collections::BTreeSet<String>,
     pairs: BTreeMap<String, Vec<[Point; 2]>>,
 }
 
 impl PlaneFeedback {
     pub fn add_report(&mut self, text: &str) -> Result<(), crate::PnrError> {
-        use crate::drc::Endpoint::Contact;
-        for (name, opens) in crate::drc::parse_report(text)?.open_items {
+        use crate::drc::Endpoint::{Contact, Zone};
+        let report = crate::drc::parse_report(text)?;
+        self.reports += 1;
+        for (name, opens) in report.open_items {
             for pair in opens {
-                if let [Contact(x, y), Contact(u, v)] = pair {
-                    self.pairs
-                        .entry(name.clone())
-                        .or_default()
-                        .push([(x, y), (u, v)]);
+                match pair {
+                    [Contact(x, y), Contact(u, v)] => {
+                        self.pairs
+                            .entry(name.clone())
+                            .or_default()
+                            .push([(x, y), (u, v)]);
+                    }
+                    [Zone, Zone] => {
+                        self.unlocated.insert(name.clone());
+                    }
+                    _ => {}
                 }
             }
         }

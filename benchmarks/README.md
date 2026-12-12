@@ -38,7 +38,15 @@ KiCad checks each batch after a refill. Failed batches are split and retried. A 
 
 ## Feedback from an earlier placement-identical run
 
-For congested boards, try `--rounds 400`. After round 160 the router revisits its best topology with stronger congestion penalties. If a refill still shows split planes, give the next run the previous KiCad **DRC JSON**, not `results.json`. Each report supplies connection hints, not an exemption from the original benchmark. A zone corner is not an electrical endpoint, so only pairs of contact locations produce hints.
+For congested boards, try `--rounds 400`. After round 160 the router revisits its best topology with stronger congestion penalties. To run the entire feedback cycle starting with just the pinned input:
+
+```sh
+python3 benchmarks/check.py --rounds 400 --feedback-cycle ulx3s
+```
+
+This selects negotiated routing and plane repair. `cold/` starts without hints. If opens remain, `survey/` requests explicit links between distinct nearby supply pins. `refine/` uses both earlier reports and follows track positions back to routed branches when nearest-pad matching was ambiguous. If KiCad reports a zone on both ends, the harness saves a refilled scratch copy, `contacts.kicad_pcb`. The router looks for the closest vias on distinct filled components of that net. The scratch copy never supplies the score. To replay this case, pass `--plane-snapshot contacts.kicad_pcb` alongside both `--plane-feedback` reports. Different KiCad refills may identify different contacts for the same split plane. Archive the reports and their order when reproducing a run. Each attempt starts from the original placement. The cycle stops when connectivity closes or after three attempts. See `<board>/cycle.json` for total time and the per-attempt counts. The last attempt determines the exit status, including all new findings. No errors are waived or selectively rerun.
+
+To replay manually, give the next run the previous KiCad **DRC JSON**, not `results.json`. A zone corner is not an electrical endpoint, so only pairs of contact locations produce hints.
 
 ```sh
 python3 benchmarks/check.py --rounds 400 --repair-planes --output /tmp/first ulx3s
@@ -46,4 +54,4 @@ python3 benchmarks/check.py --rounds 400 --repair-planes --output /tmp/second \
   --plane-feedback /tmp/first/ulx3s/repaired.json ulx3s
 ```
 
-`--plane-feedback` can be repeated for reports from different runs of the same board. The router matches the reported contacts to plane fanouts, requests explicit tracks between those pins and negotiates again for up to 220 additional rounds. Feedback is opt-in. The timing for this run excludes producing the earlier reports. Keep cold and feedback-assisted results separate. The check still fails on any unmatched error, even if it involves only existing pads and solder mask artwork.
+`--plane-feedback` can be repeated for reports from different runs of the same board. The router matches the reported contacts to plane fanouts, requests explicit tracks between those pins and negotiates again for up to 100 additional rounds with one report, or 220 with multiple reports. Feedback is opt-in. The timing for this run excludes producing the earlier reports. Keep cold and feedback-assisted results separate. The check still fails on any unmatched error, even if it involves only existing pads and solder mask artwork.
