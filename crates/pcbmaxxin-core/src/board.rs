@@ -446,12 +446,25 @@ impl Board {
         }
         // PcbGraphic exposes start/end but not the midpoint of a KiCad arc.
         if let Some(Node::List { items, .. }) = doc.cst().nodes.first() {
-            for arc in children(items, "gr_arc") {
+            // Board-edge connectors can supply part of the actual outline
+            // as footprint-local lines and arcs, e.g. a recessed USB port.
+            let local = footprints.iter().zip(children(items, "footprint")).flat_map(|(fp, nodes)| {
+                children(nodes, "fp_line").chain(children(nodes, "fp_arc"))
+                    .map(move |line| (Some(fp), line))
+            });
+            let global = children(items, "gr_arc").map(|arc| (None, arc));
+            for (part, arc) in global.chain(local) {
                 let layer = children(arc, "layer").next().and_then(|n| n.get(1)).and_then(atom_str);
                 if layer != Some("Edge.Cuts") {
                     continue;
                 }
-                let point = |key| arc.iter().find(|c| list_head(c) == Some(key)).and_then(node_xy);
+                let point = |key| {
+                    let (x, y) = arc.iter().find(|c| list_head(c) == Some(key)).and_then(node_xy)?;
+                    Some(part.map_or((x, y), |fp| {
+                        let (s, c) = fp.rot_deg.to_radians().sin_cos();
+                        (fp.x + x*c + y*s, fp.y - x*s + y*c)
+                    }))
+                };
                 if let (Some(a), Some(b)) = (point("start"), point("end")) {
                     if let Some(m) = point("mid") {
                         append_edge_arc(&mut edge_cuts, a, m, b);
