@@ -47,7 +47,9 @@ impl Grid {
         let layers: Vec<_> = board
             .copper_layers
             .iter()
-            .filter(|l| l.kind != "power")
+            // Outer copper is needed for component access even if the
+            // KiCad layer type is power. Keep dedicated inner planes out.
+            .filter(|l| l.kind != "power" || matches!(l.name.as_str(), "F.Cu" | "B.Cu"))
             .map(|l| l.name.clone())
             .collect();
         if !(2..=8).contains(&layers.len()) || layers.first()? != "F.Cu" || layers.last()? != "B.Cu"

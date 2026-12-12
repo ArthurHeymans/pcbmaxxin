@@ -492,32 +492,70 @@ impl Board {
     pub fn copper_graphics(&self) -> Vec<(String, Artwork)> {
         let Some(Node::List {items, ..}) = self.doc.cst().nodes.first() else { return vec![]; };
         let mut result = Vec::new();
-        for (fp, nodes) in self.footprints.iter().zip(children(items, "footprint")) {
-            let (sin,cos) = fp.rot_deg.to_radians().sin_cos();
-            for poly in children(nodes, "fp_poly").chain(children(nodes, "fp_line")) {
+        // Copper labels are obstacles too. KiCad's stroke font is
+        // proportional; use a conservative rotated box, not text outlines.
+        for g in &self.doc.ast().graphics {
+            let (Some(layer), Some(text), Some([x,y]), Some([h,w])) =
+                (&g.layer, &g.text, g.at, g.font_size) else { continue };
+            if !layer.ends_with(".Cu") || g.token != "gr_text" { continue; }
+            let stroke = g.font_thickness.unwrap_or_default();
+            let a = 0.7 * w * text.chars().count() as f64 + stroke;
+            let b = 0.7 * h + stroke;
+            let (s,c) = g.angle.unwrap_or_default().to_radians().sin_cos();
+            let (dx,dy) = (a*c.abs()+b*s.abs(), a*s.abs()+b*c.abs());
+            result.push((layer.clone(), Artwork::Copper(Rect { x0:x-dx, y0:y-dy, x1:x+dx, y1:y+dy })));
+        }
+        // Board artwork is already in world space. Footprint artwork
+        // must follow the current placement, including the back face.
+        let local = self.footprints.iter().zip(children(items, "footprint"))
+            .map(|(fp, nodes)| (fp.x, fp.y, fp.rot_deg, nodes));
+        for (ox, oy, angle, nodes) in local.chain(std::iter::once((0., 0., 0., items.as_slice()))) {
+            let (sin, cos) = angle.to_radians().sin_cos();
+            let world = |(u,v): (f64,f64)| (ox + u*cos + v*sin, oy - u*sin + v*cos);
+            for poly in ["fp_poly", "fp_rect", "fp_line", "fp_arc", "fp_circle", "gr_poly", "gr_rect", "gr_line", "gr_arc", "gr_circle"]
+                .into_iter().flat_map(|key| children(nodes, key)) {
                 let Some(layer) = children(poly, "layer").next().and_then(|n| n.get(1)).and_then(atom_str) else { continue; };
                 if !layer.ends_with(".Cu") && !layer.ends_with(".Mask") {continue;}
                 let half = children(poly, "stroke").flat_map(|s| children(s,"width"))
                     .chain(children(poly,"width")).next().and_then(|w| w.get(1))
                     .and_then(atom_str).and_then(|s| s.parse::<f64>().ok()).unwrap_or_default()*0.5;
                 if let Some(side)=layer.strip_suffix(".Mask") {
-                    let point=|key| poly.iter().find(|c|list_head(c)==Some(key)).and_then(node_xy)
-                        .map(|(u,v)| (fp.x+u*cos+v*sin,fp.y-u*sin+v*cos));
-                    if let (Some(start),Some(end))=(point("start"),point("end")) {
-                        result.push((format!("{side}.Cu"),Artwork::Aperture{start,end,radius:half}));
+                    let point = |key| poly.iter().find(|c| list_head(c) == Some(key)).and_then(node_xy).map(world);
+                    let mut aperture = |start, end, radius| {
+                        result.push((format!("{side}.Cu"), Artwork::Aperture { start, end, radius }));
+                    };
+                    if let (Some(center), Some(end)) = (point("center"), point("end")) {
+                        // Reserve the entire disk, including the interior of a stroked ring.
+                        aperture(center, center, half + (end.0-center.0).hypot(end.1-center.1));
+                        continue;
                     }
+                    if !matches!(poly.first().and_then(atom_str), Some("fp_rect" | "gr_rect"))
+                        && let (Some(start), Some(end)) = (point("start"), point("end")) {
+                        if let Some(mid) = point("mid") {
+                            let mut chords = Vec::new();
+                            append_edge_arc(&mut chords, start, mid, end);
+                            for (x,y,u,v) in chords { aperture((x,y), (u,v), half + 0.001); }
+                        } else {
+                            aperture(start, end, half);
+                        }
+                        continue;
+                    }
+                } else if matches!(poly.first().and_then(atom_str), Some("fp_circle" | "gr_circle" | "fp_arc" | "gr_arc")) {
                     continue;
                 }
                 let mut bounds=Rect{x0:f64::INFINITY, y0:f64::INFINITY, x1:f64::NEG_INFINITY, y1:f64::NEG_INFINITY};
                 let points=children(poly,"pts").flatten().chain(poly.iter().filter(|n| matches!(list_head(n),Some("start" | "end"))));
                 for (u,v) in points.filter_map(node_xy) {
-                    let (x,y)=(fp.x+u*cos+v*sin,fp.y-u*sin+v*cos);
+                    let (x,y) = world((u,v));
                     bounds.x0=bounds.x0.min(x-half);
                     bounds.x1=bounds.x1.max(x+half);
                     bounds.y0=bounds.y0.min(y-half);
                     bounds.y1=bounds.y1.max(y+half);
                 }
-                if bounds.x0.is_finite() {result.push((layer.to_owned(), Artwork::Copper(bounds)));}
+                if bounds.x0.is_finite() {
+                    // Conservatively keep copper outside polygonal mask windows.
+                    result.push((layer.replace(".Mask", ".Cu"), Artwork::Copper(bounds)));
+                }
             }
         }
         result
@@ -1096,6 +1134,15 @@ fn custom_pad_bounds(root: Option<&Node>) -> HashMap<(usize, usize), [f64; 2]> {
     let Some(Node::List {items, ..}) = root else { return result; };
     for (fi, fp) in children(items, "footprint").enumerate() {
         for (pi, pad) in children(fp, "pad").enumerate() {
+            // An eccentric through-hole pad has its anchor at the drill,
+            // not the center of the copper. Keep the drill as the terminal
+            // and bound both sides of the shifted land in pad coordinates.
+            if let Some((dx, dy)) = children(pad, "drill").flatten()
+                .find(|n| list_head(n) == Some("offset")).and_then(node_xy)
+                && let Some((w,h)) = pad.iter().find(|n| list_head(n) == Some("size")).and_then(node_xy)
+            {
+                result.insert((fi,pi), [w/2. + dx.abs(), h/2. + dy.abs()]);
+            }
             for polygon in children(pad, "primitives").flat_map(|p| children(p, "gr_poly")) {
                 let half = children(polygon, "width").next().and_then(|w| w.get(1))
                     .and_then(atom_str).and_then(|s| s.parse::<f64>().ok()).unwrap_or_default() * 0.5;

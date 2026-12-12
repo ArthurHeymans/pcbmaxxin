@@ -115,7 +115,10 @@ impl Rules {
                 .max(min("min_track_width", default_min))
                 .max(min("min_connection", 0.));
             drill = drill.max(min_drill);
-            diameter = diameter.max(min_dia).max(drill + 2. * min_ring);
+            // A disabled annular-width check is not permission to emit
+            // a via with no copper ring after raising the drill floor.
+            let ring = if min_ring > 0. { min_ring } else { 0.1 };
+            diameter = diameter.max(min_dia).max(drill + 2. * ring);
         }
         if !(0.01..=5.).contains(&width)
             || !(0.01..=5.).contains(&drill)
@@ -125,12 +128,23 @@ impl Rules {
             || !requested_pitch.is_finite()
             || width < min("min_track_width", 0.)
             || drill < min_drill
+            || diameter <= drill
             || diameter < min_dia
             || diameter + 1e-8 < drill + 2. * min_ring
         {
             return Err("invalid routing dimensions or dimensions below fabrication limits".into());
         }
-        let clearance = k.clearance_mm.max(min("min_clearance", default_min));
+        // The current grid has one symmetric clearance halo. The default
+        // class alone is unsafe when e.g. Ethernet requires more space.
+        let clearance = json["net_settings"]["classes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|class| class["clearance"].as_f64())
+            .fold(
+                k.clearance_mm.max(min("min_clearance", default_min)),
+                f64::max,
+            );
         let dense = board.footprints.iter().any(|f| {
             f.pads
                 .iter()
@@ -142,9 +156,21 @@ impl Rules {
         });
         // Sample at least five positions across a drill land. Dense ball
         // arrays need the 0.1 mm lattice to keep 0.8 mm channels centered.
+        // When a stricter class sets the shared clearance, sample the
+        // narrower escape channels more finely. Never enlarge the grid
+        // past the existing memory budget just to improve resolution.
+        let fine = diameter / 6.;
+        let cells = ((board.outline.width() / fine).ceil() + 1.)
+            * ((board.outline.height() / fine).ceil() + 1.)
+            * board.copper_layers.len() as f64;
+        let samples = if clearance > k.clearance_mm && cells <= 16_000_000. {
+            6.
+        } else {
+            5.
+        };
         let pitch = requested_pitch
             .min(if dense { 0.1 } else { 0.095 })
-            .min(diameter / 5.)
+            .min(diameter / samples)
             .max(0.025);
         let close = 0.5 * (diameter - drill) + 1e-7 < clearance;
         Ok(Self {
