@@ -12,7 +12,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 def pins(filename):
-    return {name: digest for digest, name in (s.split() for s in (HERE/filename).read_text().splitlines())}
+    return {name: digest for digest, name in (s.split(maxsplit=1) for s in (HERE/filename).read_text().splitlines())}
 
 
 DEMOS = pins('demos.sha256')

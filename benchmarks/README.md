@@ -26,7 +26,7 @@ python3 benchmarks/check.py --upgrade-copy --rounds 8 --solver negotiated hackrf
 
 ## Cross-board checks and pair geometry
 
-`demos.sha256` pins ten board/project pairs from the [KiCad 10.0.8 demos](https://gitlab.com/kicad/code/kicad/-/tree/10.0.8/demos). Use the installed `demos` directory or an unpacked release with the same hashes. The runner reads the projects in place and stages private copies. It rejects mismatched hashes and unpinned project rules. Board designs remain under their respective licenses and are not checked in here.
+`demos.sha256` pins thirteen board/project pairs from the [KiCad 10.0.8 demos](https://gitlab.com/kicad/code/kicad/-/tree/10.0.8/demos). Use the installed `demos` directory or an unpacked release with the same hashes. The runner reads the projects in place and stages private copies. It rejects mismatched hashes and unpinned project rules. Board designs remain under their respective licenses and are not checked in here.
 
 ```sh
 export DEMOS=/path/to/kicad/demos
@@ -44,6 +44,15 @@ python3 benchmarks/compare_pairs.py /tmp/plain /tmp/paired \
 ```
 
 A failing board still produces a report. A successful pair comparison only means the measured geometry didn't regress. It does not override the independent board check. The original development set was the amplifier, hierarchy, USB hub, CM5 carrier, ColdFire kit and One-Air-Max. The programmer, mixer and Feather were withheld until the first evaluation, then used for fixes. Tiny Tapeout was a later independent check. None of these is an unseen holdout for future tuning.
+
+Three additional projects are separate from that ten-board set. `interf_u` exercises KiCad display names for copper layers in thermal reports. The project name `sonde xilinx` includes a space. `video` is a larger stress test. Record a timeout as a failure, not a partial score.
+
+```sh
+python3 benchmarks/check.py --demo-root "$DEMOS" --solver negotiated --pair-gap 0.15 \
+  --repair-planes interf_u 'sonde xilinx'
+python3 benchmarks/check.py --demo-root "$DEMOS" --solver negotiated --pair-gap 0.15 \
+  --repair-planes --timeout 3600 video
+```
 
 `--quality` adds a geometry summary to `results.json` and one `*.quality.json` per output stage. `--pair-gap` enables a same-layer rerouting preference for complementary suffixes and implies `--quality`. The requested pair gap is a preference, clamped to at least the largest project clearance. Compare `ocean.log` with the project settings. The negotiated engine still uses a shared width and via geometry.
 
