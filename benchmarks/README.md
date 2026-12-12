@@ -24,6 +24,33 @@ python3 benchmarks/check.py --upgrade-copy --rounds 8 --solver negotiated hackrf
 
 `ulx3s.kicad_pro` reproduces the previous standalone 5 mil evaluation profile. It is not the upstream project file. The original boards are not equally clean: the reference STM32H7 already has two opens, and USB GbE and ULX3S have pre-existing electrical errors. The test still requires zero opens on the output.
 
+## Cross-board checks and pair geometry
+
+`demos.sha256` pins ten board/project pairs from the [KiCad 10.0.8 demos](https://gitlab.com/kicad/code/kicad/-/tree/10.0.8/demos). Use the installed `demos` directory or an unpacked release with the same hashes. The runner reads the projects in place and stages private copies. It rejects mismatched hashes and unpinned project rules. Board designs remain under their respective licenses and are not checked in here.
+
+```sh
+export DEMOS=/path/to/kicad/demos
+python3 benchmarks/check.py --demo-root "$DEMOS" --solver negotiated --rounds 160 \
+  --repair-planes --pair-gap 0.15 --reference-net GND --output /tmp/paired \
+  ecc83-pp complex_hierarchy pic_programmer StickHub multichannel_mixer \
+  CM5_MINIMA_3 RoyalBlue54L-Feather kit-dev-coldfire-xilinx_5213 One-Air-Max tinytapeout-demo
+
+# Same solver and checks, without pair refinement
+python3 benchmarks/check.py --demo-root "$DEMOS" --solver negotiated --rounds 160 \
+  --repair-planes --quality --reference-net GND --output /tmp/plain \
+  StickHub CM5_MINIMA_3 RoyalBlue54L-Feather One-Air-Max
+python3 benchmarks/compare_pairs.py /tmp/plain /tmp/paired \
+  StickHub CM5_MINIMA_3 RoyalBlue54L-Feather One-Air-Max
+```
+
+A failing board still produces a report. A successful pair comparison only means the measured geometry didn't regress. It does not override the independent board check. The original development set was the amplifier, hierarchy, USB hub, CM5 carrier, ColdFire kit and One-Air-Max. The programmer, mixer and Feather were withheld until the first evaluation, then used for fixes. Tiny Tapeout was a later independent check. None of these is an unseen holdout for future tuning.
+
+`--quality` adds a geometry summary to `results.json` and one `*.quality.json` per output stage. `--pair-gap` enables a same-layer rerouting preference for complementary suffixes and implies `--quality`. The requested gap is a preference, clamped to at least the largest project clearance. Ocean currently uses one shared width and clearance halo. That can block narrow escapes in projects with several net classes. Compare the effective rules in `ocean.log` with the project settings.
+
+- The matcher looks for a common name prefix and complementary `_P`/`_N`, `_DP`/`_DM`, `TXP`/`TXN`, `RXP`/`RXN`, `D+`/`D-` or `USB+`/`USB-` suffixes. These are candidates, not verified electrical assignments. Nets with pours are excluded.
+- Mismatch is the absolute difference in total planar track length, including branches. Parallel percentage counts same-layer parallel overlap with an edge gap up to 0.30 mm, weighted by length across both sides. A split or overlapping neighbor is counted only once per segment. Pairs missing a routed leg or named in KiCad opens are excluded from these aggregates. No tuning meanders are inserted. The shorter leg can grow, but not beyond the previous longer leg.
+- `--reference-net GND` refills another scratch project and samples the pair centerlines against immediately adjacent filled GND polygons on a 0.10 mm grid. This diagnostic covers all candidate copper, including partial routes. The longest unbacked run is per straight segment. A null result means no applicable samples, no matching fill, or a grid above the memory limit. A pour can be isolated. These numbers do not establish return continuity, delay, impedance or signal integrity. Extra quality checks run outside the routing timer.
+
 ## Plane repair
 
 To check a routed board independently:
