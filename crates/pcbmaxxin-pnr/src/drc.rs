@@ -146,7 +146,7 @@ fn check(board_path: &Path, save: bool) -> Result<Checked, PnrError> {
     parse_report(&text)
 }
 
-fn parse_report(text: &str) -> Result<Checked, PnrError> {
+pub(crate) fn parse_report(text: &str) -> Result<Checked, PnrError> {
     let raw: RawDrc =
         serde_json::from_str(text).map_err(|e| PnrError::Drc(format!("invalid DRC json: {e}")))?;
 

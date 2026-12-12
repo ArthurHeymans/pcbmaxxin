@@ -607,7 +607,90 @@ impl Solver<'_> {
         }
     }
 
-    fn negotiate(&mut self, nets: &mut [Net], rounds: usize) {
+    // A KiCad track position is not necessarily a pad center. If both
+    // ends snap to the same pad, follow the routed branches at those
+    // coordinates back to their actual starting terminals instead.
+    fn add_bridges(&self, nets: &mut [Net], feedback: &PlaneFeedback) -> usize {
+        let mut added = 0;
+        for net in nets {
+            let name = &self.board.net_name_by_id[&net.id];
+            let Some(pairs) = feedback.pairs.get(name) else {
+                continue;
+            };
+            if !matches!(net.tasks[0].goal, Goal::Plane) {
+                continue;
+            }
+            let pin_count = net.tasks.len();
+            let mut seen = HashSet::new();
+            for &[src, dst] in pairs {
+                let nearest = |(x, y): Point| {
+                    let distance =
+                        |job: &Job| (job.start.center.0 - x).hypot(job.start.center.1 - y);
+                    net.tasks[..pin_count]
+                        .iter()
+                        .min_by(|a, b| distance(a).total_cmp(&distance(b)))
+                        .unwrap()
+                        .start
+                };
+                let mut a = nearest(src);
+                let mut b = nearest(dst);
+                if a.cell == b.cell {
+                    let origin = |point| {
+                        let xy = self.grid.at(point);
+                        net.route
+                            .paths
+                            .iter()
+                            .find(|path| path.nodes.iter().any(|id| id % self.grid.area == xy))
+                            .map(|path| net.tasks[path.task].start)
+                            .unwrap_or_else(|| nearest(point))
+                    };
+                    a = origin(src);
+                    b = origin(dst);
+                }
+                if a.cell == b.cell || !seen.insert((a.cell.min(b.cell), a.cell.max(b.cell))) {
+                    continue;
+                }
+                eprintln!("[feedback] {name} {:?} -> {:?}", a.center, b.center);
+                net.routable.push(net.tasks.len());
+                net.tasks.push(Job {
+                    net: net.id,
+                    start: a,
+                    goal: Goal::Pin(b),
+                });
+                added += 1;
+            }
+        }
+        added
+    }
+
+    fn negotiate(&mut self, nets: &mut [Net], rounds: usize, feedback: &PlaneFeedback) {
+        let mut saved = self.compete(nets, rounds, Phase::Initial);
+        if !feedback.pairs.is_empty() {
+            self.restart(nets, &saved);
+            if self.add_bridges(nets, feedback) > 0 {
+                // The old conflicts describe a different set of jobs. Keep
+                // a small tie-breaking bias, not a wall around a new goal.
+                for c in &mut self.grid.cells {
+                    c.history /= 100;
+                }
+                saved = self.compete(nets, rounds.min(220), Phase::Feedback);
+            }
+        }
+        self.legalize_best(nets, &saved);
+    }
+
+    fn restart(&mut self, nets: &mut [Net], saved: &[NetRoute]) {
+        self.restore(nets, saved);
+        for net in nets {
+            net.contested = net
+                .route
+                .used()
+                .filter(|&id| self.grid.cells[id].demand > 1)
+                .count();
+        }
+    }
+
+    fn compete(&mut self, nets: &mut [Net], rounds: usize, phase: Phase) -> Vec<NetRoute> {
         let mut order: Vec<usize> = (0..nets.len()).collect();
         let mut best = (usize::MAX, usize::MAX);
         let mut saved = Vec::new();
@@ -617,21 +700,14 @@ impl Solver<'_> {
         // ramping the price above the first phase's ceiling.
         const RESTART: usize = 160;
         for round in 0..rounds {
-            if round == RESTART {
-                self.restore(nets, &saved);
-                for net in nets.iter_mut() {
-                    net.contested = net
-                        .route
-                        .used()
-                        .filter(|&id| self.grid.cells[id].demand > 1)
-                        .count();
-                }
+            if round == RESTART && matches!(phase, Phase::Initial) {
+                self.restart(nets, &saved);
                 order.sort_unstable();
             }
-            let (price, increment) = if round < RESTART {
-                ((6 + round as u32 * 3).min(100), 12)
-            } else {
-                ((60 + (round - RESTART) as u32 * 3).min(400), 30)
+            let (price, increment) = match phase {
+                Phase::Initial if round < RESTART => ((6 + round as u32 * 3).min(100), 12),
+                Phase::Initial => ((60 + (round - RESTART) as u32 * 3).min(400), 30),
+                Phase::Feedback => ((250 + round as u32 * 3).min(500), 30),
             };
             for &idx in &order {
                 let net = &mut nets[idx];
@@ -675,10 +751,14 @@ impl Solver<'_> {
             order.reverse();
             order.sort_by_key(|&i| std::cmp::Reverse(nets[i].contested));
         }
-        if best.0 == 0 {
+        saved
+    }
+
+    fn legalize_best(&mut self, nets: &mut [Net], saved: &[NetRoute]) {
+        if nets.iter().all(|n| n.contested == 0 && n.route.paths.len() == n.tasks.len()) {
             return;
         }
-        self.restore(nets, &saved);
+        self.restore(nets, saved);
         let mut order: Vec<_> = (0..nets.len()).collect();
         let competing = order
             .iter()
@@ -695,7 +775,7 @@ impl Solver<'_> {
             // Compare against a second pass that prioritizes the most contested
             // resources per branch. Never publish the provisional state.
             let first: Vec<_> = nets.iter().map(|n| n.route.clone()).collect();
-            self.restore(nets, &saved);
+            self.restore(nets, saved);
             order.sort_by_cached_key(|&i| {
                 let net = &nets[i];
                 let excess = net
@@ -813,7 +893,45 @@ impl Solver<'_> {
     }
 }
 
+enum Phase {
+    Initial,
+    Feedback,
+}
+
+/// Positional hints from prior refilled KiCad reports. They can add a
+/// connection between existing terminals, never change the netlist.
+#[derive(Default)]
+pub struct PlaneFeedback {
+    pairs: BTreeMap<String, Vec<[Point; 2]>>,
+}
+
+impl PlaneFeedback {
+    pub fn add_report(&mut self, text: &str) -> Result<(), crate::PnrError> {
+        use crate::drc::Endpoint::Contact;
+        for (name, opens) in crate::drc::parse_report(text)?.open_items {
+            for pair in opens {
+                if let [Contact(x, y), Contact(u, v)] = pair {
+                    self.pairs
+                        .entry(name.clone())
+                        .or_default()
+                        .push([(x, y), (u, v)]);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 pub fn route(board: &mut Board, rules: &Rules, rounds: usize) -> Option<OceanSummary> {
+    route_with_feedback(board, rules, rounds, &PlaneFeedback::default())
+}
+
+pub fn route_with_feedback(
+    board: &mut Board,
+    rules: &Rules,
+    rounds: usize,
+    feedback: &PlaneFeedback,
+) -> Option<OceanSummary> {
     let start = Instant::now();
     let grid = Grid::new(board, rules)?;
     let mut nets = requests(&grid, board, rules);
@@ -824,7 +942,7 @@ pub fn route(board: &mut Board, rules: &Rules, rounds: usize) -> Option<OceanSum
         board,
         rules,
     };
-    solver.negotiate(&mut nets, rounds.clamp(1, 1000));
+    solver.negotiate(&mut nets, rounds.clamp(1, 1000), feedback);
     solver.straighten(&mut nets);
     // Each path stamps its own clearance once. Anything above one is a
     // contested wire or drill. Fail closed instead of exporting a short.

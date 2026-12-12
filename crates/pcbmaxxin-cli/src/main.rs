@@ -163,6 +163,10 @@ enum Cmd {
         /// Maximum demand negotiation rounds. Stops early on convergence.
         #[arg(long, default_value_t = 160)]
         rounds: usize,
+        /// Revisit plane opens from a refilled KiCad JSON report for this
+        /// placement. Repeat for more reports. Adds up to 220 negotiation rounds.
+        #[arg(long)]
+        plane_feedback: Vec<PathBuf>,
         /// Permit small unlocked resistors and capacitors to move out of
         /// blocked IC escape channels by this many mm (0 < d <= 1).
         #[arg(long)]
@@ -653,6 +657,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             gpu_wave,
             solver,
             rounds,
+            plane_feedback,
             escape_shift_mm,
             drc,
             render,
@@ -661,6 +666,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let mut knobs = load_knobs(knobs_path.as_ref())?;
             if knobs_path.is_none() {
                 knobs.infer_from_board(&board, &board_path);
+            }
+            if !plane_feedback.is_empty() && (place_seeds > 0 || escape_shift_mm.is_some()) {
+                return Err("--plane-feedback needs the same placement as the reported board".into());
             }
             if place_seeds > 0 {
                 let ps = run_placement(&mut board, &knobs, place_seeds, gpu_available())?;
@@ -681,15 +689,19 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 Solver::Negotiated => true,
             };
             let summary: OceanSummary = if negotiated {
-                use pcbmaxxin_pnr::ocean::negotiated::{Rules,route};
+                use pcbmaxxin_pnr::ocean::negotiated::{PlaneFeedback, Rules, route_with_feedback};
+                let mut feedback = PlaneFeedback::default();
+                for report in &plane_feedback {
+                    feedback.add_report(&std::fs::read_to_string(report)?)?;
+                }
                 let rules=Rules::for_project(&board,&knobs,&board_path,pitch,knobs_path.is_some())?;
                 eprintln!("[ocean] negotiated {rules:?}");
                 if let Some(distance) = escape_shift_mm {
                     pcbmaxxin_pnr::ocean::negotiated::shift_passives(&mut board, &rules, &knobs, distance)?;
                 }
-                match route(&mut board, &rules, rounds) {
+                match route_with_feedback(&mut board, &rules, rounds, &feedback) {
                     Some(summary) => summary,
-                    None if solver == Solver::Auto && escape_shift_mm.is_none() => {
+                    None if solver == Solver::Auto && escape_shift_mm.is_none() && plane_feedback.is_empty() => {
                         eprintln!("[ocean] no negotiated solution available, using classic");
                         negotiated = false;
                         run_ocean_routing(&mut board, &knobs, universes, pitch, shove_iters, gpu_wave)
@@ -697,6 +709,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     None => return Err("unsupported layer stack or grid too large".into()),
                 }
             } else {
+                if !plane_feedback.is_empty() {return Err("--plane-feedback requires negotiated routing".into());}
                 if escape_shift_mm.is_some() {return Err("--escape-shift-mm requires negotiated routing".into());}
                 run_ocean_routing(&mut board, &knobs, universes, pitch, shove_iters, gpu_wave)
             };

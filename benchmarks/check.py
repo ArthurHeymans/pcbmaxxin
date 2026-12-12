@@ -70,6 +70,9 @@ def run(args, name):
     result = {'board': name, 'kicad': subprocess.check_output(['kicad-cli', 'version'], text=True).strip(),
               'original': original_report, 'solver': args.solver, 'escape_shift_mm': args.escape_shift_mm,
               'upgraded': args.upgrade_copy, 'rounds': args.rounds}
+    if args.plane_feedback:
+        result['feedback_sha256'] = [hashlib.sha256(path.read_bytes()).hexdigest()
+                                     for path in args.plane_feedback]
     for engine in args.engines.split(','):
         if engine == 'original':
             continue
@@ -83,6 +86,8 @@ def run(args, name):
                     '--solver', args.solver, '--rounds', str(args.rounds)]
             if args.escape_shift_mm is not None:
                 cmd += ['--escape-shift-mm', str(args.escape_shift_mm)]
+            for path in args.plane_feedback:
+                cmd += ['--plane-feedback', str(path.resolve())]
         elif engine == 'freeroute':
             cmd += ['--passes', '12']
         else:
@@ -131,8 +136,12 @@ if __name__ == '__main__':
     p.add_argument('--upgrade-copy', action='store_true', help='Normalize legacy inputs with KiCad on the staged copy')
     p.add_argument('--escape-shift-mm', type=float, help='Opt into a separate placement experiment')
     p.add_argument('--repair-planes', action='store_true')
+    p.add_argument('--plane-feedback', type=Path, action='append', default=[],
+                   help='KiCad JSON for a previous run at the same placement. Repeat for more reports.')
     p.add_argument('--timeout', type=int, default=1200)
     args = p.parse_args()
+    if args.plane_feedback and (len(args.names) != 1 or args.engines != 'ocean' or args.escape_shift_mm is not None):
+        p.error('plane feedback requires one fixed-placement Ocean benchmark')
     args.output = args.output or Path(tempfile.mkdtemp(prefix='ocean-'))
     print(args.output, flush=True)
     failures = []
