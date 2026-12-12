@@ -804,7 +804,11 @@ impl<'a> Solver<'a> {
                 continue;
             };
             let mut score = self.pair_score([&nets[a], &nets[b]]);
-            for (fixed, moving) in [(a, b), (b, a)] {
+            // A straight grid step costs 10. Try an equal penalty for
+            // leaving the corridor, then weaker and stronger preferences.
+            for (weight, fixed, moving) in
+                [10, 3, 18].into_iter().flat_map(|w| [(w, a, b), (w, b, a)])
+            {
                 for id in nets[fixed]
                     .route
                     .paths
@@ -828,7 +832,14 @@ impl<'a> Solver<'a> {
                 for reverse in [false, true] {
                     let net = &mut nets[moving];
                     net.route.occupy(&mut self.grid, false);
-                    let trial = self.propose(net, Mode::Follow(&field), reverse);
+                    let trial = self.propose(
+                        net,
+                        Mode::Follow {
+                            field: &field,
+                            weight,
+                        },
+                        reverse,
+                    );
                     if trial.paths.len() == net.tasks.len() {
                         let old = std::mem::replace(&mut net.route, trial);
                         let next = self.pair_score([&nets[a], &nets[b]]);

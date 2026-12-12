@@ -23,7 +23,7 @@ pub(super) enum Mode<'a> {
     Legal,
     // Same hard constraints as Legal, plus a cost for leaving the
     // same-layer corridor of a previously routed complementary net.
-    Follow(&'a [u8]),
+    Follow { field: &'a [u8], weight: u8 },
 }
 
 impl Mode<'_> {
@@ -32,7 +32,7 @@ impl Mode<'_> {
             return None;
         }
         match self {
-            Self::Legal | Self::Follow(_) => (cell.demand == 0).then_some(0),
+            Self::Legal | Self::Follow { .. } => (cell.demand == 0).then_some(0),
             Self::Negotiate(price) | Self::Rescue(price) => {
                 Some(cell.history as u32 + price * (cell.demand as u32).min(4))
             }
@@ -277,7 +277,7 @@ impl Search {
                     Goal::Pin(_) => {
                         let via_cost = if reuse {
                             1
-                        } else if matches!(mode, Mode::Follow(_)) {
+                        } else if matches!(mode, Mode::Follow { .. }) {
                             2 * rules.via_steps
                         } else {
                             rules.via_steps
@@ -321,7 +321,9 @@ impl Search {
                     continue;
                 };
                 let separation = match mode {
-                    Mode::Follow(field) => u32::from(field[next]),
+                    Mode::Follow { field, weight } => {
+                        u32::from(field[next]) * u32::from(weight) / 10
+                    }
                     _ => 0,
                 };
                 self.step(id, next, cost + price + separation, estimate(u, v));
