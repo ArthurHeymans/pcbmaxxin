@@ -360,6 +360,7 @@ impl Rules {
 #[derive(Clone, Copy)]
 struct Pin {
     center: Point,
+    terminal_mask: u32,
     cell: usize,
     mask: u32,
 }
@@ -647,9 +648,18 @@ fn requests(grid: &Grid, board: &Board, rules: &Rules) -> Vec<Net> {
                         mask & (1 << l) != 0 && (owner == 0 || owner == pad.net_id)
                     })
             };
+            let mut access = mask;
             if !allowed(cell) {
                 let mut best = f64::INFINITY;
                 let (sin, cos) = pad.rot_deg.to_radians().sin_cos();
+                let distance = |p: Point| {
+                    let (x, y) = (p.0 - center.0, p.1 - center.1);
+                    let dx =
+                        ((cos * x - sin * y).abs() - pad.size_x * 0.5 + pad.corner_radius).max(0.);
+                    let dy =
+                        ((sin * x + cos * y).abs() - pad.size_y * 0.5 + pad.corner_radius).max(0.);
+                    dx.hypot(dy) - pad.corner_radius
+                };
                 let reach =
                     ((pad.size_x.max(pad.size_y) * 0.75 / grid.pitch).ceil() as i32).clamp(3, 80);
                 for i in -reach..=reach {
@@ -661,23 +671,40 @@ fn requests(grid: &Grid, board: &Board, rules: &Rules) -> Vec<Net> {
                         let p = grid.xy(id);
                         let (x, y) = (p.0 - center.0, p.1 - center.1);
                         let d = x.hypot(y);
-                        let dx = ((cos * x - sin * y).abs() - pad.size_x * 0.5 + pad.corner_radius)
-                            .max(0.);
-                        let dy = ((sin * x + cos * y).abs() - pad.size_y * 0.5 + pad.corner_radius)
-                            .max(0.);
-                        if d < best && dx.hypot(dy) <= pad.corner_radius && allowed(id) {
+                        if d < best && distance(p) <= 0. && allowed(id) {
                             best = d;
                             cell = id;
                         }
                     }
                 }
+                // A solder jumper can cover the entire SMD land with fixed
+                // artwork. Enter through an overlapping plated land of the
+                // same pin instead. Never assume equal numbers imply contact.
+                if best.is_infinite()
+                    && !pad.thru_hole
+                    && !pad.name.is_empty()
+                    && let Some(hole) = fp.pads.iter().find(|p| {
+                        p.thru_hole
+                            && p.net_id == pad.net_id
+                            && p.name == pad.name
+                            && distance(fp.pad_world_pos(p)) + 1e-6 < p.corner_radius
+                    })
+                {
+                    cell = grid.at(fp.pad_world_pos(hole));
+                    access = all;
+                }
             }
             let pins = groups.entry(pad.net_id).or_default();
             if !pins
                 .iter()
-                .any(|p| p.center == center && p.mask & mask != 0)
+                .any(|p| p.center == center && p.terminal_mask & mask != 0)
             {
-                pins.push(Pin { center, cell, mask });
+                pins.push(Pin {
+                    center,
+                    terminal_mask: mask,
+                    cell,
+                    mask: access,
+                });
             }
         }
     }
@@ -694,7 +721,7 @@ fn requests(grid: &Grid, board: &Board, rules: &Rules) -> Vec<Net> {
             .is_some_and(|p| p.iter().any(|z| z.layer.starts_with("In")));
         if plane {
             for &start in &pins {
-                if start.mask == all && rules.in_plane(board, net, grid.xy(start.cell)) {
+                if start.terminal_mask == all && rules.in_plane(board, net, grid.xy(start.cell)) {
                     continue;
                 }
                 tasks.push(Job {
@@ -1485,7 +1512,7 @@ fn solve(
         }
         for (i, job) in net.tasks.iter().enumerate() {
             let (dst_xy, dst_layers) = match job.goal {
-                Goal::Pin(other) => (other.center, other.mask),
+                Goal::Pin(other) => (other.center, other.terminal_mask),
                 Goal::Plane => {
                     let Some(end) = net
                         .route
@@ -1513,7 +1540,7 @@ fn solve(
                 net_id: net.id,
                 net_name: String::new(),
                 src_xy: job.start.center,
-                src_layers: job.start.mask,
+                src_layers: job.start.terminal_mask,
                 dst_xy,
                 dst_layers,
                 hpwl: 0.,
