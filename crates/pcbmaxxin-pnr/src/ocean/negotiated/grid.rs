@@ -212,7 +212,9 @@ impl Grid {
                 Artwork::Copper(rect) => (rect, Some(0), clr),
                 // Unowned mask artwork can expose nearby copper. Leave
                 // clearance around it, unlike an opening for a pad.
-                Artwork::Window { bounds, owner } => (bounds, owner, if owner == Some(0) { clr } else { 0. }),
+                Artwork::Window { bounds, owner } => {
+                    (bounds, owner, if owner == Some(0) { clr } else { 0. })
+                }
                 Artwork::Aperture {
                     start: a,
                     end: b,

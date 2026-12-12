@@ -189,8 +189,15 @@ pub enum Artwork {
     Copper(Rect),
     // A footprint can explicitly allow a common mask opening over its
     // jumper lands. The window still excludes drills in that case.
-    Window { bounds: Rect, owner: Option<u32> },
-    Aperture { start: (f64,f64), end: (f64,f64), radius: f64 },
+    Window {
+        bounds: Rect,
+        owner: Option<u32>,
+    },
+    Aperture {
+        start: (f64, f64),
+        end: (f64, f64),
+        radius: f64,
+    },
 }
 
 /// Extracted PCB IR backed by a lossless `kiutils_kicad::PcbDocument`.
@@ -506,68 +513,139 @@ impl Board {
     /// Unnetted artwork in the current placement. A mask graphic opens a
     /// window on the corresponding outer copper layer, not a new terminal.
     pub fn copper_graphics(&self) -> Vec<(String, Artwork)> {
-        let Some(Node::List {items, ..}) = self.doc.cst().nodes.first() else { return vec![]; };
+        let Some(Node::List { items, .. }) = self.doc.cst().nodes.first() else {
+            return vec![];
+        };
         let mut result = Vec::new();
         // Copper labels are obstacles too. KiCad's stroke font is
         // proportional; use a conservative rotated box, not text outlines.
         for g in &self.doc.ast().graphics {
-            let (Some(layer), Some(text), Some([x,y]), Some([h,w])) =
-                (&g.layer, &g.text, g.at, g.font_size) else { continue };
-            if !layer.ends_with(".Cu") || g.token != "gr_text" { continue; }
+            let (Some(layer), Some(text), Some([x, y]), Some([h, w])) =
+                (&g.layer, &g.text, g.at, g.font_size)
+            else {
+                continue;
+            };
+            if !layer.ends_with(".Cu") || g.token != "gr_text" {
+                continue;
+            }
             let stroke = g.font_thickness.unwrap_or_default();
             let a = 0.7 * w * text.chars().count() as f64 + stroke;
             let b = 0.7 * h + stroke;
-            let (s,c) = g.angle.unwrap_or_default().to_radians().sin_cos();
-            let (dx,dy) = (a*c.abs()+b*s.abs(), a*s.abs()+b*c.abs());
-            result.push((layer.clone(), Artwork::Copper(Rect { x0:x-dx, y0:y-dy, x1:x+dx, y1:y+dy })));
+            let (s, c) = g.angle.unwrap_or_default().to_radians().sin_cos();
+            let (dx, dy) = (a * c.abs() + b * s.abs(), a * s.abs() + b * c.abs());
+            result.push((
+                layer.clone(),
+                Artwork::Copper(Rect {
+                    x0: x - dx,
+                    y0: y - dy,
+                    x1: x + dx,
+                    y1: y + dy,
+                }),
+            ));
         }
         // Board artwork is already in world space. Footprint artwork
         // must follow the current placement, including the back face.
-        let local = self.footprints.iter().zip(children(items, "footprint"))
+        let local = self
+            .footprints
+            .iter()
+            .zip(children(items, "footprint"))
             .map(|(fp, nodes)| (Some(fp), nodes));
         for (part, nodes) in local.chain(std::iter::once((None, items.as_slice()))) {
             let (ox, oy, angle) = part.map_or((0., 0., 0.), |fp| (fp.x, fp.y, fp.rot_deg));
             let (sin, cos) = angle.to_radians().sin_cos();
-            let world = |(u,v): (f64,f64)| (ox + u*cos + v*sin, oy - u*sin + v*cos);
-            for poly in ["fp_poly", "fp_rect", "fp_line", "fp_arc", "fp_circle", "gr_poly", "gr_rect", "gr_line", "gr_arc", "gr_circle"]
-                .into_iter().flat_map(|key| children(nodes, key)) {
-                let Some(layer) = children(poly, "layer").next().and_then(|n| n.get(1)).and_then(atom_str) else { continue; };
-                if !layer.ends_with(".Cu") && !layer.ends_with(".Mask") {continue;}
-                let half = children(poly, "stroke").flat_map(|s| children(s,"width"))
-                    .chain(children(poly,"width")).next().and_then(|w| w.get(1))
-                    .and_then(atom_str).and_then(|s| s.parse::<f64>().ok()).unwrap_or_default()*0.5;
-                if let Some(side)=layer.strip_suffix(".Mask") {
-                    let point = |key| poly.iter().find(|c| list_head(c) == Some(key)).and_then(node_xy).map(world);
+            let world = |(u, v): (f64, f64)| (ox + u * cos + v * sin, oy - u * sin + v * cos);
+            for poly in [
+                "fp_poly",
+                "fp_rect",
+                "fp_line",
+                "fp_arc",
+                "fp_circle",
+                "gr_poly",
+                "gr_rect",
+                "gr_line",
+                "gr_arc",
+                "gr_circle",
+            ]
+            .into_iter()
+            .flat_map(|key| children(nodes, key))
+            {
+                let Some(layer) = children(poly, "layer")
+                    .next()
+                    .and_then(|n| n.get(1))
+                    .and_then(atom_str)
+                else {
+                    continue;
+                };
+                if !layer.ends_with(".Cu") && !layer.ends_with(".Mask") {
+                    continue;
+                }
+                let half = children(poly, "stroke")
+                    .flat_map(|s| children(s, "width"))
+                    .chain(children(poly, "width"))
+                    .next()
+                    .and_then(|w| w.get(1))
+                    .and_then(atom_str)
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .unwrap_or_default()
+                    * 0.5;
+                if let Some(side) = layer.strip_suffix(".Mask") {
+                    let point = |key| {
+                        poly.iter()
+                            .find(|c| list_head(c) == Some(key))
+                            .and_then(node_xy)
+                            .map(world)
+                    };
                     let mut aperture = |start, end, radius| {
-                        result.push((format!("{side}.Cu"), Artwork::Aperture { start, end, radius }));
+                        result.push((
+                            format!("{side}.Cu"),
+                            Artwork::Aperture { start, end, radius },
+                        ));
                     };
                     if let (Some(center), Some(end)) = (point("center"), point("end")) {
                         // Reserve the entire disk, including the interior of a stroked ring.
-                        aperture(center, center, half + (end.0-center.0).hypot(end.1-center.1));
+                        aperture(
+                            center,
+                            center,
+                            half + (end.0 - center.0).hypot(end.1 - center.1),
+                        );
                         continue;
                     }
                     if !matches!(poly.first().and_then(atom_str), Some("fp_rect" | "gr_rect"))
-                        && let (Some(start), Some(end)) = (point("start"), point("end")) {
+                        && let (Some(start), Some(end)) = (point("start"), point("end"))
+                    {
                         if let Some(mid) = point("mid") {
                             let mut chords = Vec::new();
                             append_edge_arc(&mut chords, start, mid, end);
-                            for (x,y,u,v) in chords { aperture((x,y), (u,v), half + 0.001); }
+                            for (x, y, u, v) in chords {
+                                aperture((x, y), (u, v), half + 0.001);
+                            }
                         } else {
                             aperture(start, end, half);
                         }
                         continue;
                     }
-                } else if matches!(poly.first().and_then(atom_str), Some("fp_circle" | "gr_circle" | "fp_arc" | "gr_arc")) {
+                } else if matches!(
+                    poly.first().and_then(atom_str),
+                    Some("fp_circle" | "gr_circle" | "fp_arc" | "gr_arc")
+                ) {
                     continue;
                 }
-                let mut bounds=Rect{x0:f64::INFINITY, y0:f64::INFINITY, x1:f64::NEG_INFINITY, y1:f64::NEG_INFINITY};
-                let points=children(poly,"pts").flatten().chain(poly.iter().filter(|n| matches!(list_head(n),Some("start" | "end"))));
-                for (u,v) in points.filter_map(node_xy) {
-                    let (x,y) = world((u,v));
-                    bounds.x0=bounds.x0.min(x-half);
-                    bounds.x1=bounds.x1.max(x+half);
-                    bounds.y0=bounds.y0.min(y-half);
-                    bounds.y1=bounds.y1.max(y+half);
+                let mut bounds = Rect {
+                    x0: f64::INFINITY,
+                    y0: f64::INFINITY,
+                    x1: f64::NEG_INFINITY,
+                    y1: f64::NEG_INFINITY,
+                };
+                let points = children(poly, "pts").flatten().chain(
+                    poly.iter()
+                        .filter(|n| matches!(list_head(n), Some("start" | "end"))),
+                );
+                for (u, v) in points.filter_map(node_xy) {
+                    let (x, y) = world((u, v));
+                    bounds.x0 = bounds.x0.min(x - half);
+                    bounds.x1 = bounds.x1.max(x + half);
+                    bounds.y0 = bounds.y0.min(y - half);
+                    bounds.y1 = bounds.y1.max(y + half);
                 }
                 if bounds.x0.is_finite() {
                     if let Some(side) = layer.strip_suffix(".Mask") {
@@ -575,16 +653,27 @@ impl Board {
                         // from the copper land. Its own trace must be able to
                         // reach the terminal. Board logos have no owner.
                         let (x, y) = bounds.center();
-                        let owner = part.and_then(|fp| fp.pads.iter().find(|pad| {
-                            let (u, v) = fp.pad_world_pos(pad);
-                            let front = pad.copper_side.unwrap_or(fp.side) == Side::Front;
-                            (pad.thru_hole || front == (side == "F")) && (x-u).hypot(y-v) < 1e-5
-                        })).map_or(0, |pad| pad.net_id);
-                        let shared = part.is_some() && children(nodes, "attr").flatten()
-                            .any(|n| atom_str(n) == Some("allow_soldermask_bridges"));
-                        result.push((format!("{side}.Cu"), Artwork::Window {
-                            bounds, owner: (!shared).then_some(owner),
-                        }));
+                        let owner = part
+                            .and_then(|fp| {
+                                fp.pads.iter().find(|pad| {
+                                    let (u, v) = fp.pad_world_pos(pad);
+                                    let front = pad.copper_side.unwrap_or(fp.side) == Side::Front;
+                                    (pad.thru_hole || front == (side == "F"))
+                                        && (x - u).hypot(y - v) < 1e-5
+                                })
+                            })
+                            .map_or(0, |pad| pad.net_id);
+                        let shared = part.is_some()
+                            && children(nodes, "attr")
+                                .flatten()
+                                .any(|n| atom_str(n) == Some("allow_soldermask_bridges"));
+                        result.push((
+                            format!("{side}.Cu"),
+                            Artwork::Window {
+                                bounds,
+                                owner: (!shared).then_some(owner),
+                            },
+                        ));
                     } else {
                         result.push((layer.to_owned(), Artwork::Copper(bounds)));
                     }
@@ -1138,38 +1227,59 @@ fn extract_zone_layers_from_cst(
 
 fn custom_pad_bounds(root: Option<&Node>) -> HashMap<(usize, usize), [f64; 2]> {
     let mut result = HashMap::new();
-    let Some(Node::List {items, ..}) = root else { return result; };
+    let Some(Node::List { items, .. }) = root else {
+        return result;
+    };
     for (fi, fp) in children(items, "footprint").enumerate() {
         for (pi, pad) in children(fp, "pad").enumerate() {
             // An eccentric through-hole pad has its anchor at the drill,
             // not the center of the copper. Keep the drill as the terminal
             // and bound both sides of the shifted land in pad coordinates.
-            if let Some((dx, dy)) = children(pad, "drill").flatten()
-                .find(|n| list_head(n) == Some("offset")).and_then(node_xy)
-                && let Some((w,h)) = pad.iter().find(|n| list_head(n) == Some("size")).and_then(node_xy)
+            if let Some((dx, dy)) = children(pad, "drill")
+                .flatten()
+                .find(|n| list_head(n) == Some("offset"))
+                .and_then(node_xy)
+                && let Some((w, h)) = pad
+                    .iter()
+                    .find(|n| list_head(n) == Some("size"))
+                    .and_then(node_xy)
             {
-                result.insert((fi,pi), [w/2. + dx.abs(), h/2. + dy.abs()]);
+                result.insert((fi, pi), [w / 2. + dx.abs(), h / 2. + dy.abs()]);
             }
             // Custom QFN lands often extend a rectangular anchor with a
             // circular toe. Include the stroke and the off-center radius.
             for circle in children(pad, "primitives").flat_map(|p| children(p, "gr_circle")) {
-                let point = |key| circle.iter().find(|n| list_head(n) == Some(key)).and_then(node_xy);
-                if let (Some((x,y)), Some((u,v))) = (point("center"), point("end")) {
-                    let stroke = children(circle, "width").next().and_then(|w| w.get(1))
-                        .and_then(atom_str).and_then(|s| s.parse::<f64>().ok()).unwrap_or_default();
-                    let radius = (x-u).hypot(y-v) + stroke * 0.5;
+                let point = |key| {
+                    circle
+                        .iter()
+                        .find(|n| list_head(n) == Some(key))
+                        .and_then(node_xy)
+                };
+                if let (Some((x, y)), Some((u, v))) = (point("center"), point("end")) {
+                    let stroke = children(circle, "width")
+                        .next()
+                        .and_then(|w| w.get(1))
+                        .and_then(atom_str)
+                        .and_then(|s| s.parse::<f64>().ok())
+                        .unwrap_or_default();
+                    let radius = (x - u).hypot(y - v) + stroke * 0.5;
                     let size = result.entry((fi, pi)).or_insert([0.0_f64; 2]);
-                    size[0] = size[0].max(x.abs()+radius);
-                    size[1] = size[1].max(y.abs()+radius);
+                    size[0] = size[0].max(x.abs() + radius);
+                    size[1] = size[1].max(y.abs() + radius);
                 }
             }
             for polygon in children(pad, "primitives").flat_map(|p| children(p, "gr_poly")) {
-                let half = children(polygon, "width").next().and_then(|w| w.get(1))
-                    .and_then(atom_str).and_then(|s| s.parse::<f64>().ok()).unwrap_or_default() * 0.5;
+                let half = children(polygon, "width")
+                    .next()
+                    .and_then(|w| w.get(1))
+                    .and_then(atom_str)
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .unwrap_or_default()
+                    * 0.5;
                 let size = result.entry((fi, pi)).or_insert([0.0_f64; 2]);
-                for (x,y) in children(polygon, "pts").flatten().filter_map(node_xy) {
-                    size[0] = size[0].max(x.abs()+half);
-                    size[1] = size[1].max(y.abs()+half);
+                for (x, y) in children(polygon, "pts").flatten().filter_map(node_xy) {
+                    size[0] = size[0].max(x.abs() + half);
+                    size[1] = size[1].max(y.abs() + half);
                 }
             }
         }
