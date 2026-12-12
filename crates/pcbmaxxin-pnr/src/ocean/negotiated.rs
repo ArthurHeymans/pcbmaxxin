@@ -32,12 +32,12 @@ enum SearchOrder {
     EscapeDenseArray,
 }
 
-// Bound the exception list so Rules stays a small, copyable value. Projects
+// Bound the exception list so Rules remains copyable without allocation. Projects
 // outside this subset retain the maximum clearance for every interaction.
 #[derive(Clone, Copy, Debug)]
 struct ClearanceClasses {
     normal: f64,
-    wide: [u32; 32],
+    exceptions: [(u32, f64); 32],
 }
 
 impl ClearanceClasses {
@@ -69,7 +69,8 @@ impl ClearanceClasses {
         if !patterns.is_null() {
             for entry in patterns.as_array()? {
                 let class = classes.iter().find(|c| c["name"] == entry["netclass"])?;
-                if class["clearance"].as_f64().is_some_and(|gap| gap <= normal) {
+                let gap = class["clearance"].as_f64().unwrap_or(maximum);
+                if gap <= normal {
                     continue;
                 }
                 let pattern = entry["pattern"].as_str()?;
@@ -83,24 +84,33 @@ impl ClearanceClasses {
                 {
                     return None;
                 }
-                selectors.push(pattern);
+                selectors.push((pattern, gap));
             }
         }
-        let mut wide = [0; 32];
-        let mut slots = wide.iter_mut();
+        let mut exceptions = [(0, 0.); 32];
+        let mut slots = exceptions.iter_mut();
         for (&id, name) in &board.net_name_by_id {
-            if id != 0
-                && (assignments.get(name).is_some()
-                    || selectors.iter().any(|p| {
-                        name.chars().count() == p.len()
-                            && p.chars().zip(name.chars()).all(|(a, b)| a == '?' || a == b)
-                    }))
-            {
-                *slots.next()? = id;
+            let mut gap = if assignments.get(name).is_some() {
+                maximum
+            } else {
+                normal
+            };
+            for &(pattern, clearance) in &selectors {
+                if name.chars().count() == pattern.len()
+                    && pattern
+                        .chars()
+                        .zip(name.chars())
+                        .all(|(a, b)| a == '?' || a == b)
+                {
+                    gap = gap.max(clearance);
+                }
+            }
+            if id != 0 && gap > normal {
+                *slots.next()? = (id, gap);
             }
         }
-        wide.sort_unstable();
-        (wide.last() != Some(&0)).then_some(Self { normal, wide })
+        exceptions.sort_unstable_by_key(|&(id, _)| id);
+        (exceptions.last()?.0 != 0).then_some(Self { normal, exceptions })
     }
 }
 
@@ -281,9 +291,8 @@ impl Rules {
         } else {
             clearance
         };
-        // Tight local pad overrides can leave less than a grid step of
-        // lateral freedom. Fit a whole number of steps between adjacent
-        // trace centers, without disturbing ball-array alignment.
+        // Sample narrow lead escapes at least twice per trace width, but
+        // preserve the pitch selected for dense ball arrays.
         let fine_leads = !dense
             && classes.is_some_and(|c| {
                 board.footprints.iter().any(|fp| {
@@ -300,8 +309,7 @@ impl Rules {
                 })
             });
         let pitch = if fine_leads {
-            let spacing = width + clearance;
-            let aligned = (spacing / (spacing / pitch).ceil() * 1e6).ceil() / 1e6;
+            let aligned = width * 0.5;
             let cells = ((board.outline.width() / aligned).ceil() + 1.)
                 * ((board.outline.height() / aligned).ceil() + 1.)
                 * board.copper_layers.len() as f64;
@@ -576,26 +584,21 @@ impl Edges {
 #[derive(Default, Clone)]
 struct NetRoute {
     paths: Vec<Path>,
-    halo: Vec<u32>,
-    wide_halo: Vec<u32>,
+    halos: Vec<Vec<u32>>,
 }
 impl NetRoute {
     fn used(&self) -> impl Iterator<Item = usize> + '_ {
         self.paths.iter().flat_map(Path::used)
     }
     fn occupy(&self, grid: &mut Grid, add: bool) {
-        Self::update(grid, &self.halo, add);
-        if let Some(wide) = grid.wide.as_mut() {
-            Self::update(wide, &self.wide_halo, add);
-        }
-    }
-    fn update(grid: &mut Grid, halo: &[u32], add: bool) {
-        for &id in halo {
-            let d = &mut grid.cells[id as usize].demand;
-            if add {
-                *d += 1;
-            } else {
-                *d -= 1;
+        for (cells, halo) in grid.banks_mut().zip(&self.halos) {
+            for &id in halo {
+                let d = &mut cells[id as usize].demand;
+                if add {
+                    *d += 1;
+                } else {
+                    *d -= 1;
+                }
             }
         }
     }
@@ -879,20 +882,21 @@ impl<'a> Solver<'a> {
     }
 
     fn stamp_paths(&mut self, net: u32, paths: Vec<Path>) -> NetRoute {
-        // A wide source blocks both classes at the larger radius. A normal
-        // source only needs that radius when viewed by a wide destination.
-        let halo = Self::stamp(self.grid.for_net(net), &mut self.stamp, &paths);
-        let wide_halo = self
+        // Every observer sees max(source clearance, observer clearance).
+        let source = self.grid.for_net(net);
+        let halos = self
             .grid
-            .wide
-            .as_ref()
-            .map(|g| Self::stamp(g, &mut self.stamp, &paths))
-            .unwrap_or_default();
-        NetRoute {
-            paths,
-            halo,
-            wide_halo,
-        }
+            .views()
+            .map(|observer| {
+                let stencil = if observer.gap > source.gap {
+                    observer
+                } else {
+                    source
+                };
+                Self::stamp(stencil, &mut self.stamp, &paths)
+            })
+            .collect();
+        NetRoute { paths, halos }
     }
 
     fn stamp(grid: &Grid, stamp: &mut [bool], paths: &[Path]) -> Vec<u32> {

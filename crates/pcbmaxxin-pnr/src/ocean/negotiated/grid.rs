@@ -78,8 +78,9 @@ fn tie_ends(board: &Board, layer: &str, rect: Rect) -> Option<[TieEnd; 2]> {
 }
 
 pub(super) struct Grid {
-    pub wide: Option<Box<Grid>>,
-    wide_nets: Vec<u32>,
+    pub gap: f64,
+    wider: Vec<Grid>,
+    members: Vec<u32>,
     pub nx: usize,
     pub ny: usize,
     pub layers: Vec<String>,
@@ -101,36 +102,57 @@ pub(super) struct Grid {
 impl Grid {
     pub fn routing(board: &Board, rules: &Rules) -> Option<Self> {
         let wide = Self::new(board, rules)?;
-        let Some(classes) = rules.classes.filter(|_| wide.holes <= 8_000_000) else {
+        let Some(classes) = rules.classes.as_ref().filter(|_| wide.holes <= 8_000_000) else {
             return Some(wide);
         };
-        let mut grid = Self::build(board, rules, Some(classes))?;
-        grid.wide = Some(Box::new(wide));
-        grid.wide_nets = classes.wide.into_iter().filter(|&id| id != 0).collect();
+        let mut gaps: Vec<_> = classes
+            .exceptions
+            .iter()
+            .filter_map(|&(id, gap)| (id != 0 && gap < rules.clearance).then_some(gap))
+            .collect();
+        gaps.sort_by(f64::total_cmp);
+        gaps.dedup();
+        // Bound total cell count. If a level does not fit, round its nets
+        // up to the strictest bank, never down to the default.
+        gaps.truncate(16_000_000 / wide.holes - 2);
+        let mut grid = Self::build(board, rules, Some(classes.normal))?;
+        for gap in gaps {
+            grid.wider.push(Self::build(board, rules, Some(gap))?);
+        }
+        grid.wider.push(wide);
+        for &(id, gap) in &classes.exceptions {
+            if id != 0 {
+                grid.wider
+                    .iter_mut()
+                    .find(|g| g.gap >= gap)?
+                    .members
+                    .push(id);
+            }
+        }
         Some(grid)
     }
 
     pub fn for_net(&self, net: u32) -> &Grid {
-        self.wide
-            .as_deref()
-            .filter(|_| self.wide_nets.contains(&net))
+        self.wider
+            .iter()
+            .find(|g| g.members.contains(&net))
             .unwrap_or(self)
+    }
+
+    pub fn views(&self) -> impl Iterator<Item = &Grid> {
+        std::iter::once(self).chain(&self.wider)
     }
 
     pub fn banks_mut(&mut self) -> impl Iterator<Item = &mut [Cell]> {
         std::iter::once(self.cells.as_mut_slice())
-            .chain(self.wide.as_mut().map(|g| g.cells.as_mut_slice()))
+            .chain(self.wider.iter_mut().map(|g| g.cells.as_mut_slice()))
     }
 
     pub fn new(board: &Board, rules: &Rules) -> Option<Self> {
         Self::build(board, rules, None)
     }
 
-    fn build(
-        board: &Board,
-        rules: &Rules,
-        classes: Option<super::ClearanceClasses>,
-    ) -> Option<Self> {
+    fn build(board: &Board, rules: &Rules, gap: Option<f64>) -> Option<Self> {
         let layers: Vec<_> = board
             .copper_layers
             .iter()
@@ -197,8 +219,9 @@ impl Grid {
         let mut solid = vec![false; area];
         let mut diagonal = vec![[0u32; 2]; holes];
         let mut grid = Self {
-            wide: None,
-            wide_nets: Vec::new(),
+            gap: gap.unwrap_or(rules.clearance),
+            wider: Vec::new(),
+            members: Vec::new(),
             nx,
             ny,
             area,
@@ -226,9 +249,18 @@ impl Grid {
                 let w = 2. * (cos.abs() * half_x + sin.abs() * half_y);
                 let h = 2. * (sin.abs() * half_x + cos.abs() * half_y);
                 let r = pad.corner_radius;
-                let clr = classes
-                    .filter(|c| pad.net_id != 0 && !c.wide.contains(&pad.net_id))
-                    .map_or(clr, |c| c.normal);
+                // Reserve the maximum around unassigned pads and any pad
+                // whose class is stricter than this observer's.
+                let clr = gap
+                    .filter(|&g| {
+                        pad.net_id != 0
+                            && !rules.classes.as_ref().is_some_and(|c| {
+                                c.exceptions
+                                    .iter()
+                                    .any(|&(id, clearance)| id == pad.net_id && clearance > g)
+                            })
+                    })
+                    .unwrap_or(clr);
                 // A positive local override replaces net-class clearance in
                 // KiCad. It cannot waive board minima or explicit knobs.
                 let gap = if pad.thru_hole {
@@ -461,7 +493,7 @@ impl Grid {
                 },
             );
         }
-        let clr = classes.map_or(clr, |c| c.normal);
+        let clr = grid.gap;
         let rules = Rules {
             clearance: clr,
             ..*rules
