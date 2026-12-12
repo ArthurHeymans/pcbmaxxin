@@ -87,15 +87,15 @@ impl Grid {
         let plane_cost = layers
             .iter()
             .map(|name| {
-                if name.starts_with("In")
-                    && board
-                        .zone_layers_by_net
-                        .values()
-                        .any(|ls| ls.contains(name))
-                {
-                    4
-                } else {
-                    0
+                if !name.starts_with("In") {
+                    return 0;
+                }
+                // A detour across a split supply layer is more likely to
+                // sever a narrow neck than one across a continuous plane.
+                match board.zone_layers_by_net.values().filter(|ls| ls.contains(name)).count() {
+                    0 => 0,
+                    1 => 4,
+                    _ => 9,
                 }
             })
             .collect();

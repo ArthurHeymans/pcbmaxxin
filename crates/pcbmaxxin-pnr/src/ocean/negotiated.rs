@@ -610,8 +610,28 @@ impl Solver<'_> {
         let mut order: Vec<usize> = (0..nets.len()).collect();
         let mut best = (usize::MAX, usize::MAX);
         let mut saved = Vec::new();
+        // Restart from the best topology after the ordinary negotiation
+        // budget. Keep history: it records bottlenecks even in rejected
+        // rounds. Give the competing nets one cheaper pass to move before
+        // ramping the price above the first phase's ceiling.
+        const RESTART: usize = 160;
         for round in 0..rounds {
-            let price = (6 + round as u32 * 3).min(100);
+            if round == RESTART {
+                self.restore(nets, &saved);
+                for net in nets.iter_mut() {
+                    net.contested = net
+                        .route
+                        .used()
+                        .filter(|&id| self.grid.cells[id].demand > 1)
+                        .count();
+                }
+                order.sort_unstable();
+            }
+            let (price, increment) = if round < RESTART {
+                ((6 + round as u32 * 3).min(100), 12)
+            } else {
+                ((60 + (round - RESTART) as u32 * 3).min(400), 30)
+            };
             for &idx in &order {
                 let net = &mut nets[idx];
                 if net.contested == 0 && net.route.paths.len() == net.routable.len() {
@@ -632,7 +652,7 @@ impl Solver<'_> {
                     let c = &mut self.grid.cells[id];
                     if c.demand > 1 {
                         overlap += 1;
-                        c.history = c.history.saturating_add(12).min(2000);
+                        c.history = c.history.saturating_add(increment).min(2000);
                     }
                 }
                 net.contested = overlap;
