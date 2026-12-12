@@ -43,7 +43,7 @@ impl Mode {
 #[derive(Default)]
 struct Frontier {
     scores: BinaryHeap<Reverse<u32>>,
-    bins: Vec<BinaryHeap<Reverse<(u32, u32)>>>,
+    bins: Vec<BinaryHeap<Reverse<u64>>>,
     // Never allocate an array proportional to a high congestion penalty.
     overflow: BinaryHeap<Reverse<(u32, u32, u32)>>,
 }
@@ -68,7 +68,9 @@ impl Frontier {
         if bin.is_empty() {
             self.scores.push(Reverse(f));
         }
-        bin.push(Reverse((g, id as u32)));
+        // One unsigned comparison gives the original (g, id) order.
+        // Grid::new bounds ids well below u32::MAX.
+        bin.push(Reverse((u64::from(g) << 32) | id as u64));
     }
 
     fn pop(&mut self) -> Option<(u32, u32, usize)> {
@@ -77,7 +79,8 @@ impl Frontier {
             return Some((f, g, id as usize));
         };
         let bin = &mut self.bins[f as usize];
-        let Reverse((g, id)) = bin.pop()?;
+        let Reverse(key) = bin.pop().expect("only nonempty bins have a score");
+        let (g, id) = ((key >> 32) as u32, key as u32);
         if bin.is_empty() {
             self.scores.pop();
         }
@@ -118,6 +121,10 @@ pub(super) struct Search {
     // but no new hole may touch the drill clearance of a previous branch.
     own_holes: Vec<u16>,
     own_centers: Vec<bool>,
+    // The outline and zone priorities are immutable during negotiation.
+    // Remember one net per XY, not one full grid per supply. Drill and
+    // clearance prices still come from the current round.
+    plane_at: Vec<Option<(u32, bool)>>,
 }
 
 impl Search {
@@ -129,6 +136,7 @@ impl Search {
             heap: Frontier::default(),
             own_holes: vec![0; grid.area],
             own_centers: vec![false; grid.area],
+            plane_at: vec![None; grid.area],
         }
     }
     pub fn reserve(&mut self, grid: &Grid, path: &Path, enable: bool) {
@@ -248,9 +256,19 @@ impl Search {
                 match goal {
                     Goal::Plane => {
                         let score = g + price + if reuse { 0 } else { 30 };
-                        if score < best && rules.in_plane(board, net, grid.xy(xy)) {
-                            end = Some((id, !reuse));
-                            best = score;
+                        if score < best {
+                            let inside = match self.plane_at[xy] {
+                                Some((owner, value)) if owner == net => value,
+                                _ => {
+                                    let value = rules.in_plane(board, net, grid.xy(xy));
+                                    self.plane_at[xy] = Some((net, value));
+                                    value
+                                }
+                            };
+                            if inside {
+                                end = Some((id, !reuse));
+                                best = score;
+                            }
                         }
                     }
                     Goal::Pin(_) => {
