@@ -77,6 +77,90 @@ fn tie_ends(board: &Board, layer: &str, rect: Rect) -> Option<[TieEnd; 2]> {
     None
 }
 
+// A custom land with a tiny anchor is not symmetric about its pin.
+// Keep the anchor as the terminal but center the keepout on the polygon.
+fn polygon_boxes(board: &Board, pitch: f64) -> std::collections::BTreeMap<(usize, usize), Rect> {
+    use kiutils_sexpr::{Atom, Node};
+    fn text(n: &Node) -> Option<&str> {
+        match n {
+            Node::Atom {
+                atom: Atom::Symbol(s) | Atom::Quoted(s),
+                ..
+            } => Some(s),
+            _ => None,
+        }
+    }
+    fn lists<'a>(nodes: &'a [Node], key: &'static str) -> impl Iterator<Item = &'a [Node]> {
+        nodes.iter().filter_map(move |n| match n {
+            Node::List { items, .. } if items.first().and_then(text) == Some(key) => {
+                Some(items.as_slice())
+            }
+            _ => None,
+        })
+    }
+    fn bounds(pad: &[Node], hx: f64, hy: f64) -> Option<Rect> {
+        let primitives = lists(pad, "primitives").next()?;
+        if primitives.len() != 2 {
+            return None;
+        }
+        let poly = lists(primitives, "gr_poly").next()?;
+        let half = lists(poly, "width")
+            .next()?
+            .get(1)
+            .and_then(text)?
+            .parse::<f64>()
+            .ok()?
+            * 0.5;
+        let mut r = Rect {
+            x0: -hx,
+            y0: -hy,
+            x1: hx,
+            y1: hy,
+        };
+        let pts = lists(poly, "pts").next()?;
+        let mut count = 0;
+        for xy in lists(pts, "xy") {
+            let x = text(xy.get(1)?)?.parse::<f64>().ok()?;
+            let y = text(xy.get(2)?)?.parse::<f64>().ok()?;
+            r.x0 = r.x0.min(x - half);
+            r.x1 = r.x1.max(x + half);
+            r.y0 = r.y0.min(y - half);
+            r.y1 = r.y1.max(y + half);
+            count += 1;
+        }
+        (count >= 3 && count + 1 == pts.len()).then_some(r)
+    }
+    let mut boxes = std::collections::BTreeMap::new();
+    let Some(Node::List { items, .. }) = board.doc.cst().nodes.first() else {
+        return boxes;
+    };
+    for (fi, (fp, nodes)) in board
+        .footprints
+        .iter()
+        .zip(lists(items, "footprint"))
+        .enumerate()
+    {
+        if !fp
+            .pads
+            .iter()
+            .any(|p| p.size_x.max(p.size_y) < pitch && p.polygon_half_size != [0., 0.])
+            || lists(nodes, "pad").count() != fp.pads.len()
+        {
+            continue;
+        }
+        for (pi, (p, raw)) in fp.pads.iter().zip(lists(nodes, "pad")).enumerate() {
+            if !p.thru_hole
+                && p.size_x.max(p.size_y) < pitch
+                && raw.get(3).and_then(text) == Some("custom")
+                && let Some(rect) = bounds(raw, p.size_x * 0.5, p.size_y * 0.5)
+            {
+                boxes.insert((fi, pi), rect);
+            }
+        }
+    }
+    boxes
+}
+
 pub(super) struct Grid {
     pub gap: f64,
     wider: Vec<Grid>,
@@ -240,12 +324,27 @@ impl Grid {
         let via = rules.diameter / 2.;
         let clr = rules.clearance;
         let bit_all = (1 << grid.layers.len()) - 1;
-        for fp in &board.footprints {
-            for pad in &fp.pads {
+        let boxes = polygon_boxes(board, pitch);
+        for (fi, fp) in board.footprints.iter().enumerate() {
+            for (pi, pad) in fp.pads.iter().enumerate() {
                 let (x, y) = fp.pad_world_pos(pad);
                 let (sin, cos) = pad.rot_deg.to_radians().sin_cos();
-                let half_x = (0.5 * pad.size_x).max(pad.polygon_half_size[0]);
-                let half_y = (0.5 * pad.size_y).max(pad.polygon_half_size[1]);
+                let (x, y, half_x, half_y) = if let Some(rect) = boxes.get(&(fi, pi)) {
+                    let (u, v) = rect.center();
+                    (
+                        x + cos * u + sin * v,
+                        y - sin * u + cos * v,
+                        rect.width() * 0.5,
+                        rect.height() * 0.5,
+                    )
+                } else {
+                    (
+                        x,
+                        y,
+                        (0.5 * pad.size_x).max(pad.polygon_half_size[0]),
+                        (0.5 * pad.size_y).max(pad.polygon_half_size[1]),
+                    )
+                };
                 let w = 2. * (cos.abs() * half_x + sin.abs() * half_y);
                 let h = 2. * (sin.abs() * half_x + cos.abs() * half_y);
                 let r = pad.corner_radius;

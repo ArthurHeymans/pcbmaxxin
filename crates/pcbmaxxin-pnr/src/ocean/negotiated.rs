@@ -308,8 +308,18 @@ impl Rules {
                         >= 2
                 })
             });
-        let pitch = if fine_leads {
-            let aligned = width * 0.5;
+        // Polygon lands can have a sub-grid anchor. Avoid wasting an
+        // extra cell of clearance in their escape channels. Round up to nm.
+        let small_anchor = board.footprints.iter().flat_map(|fp| &fp.pads).any(|p| {
+            !p.thru_hole && p.size_x.max(p.size_y) < pitch && p.polygon_half_size != [0., 0.]
+        });
+        let pitch = if fine_leads || small_anchor {
+            let spacing = width + clearance;
+            let aligned = if fine_leads {
+                width * 0.5
+            } else {
+                (spacing / (spacing / pitch).ceil() * 1e6).ceil() / 1e6
+            };
             let cells = ((board.outline.width() / aligned).ceil() + 1.)
                 * ((board.outline.height() / aligned).ceil() + 1.)
                 * board.copper_layers.len() as f64;
