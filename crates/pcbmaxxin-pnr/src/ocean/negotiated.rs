@@ -281,11 +281,43 @@ impl Rules {
         } else {
             clearance
         };
+        // Tight local pad overrides can leave less than a grid step of
+        // lateral freedom. Fit a whole number of steps between adjacent
+        // trace centers, without disturbing ball-array alignment.
+        let fine_leads = !dense
+            && classes.is_some_and(|c| {
+                board.footprints.iter().any(|fp| {
+                    fp.pads
+                        .iter()
+                        .filter(|p| {
+                            !p.thru_hole
+                                && p.clearance > 0.
+                                && p.clearance.max(pad_floor) < c.normal
+                                && p.size_x.min(p.size_y) < width + pitch
+                        })
+                        .count()
+                        >= 2
+                })
+            });
+        let pitch = if fine_leads {
+            let spacing = width + clearance;
+            let aligned = (spacing / (spacing / pitch).ceil() * 1e6).ceil() / 1e6;
+            let cells = ((board.outline.width() / aligned).ceil() + 1.)
+                * ((board.outline.height() / aligned).ceil() + 1.)
+                * board.copper_layers.len() as f64;
+            if cells <= 8_000_000. && aligned >= 0.025 {
+                pitch.min(aligned)
+            } else {
+                pitch
+            }
+        } else {
+            pitch
+        };
         Ok(Self {
             pad_floor,
             classes,
             pair_gap: None,
-            order: if dense {
+            order: if dense || fine_leads {
                 SearchOrder::EscapeDenseArray
             } else {
                 SearchOrder::Alternate

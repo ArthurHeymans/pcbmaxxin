@@ -2,7 +2,7 @@
 //! drill reserves clearance on every copper layer, even on a plane layer.
 use super::{Point, Rules};
 use crate::ocean::pt_seg_dist;
-use pcbmaxxin_core::{Board, Side};
+use pcbmaxxin_core::{Board, Rect, Side};
 
 pub(super) const WALL: u32 = u32::MAX;
 
@@ -21,6 +21,60 @@ impl Cell {
             WALL
         };
     }
+}
+
+// A two-pad net tie can have a copper bridge between the pad centers.
+// A trace may approach its own end from outside the bridge, but the
+// bridge itself must never become routing space for either net.
+struct TieEnd {
+    center: Point,
+    radius: f64,
+    net: u32,
+}
+
+fn tie_ends(board: &Board, layer: &str, rect: Rect) -> Option<[TieEnd; 2]> {
+    let (cx, cy) = rect.center();
+    let ends = if rect.width() > rect.height() {
+        [(rect.x0, cy), (rect.x1, cy)]
+    } else {
+        [(cx, rect.y0), (cx, rect.y1)]
+    };
+    for (fp, src) in board.footprints.iter().zip(&board.doc.ast().footprints) {
+        let [a, b] = fp.pads.as_slice() else { continue };
+        if a.net_id == b.net_id
+            || !src
+                .net_tie_pad_groups
+                .iter()
+                .any(|g| g.contains(&a.name) && g.contains(&b.name))
+        {
+            continue;
+        }
+        let [p, q] = [a, b].map(|pad| TieEnd {
+            center: fp.pad_world_pos(pad),
+            radius: pad.corner_radius,
+            net: pad.net_id,
+        });
+        let on_face = |pad: &pcbmaxxin_core::Pad| {
+            !pad.thru_hole
+                && pad.net_id != 0
+                && pad.corner_radius > 0.
+                && layer
+                    == if pad.copper_side.unwrap_or(fp.side) == Side::Front {
+                        "F.Cu"
+                    } else {
+                        "B.Cu"
+                    }
+        };
+        let at = |p: Point, q: Point| (p.0 - q.0).hypot(p.1 - q.1) < 1e-6;
+        if on_face(a)
+            && on_face(b)
+            && ((at(p.center, ends[0]) && at(q.center, ends[1]))
+                || (at(p.center, ends[1]) && at(q.center, ends[0])))
+        {
+            return Some([p, q]);
+        }
+    }
+    None
 }
 
 pub(super) struct Grid {
@@ -293,6 +347,10 @@ impl Grid {
                     continue;
                 }
             };
+            let tie = match artwork {
+                Artwork::Copper(_) => tie_ends(board, &layer, rect),
+                _ => None,
+            };
             let margin = via + gap;
             grid.visit(
                 rect.center(),
@@ -307,7 +365,18 @@ impl Grid {
                     if let (Some(li), Some(owner)) = (index, owner)
                         && d < (radius + gap).hypot(pitch * std::f64::consts::FRAC_1_SQRT_2)
                     {
-                        cells[id + area * li].block(owner);
+                        let approach = tie.as_ref().and_then(|ends| {
+                            // Even the midpoint of a diagonal must stay outside.
+                            if d <= radius.hypot(pitch * std::f64::consts::FRAC_1_SQRT_2) {
+                                return None;
+                            }
+                            let u = x.clamp(rect.x0, rect.x1);
+                            let v = y.clamp(rect.y0, rect.y1);
+                            ends.iter().find(|e| {
+                                (e.center.0 - u).hypot(e.center.1 - v) + radius <= e.radius
+                            })
+                        });
+                        cells[id + area * li].block(approach.map_or(owner, |end| end.net));
                     }
                 },
             );
