@@ -175,12 +175,19 @@ impl Grid {
                 let clr = classes
                     .filter(|c| pad.net_id != 0 && !c.wide.contains(&pad.net_id))
                     .map_or(clr, |c| c.normal);
-                let gap = if pad.thru_hole && pad.net_id == 0 {
-                    clr.max(rules.hole_clearance)
+                // A positive local override replaces net-class clearance in
+                // KiCad. It cannot waive board minima or explicit knobs.
+                let gap = if pad.thru_hole {
+                    clr.max(pad.clearance).max(if pad.net_id == 0 {
+                        rules.hole_clearance
+                    } else {
+                        0.
+                    })
+                } else if pad.clearance > 0. {
+                    rules.pad_floor.max(pad.clearance)
                 } else {
                     clr
-                }
-                .max(pad.clearance);
+                };
                 let margin = via.max(radius + pitch * std::f64::consts::SQRT_2) + gap;
                 let layers = if pad.thru_hole {
                     bit_all

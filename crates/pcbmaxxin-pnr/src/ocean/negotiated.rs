@@ -107,6 +107,7 @@ impl ClearanceClasses {
 #[derive(Clone, Copy, Debug)]
 pub struct Rules {
     classes: Option<ClearanceClasses>,
+    pad_floor: f64,
     order: SearchOrder,
     pair_gap: Option<f64>,
     annulus: Annulus,
@@ -262,16 +263,27 @@ impl Rules {
             .min(((diameter / samples) * 1e6).round() / 1e6)
             .max(0.025);
         let close = 0.5 * (diameter - drill) + 1e-7 < clearance;
+        let floor = min("min_clearance", default_min);
+        let classes = match source {
+            Dimensions::FromBoard => ClearanceClasses::resolve(
+                board,
+                &json["net_settings"],
+                k.clearance_mm.max(floor),
+                clearance,
+            ),
+            _ => None,
+        };
+        // Keep the conservative floor on unresolved class assignments.
+        let pad_floor = if matches!(source, Dimensions::FromBoard)
+            && (classes.is_some() || clearance <= k.clearance_mm.max(floor))
+        {
+            floor
+        } else {
+            clearance
+        };
         Ok(Self {
-            classes: match source {
-                Dimensions::FromBoard => ClearanceClasses::resolve(
-                    board,
-                    &json["net_settings"],
-                    k.clearance_mm.max(min("min_clearance", default_min)),
-                    clearance,
-                ),
-                _ => None,
-            },
+            pad_floor,
+            classes,
             pair_gap: None,
             order: if dense {
                 SearchOrder::EscapeDenseArray

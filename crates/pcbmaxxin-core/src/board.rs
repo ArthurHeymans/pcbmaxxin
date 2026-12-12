@@ -291,6 +291,16 @@ impl Board {
         let cst_pad_nets = extract_pad_nets_from_cst(doc.cst().nodes.first());
         let cst_pad_rots = extract_pad_rots_from_cst(doc.cst().nodes.first());
         let custom = custom_pad_bounds(doc.cst().nodes.first());
+        // The PCB AST exposes pad overrides but not the footprint default.
+        let local_clearances: Vec<Option<f64>> = match doc.cst().nodes.first() {
+            Some(Node::List { items, .. }) => children(items, "footprint")
+                .map(|fp| {
+                    let value = children(fp, "clearance").next()?.get(1)?;
+                    atom_str(value)?.parse().ok()
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
 
         let footprints: Vec<Footprint> = ast
             .footprints
@@ -303,6 +313,7 @@ impl Board {
                     Some("B.Cu") => Side::Back,
                     _ => Side::Front,
                 };
+                let fp_clearance = local_clearances.get(index).copied().flatten();
                 let fp_cst_nets = cst_pad_nets.get(index);
                 let fp_cst_rots = cst_pad_rots.get(index);
                 let pads: Vec<Pad> = fp
@@ -350,7 +361,7 @@ impl Board {
                                 "B.Cu" => Some(Side::Back),
                                 _ => None,
                             }),
-                            clearance: p.clearance.unwrap_or_default(),
+                            clearance: p.clearance.or(fp_clearance).unwrap_or_default(),
                             polygon_half_size: custom.get(&(index, pad_idx)).copied().unwrap_or_default(),
                             rot_deg: pad_rot,
                             net_id,
