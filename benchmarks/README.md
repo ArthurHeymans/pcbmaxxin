@@ -32,4 +32,18 @@ To check a routed board independently:
 ./target/release/pcbmaxxin repair-planes routed.kicad_pcb -o repaired.kicad_pcb --json
 ```
 
-This step is for Ocean output with through vias. It refills a scratch copy and groups contacts by filled island, net and layer. It uses KiCad's open endpoints to find disconnected components and tries short tracks on shared layers. Inner layers with another net's pours are excluded. Candidates are refilled in batches. A rejected batch is split and retried, and the number of opens on any individual net must not increase. If KiCad reports a starved thermal, it also tries radial spokes to filled copper. Each proposal must reduce opens, or reduce thermal failures at the same open count, without new tracked findings. The command does not move components, change rules or drill additional holes. The benchmark checks the exported board again independently.
+This step is for Ocean output with through vias. It refills a scratch copy, labels connected islands and searches from their boundaries on a 0.05 mm grid. It can add through vias and tracks. It does not move parts or change the project's rules. When the fine grid is unavailable or cannot improve the board, it tries same-layer tracks between existing contacts. That fallback avoids inner layers with another net's pours.
+
+KiCad checks each batch after a refill. Failed batches are split and retried. A bridge must reduce opens without increasing the count on another net or adding a tracked finding. The thermal pass can instead reduce starved spokes with the same connectivity. The benchmark independently checks the exported board.
+
+## Feedback from an earlier placement-identical run
+
+For congested boards, try `--rounds 400`. After round 160 the router revisits its best topology with stronger congestion penalties. If a refill still shows split planes, give the next run the previous KiCad **DRC JSON**, not `results.json`. Each report supplies connection hints, not an exemption from the original benchmark. A zone corner is not an electrical endpoint, so only pairs of contact locations produce hints.
+
+```sh
+python3 benchmarks/check.py --rounds 400 --repair-planes --output /tmp/first ulx3s
+python3 benchmarks/check.py --rounds 400 --repair-planes --output /tmp/second \
+  --plane-feedback /tmp/first/ulx3s/repaired.json ulx3s
+```
+
+`--plane-feedback` can be repeated for reports from different runs of the same board. The router matches the reported contacts to plane fanouts, requests explicit tracks between those pins and negotiates again for up to 220 additional rounds. Feedback is opt-in. The timing for this run excludes producing the earlier reports. Keep cold and feedback-assisted results separate. The check still fails on any unmatched error, even if it involves only existing pads and solder mask artwork.
