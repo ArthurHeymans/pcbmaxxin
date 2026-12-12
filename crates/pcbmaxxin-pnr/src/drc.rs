@@ -181,6 +181,14 @@ pub(crate) fn parse_report(text: &str) -> Result<Checked, PnrError> {
         *violations.entry((item.kind.clone(), objects)).or_insert(0) += 1;
     }
 
+    // KiCad can return the same thermal violations in different orders.
+    // Keep spoke placement, batch splits and the exported trace order stable.
+    thermals.sort_by(|a, b| {
+        a.layer.cmp(&b.layer)
+            .then_with(|| a.center.0.total_cmp(&b.center.0))
+            .then_with(|| a.center.1.total_cmp(&b.center.1))
+            .then_with(|| a.item.cmp(&b.item))
+    });
     let report = DrcReport {
         violation_count: raw.violations.len(),
         unconnected_count: raw.unconnected_items.len(),
