@@ -37,10 +37,10 @@ pub struct Rules {
     order: SearchOrder,
     pair_gap: Option<f64>,
     annulus: Annulus,
-    width: f64,
-    clearance: f64,
-    diameter: f64,
-    drill: f64,
+    pub(super) width: f64,
+    pub(super) clearance: f64,
+    pub(super) diameter: f64,
+    pub(super) drill: f64,
     edge: f64,
     hole_clearance: f64,
     drill_spacing: f64,
@@ -108,9 +108,18 @@ impl Rules {
                 }
             }
             for v in &board.vias {
-                if v.drill >= 0.15 && v.size < diameter {
+                if v.size >= diameter {
+                    continue;
+                }
+                if v.drill >= 0.15 {
                     diameter = v.size;
                     drill = v.drill;
+                } else if v.drill > 0. && v.size >= min_dia && !json.is_null() {
+                    // A tiny placeholder drill is not a usable through hole.
+                    // Reuse the land size only, with the project drill floor
+                    // and annulus check below. Never turn it into a microvia.
+                    diameter = v.size;
+                    drill = min_drill;
                 }
             }
         }
@@ -168,13 +177,17 @@ impl Rules {
             * ((board.outline.height() / fine).ceil() + 1.)
             * board.copper_layers.len() as f64;
         let samples = if clearance > k.clearance_mm && cells <= 16_000_000. {
-            6.
+            if dense && cells * 49. / 36. <= 16_000_000. {
+                7.
+            } else {
+                6.
+            }
         } else {
             5.
         };
         let pitch = requested_pitch
             .min(if dense { 0.1 } else { 0.095 })
-            .min(diameter / samples)
+            .min(((diameter / samples) * 1e6).round() / 1e6)
             .max(0.025);
         let close = 0.5 * (diameter - drill) + 1e-7 < clearance;
         Ok(Self {

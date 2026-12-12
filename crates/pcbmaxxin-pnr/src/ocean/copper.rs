@@ -416,6 +416,16 @@ impl<'a> Circuit<'a> {
             })
     }
 
+    // A stitching hole may tap an existing wire, but it may not drill an
+    // existing via or a pad, even if they are on the same net.
+    pub(super) fn blocks_stitch(&self, via: &Via) -> bool {
+        let disk = self.via(via);
+        self.fixed.iter().any(|b| {
+            (b.net != disk.net || b.pad.is_some() || b.layers == self.all())
+                && b.gap(disk) < self.clearance - 1e-6
+        })
+    }
+
     pub(super) fn clean_vias(&self, tracks: &[TrackSegment], vias: &mut Vec<Via>) {
         let old = self.measure(tracks, vias);
         let mut kept = Vec::<Via>::new();

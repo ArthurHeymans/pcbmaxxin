@@ -67,6 +67,7 @@ struct Position {
 }
 
 pub(crate) struct Thermal {
+    pub isolated: bool,
     pub layer: String,
     pub center: (f64, f64),
     pub item: String,
@@ -163,6 +164,7 @@ pub(crate) fn parse_report(text: &str) -> Result<Checked, PnrError> {
             && let Some(p) = &pad.pos
         {
             thermals.push(Thermal {
+                isolated: item.description.contains("connected to isolated island"),
                 layer: layer.to_owned(),
                 center: (p.x, p.y),
                 item: pad.description.clone(),

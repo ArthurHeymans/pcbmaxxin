@@ -125,7 +125,120 @@ pub(super) fn repair_checked(
             planar_only = true;
         }
     }
-    restore_spokes(board, knobs, &copy, before, fills)
+    let mut state = restore_spokes(board, knobs, &copy, before, fills)?;
+    if state.checked.thermals.iter().any(|t| t.isolated) {
+        let rules = Rules::for_repair(board, knobs, rules_path)?;
+        stitch_isolated_thermal(board, &rules, &copy, &mut state)?;
+    }
+    Ok(state)
+}
+
+/// Adding a spoke on an isolated island doesn't connect the island.
+/// Try a short trace on the opposite face of a plated pad and return
+/// through a via in the actual fill. KiCad decides whether it helped.
+fn stitch_isolated_thermal(
+    board: &mut Board,
+    rules: &Rules,
+    copy: &Path,
+    state: &mut CheckedPlanes,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let layers: Vec<_> = board.copper_layers.iter().map(|l| l.name.clone()).collect();
+    if !(2..=31).contains(&layers.len()) {
+        return Ok(());
+    }
+    let mut circuit = Circuit::new(board, &layers, &[], &Default::default(), &[], &[]);
+    circuit.lock(&board.segments, &board.vias);
+    circuit.set_clearance(rules.clearance);
+    let mut attempts = 0;
+    for t in state.checked.thermals.iter().filter(|t| t.isolated) {
+        let other = match t.layer.as_str() {
+            "F.Cu" => "B.Cu",
+            "B.Cu" => "F.Cu",
+            _ => continue,
+        };
+        let (x, y) = t.center;
+        let Some(pad) = board.footprints.iter().find_map(|fp| {
+            fp.pads.iter().find(|p| {
+                let (u, v) = fp.pad_world_pos(p);
+                p.thru_hole
+                    && (u - x).hypot(v - y) < 1e-5
+                    && board
+                        .net_name_by_id
+                        .get(&p.net_id)
+                        .is_some_and(|n| t.item.contains(&format!("[{n}]")))
+            })
+        }) else {
+            continue;
+        };
+        let name = &board.net_name_by_id[&pad.net_id];
+        let radius = rules.diameter / 2.;
+        let reach = pad.size_x.max(pad.size_y) / 2. + radius + rules.clearance;
+        let d = std::f64::consts::FRAC_1_SQRT_2;
+        for (dx, dy) in [
+            (0., -1.),
+            (1., 0.),
+            (0., 1.),
+            (-1., 0.),
+            (d, d),
+            (-d, d),
+            (d, -d),
+            (-d, -d),
+        ] {
+            for k in 0..=8 {
+                let dist = reach + k as f64 * 0.2;
+                let (u, v) = (x + dx * dist, y + dy * dist);
+                let track = TrackSegment {
+                    x0: x,
+                    y0: y,
+                    x1: u,
+                    y1: v,
+                    width: rules.width,
+                    layer: other.to_owned(),
+                    net_id: pad.net_id,
+                };
+                if circuit.clashes(&track, &[]) {
+                    break;
+                }
+                let via = super::Via {
+                    x: u,
+                    y: v,
+                    net_id: pad.net_id,
+                    size: rules.diameter,
+                    drill: rules.drill,
+                };
+                if circuit.blocks_stitch(&via)
+                    || !state.fills.iter().any(|(n, p)| {
+                        n == name && p.layer == t.layer && p.contains_disk(u, v, radius)
+                    })
+                {
+                    continue;
+                }
+                let mut trial = board.clone();
+                trial.append_routes(vec![track], vec![via]);
+                trial.save(copy)?;
+                let checked = refill_copy(copy)?;
+                if checked.improves(&state.checked)
+                    && !checked
+                        .thermals
+                        .iter()
+                        .any(|remaining| remaining.center == t.center && remaining.layer == t.layer)
+                {
+                    *state = CheckedPlanes {
+                        checked,
+                        fills: Board::load(copy)?.saved_fills(),
+                    };
+                    *board = trial;
+                    return Ok(());
+                }
+                attempts += 1;
+                if attempts >= 4 {
+                    return Ok(());
+                }
+                break;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn planar_bridges(
