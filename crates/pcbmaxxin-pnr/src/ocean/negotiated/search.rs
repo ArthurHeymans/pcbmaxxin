@@ -343,7 +343,10 @@ impl Search {
                 let p = grid.xy(xy);
                 if path.drills.iter().any(|&v| {
                     let q = grid.xy(v);
-                    (p.0 - q.0).hypot(p.1 - q.1) < rules.diameter
+                    // A small annulus can make the drill-spacing rule
+                    // stricter than separation of same-net copper lands.
+                    (p.0 - q.0).hypot(p.1 - q.1) + 1e-7
+                        < rules.diameter.max(rules.drill + rules.drill_spacing)
                 }) {
                     return None;
                 }
