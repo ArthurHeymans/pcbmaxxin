@@ -3,7 +3,114 @@ use std::collections::{HashMap, HashSet};
 use rstar::{AABB, RTree, RTreeObject};
 use serde::{Deserialize, Serialize};
 
-use crate::{Board, Knobs, Rect, Side};
+use crate::{Board, Knobs, Rect, Side, TrackSegment};
+
+/// Name-based candidates only. A polarity suffix is not proof of a signal
+/// constraint. Match the entire prefix and the exact complementary suffix.
+pub fn differential_pairs(board: &Board) -> Vec<(u32, u32)> {
+    let ids: HashMap<_, _> = board
+        .net_name_by_id
+        .iter()
+        .map(|(&id, name)| (name.as_str(), id))
+        .collect();
+    let mut pairs = Vec::new();
+    for (&id, name) in &board.net_name_by_id {
+        if id == 0 || board.pours.contains_key(&id) {
+            continue;
+        }
+        for (pos, neg) in [
+            ("_P", "_N"),
+            ("_DP", "_DM"),
+            ("TXP", "TXN"),
+            ("RXP", "RXN"),
+            ("D+", "D-"),
+            ("USB+", "USB-"),
+        ] {
+            if let Some(prefix) = name.strip_suffix(pos)
+                && let Some(&mate) = ids.get(format!("{prefix}{neg}").as_str())
+                && mate != 0
+                && !board.pours.contains_key(&mate)
+            {
+                pairs.push((id, mate));
+                break;
+            }
+        }
+    }
+    pairs.sort_unstable();
+    pairs
+}
+
+/// Planar copper only. Use with the DRC open list, not as a delay estimate.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PairMetrics {
+    pub nets: [String; 2],
+    pub trace_mm: [f64; 2],
+    pub vias: [usize; 2],
+    pub parallel_mm: [f64; 2],
+}
+
+// Project adjacent same-layer parallel traces onto the reference segment.
+// Merge intervals so splitting a trace or overlapping a branch cannot
+// count the same reference length twice. 0.30 mm is a reporting threshold,
+// not an impedance target or a substitute for the design's clearance.
+fn parallel_length(wire: &TrackSegment, mates: &[&TrackSegment]) -> f64 {
+    let (dx, dy) = (wire.x1 - wire.x0, wire.y1 - wire.y0);
+    let len = dx.hypot(dy);
+    if len == 0. {
+        return 0.;
+    }
+    let (ux, uy) = (dx / len, dy / len);
+    let project = |x: f64, y: f64| (x - wire.x0) * ux + (y - wire.y0) * uy;
+    let mut spans = Vec::new();
+    for other in mates {
+        if other.layer != wire.layer {
+            continue;
+        }
+        let cross = (other.x1 - other.x0) * uy - (other.y1 - other.y0) * ux;
+        let gap = ((other.x0 - wire.x0) * uy - (other.y0 - wire.y0) * ux).abs()
+            - (wire.width + other.width) / 2.;
+        if cross.abs() > 1e-6 || !(0.0..=0.300001).contains(&gap) {
+            continue;
+        }
+        let (a, b) = (project(other.x0, other.y0), project(other.x1, other.y1));
+        let (lo, hi) = (a.min(b).max(0.), a.max(b).min(len));
+        if lo < hi {
+            spans.push((lo, hi));
+        }
+    }
+    spans.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    let mut end: f64 = 0.;
+    let mut total = 0.;
+    for (lo, hi) in spans {
+        total += (hi - lo.max(end)).max(0.);
+        end = end.max(hi);
+    }
+    total
+}
+
+impl PairMetrics {
+    pub fn measure(
+        board: &Board,
+        ids: [u32; 2],
+        tracks: &[TrackSegment],
+        vias: &[crate::Via],
+    ) -> Self {
+        let sides = ids.map(|id| tracks.iter().filter(|s| s.net_id == id).collect::<Vec<_>>());
+        Self {
+            nets: ids.map(|id| board.net_name_by_id[&id].clone()),
+            trace_mm: sides
+                .each_ref()
+                .map(|side| side.iter().map(|s| (s.x1 - s.x0).hypot(s.y1 - s.y0)).sum()),
+            vias: ids.map(|id| vias.iter().filter(|v| v.net_id == id).count()),
+            parallel_mm: [0, 1].map(|i| {
+                sides[i]
+                    .iter()
+                    .map(|s| parallel_length(s, &sides[1 - i]))
+                    .sum()
+            }),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LayoutMetrics {
@@ -25,6 +132,8 @@ pub struct LayoutMetrics {
     pub octilinear_length_pct: f64,
     pub off_axis_pad_exits: usize,
     pub peak_congestion: f32,
+    #[serde(default)]
+    pub pair_candidates: Vec<PairMetrics>,
 }
 
 #[derive(Debug, Clone)]
@@ -87,7 +196,12 @@ pub fn evaluate_board(board: &Board, knobs: &Knobs) -> (LayoutMetrics, Congestio
         }
         signal_net_count += 1;
         let (min_x, min_y, max_x, max_y) = pts.iter().fold(
-            (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY),
+            (
+                f64::INFINITY,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                f64::NEG_INFINITY,
+            ),
             |(x0, y0, x1, y1), &(x, y)| (x0.min(x), y0.min(y), x1.max(x), y1.max(y)),
         );
         let dx = max_x - min_x;
@@ -318,6 +432,10 @@ pub fn evaluate_board(board: &Board, knobs: &Knobs) -> (LayoutMetrics, Congestio
         octilinear_length_pct,
         off_axis_pad_exits,
         peak_congestion,
+        pair_candidates: differential_pairs(board)
+            .into_iter()
+            .map(|(a, b)| PairMetrics::measure(board, [a, b], &board.segments, &board.vias))
+            .collect(),
     };
 
     (
