@@ -35,6 +35,12 @@ python3 benchmarks/check.py --demo-root "$DEMOS" --solver negotiated --rounds 16
   ecc83-pp complex_hierarchy pic_programmer StickHub multichannel_mixer \
   CM5_MINIMA_3 RoyalBlue54L-Feather kit-dev-coldfire-xilinx_5213 One-Air-Max tinytapeout-demo
 
+# Same ten boards at a higher effort level. Report separately.
+python3 benchmarks/check.py --demo-root "$DEMOS" --solver negotiated --rounds 400 \
+  --auto-feedback --pair-gap 0.15 --reference-net GND --output /tmp/feedback400 \
+  ecc83-pp complex_hierarchy pic_programmer StickHub multichannel_mixer \
+  CM5_MINIMA_3 RoyalBlue54L-Feather kit-dev-coldfire-xilinx_5213 One-Air-Max tinytapeout-demo
+
 # Same solver and checks, without pair refinement
 python3 benchmarks/check.py --demo-root "$DEMOS" --solver negotiated --rounds 160 \
   --repair-planes --quality --reference-net GND --output /tmp/plain \
@@ -99,7 +105,9 @@ For congested boards, try `--rounds 400`. After round 160 the router revisits it
 python3 benchmarks/check.py --rounds 400 --auto-feedback ulx3s
 ```
 
-This mode keeps one topology and its congestion history in memory. It runs up to two additional negotiations based on KiCad's remaining plane opens. Each candidate gets a separate refill and repair. If a candidate does not improve the prior verified result, Ocean keeps the earlier board. `ocean.seconds` includes these internal checks and repairs, but not the final independent benchmark DRC. In `ocean.log`, `s2` counts time spent routing across all attempts. Do not combine `--auto-feedback` with `--repair-planes` or external reports.
+When the budget exceeds 160 rounds, automatic feedback can check a nearly complete topology before restarting. If every task has a path and just two nets still compete, it tries legalization and a KiCad refill with plane repair. Zero opens ends the search. Otherwise the router resumes the original negotiation without importing the trial's copper. The extra check costs time but avoids losing a complete board to a lower internal conflict score.
+
+This mode keeps the selected topology and its congestion history in memory. It runs up to two additional negotiations based on KiCad's remaining plane opens. Each candidate gets a separate refill and repair. If a candidate does not improve the prior verified result, Ocean keeps the earlier board. `ocean.seconds` includes these internal checks and repairs, but not the final independent benchmark DRC. In `ocean.log`, `s2` counts time spent routing across all attempts. Do not combine `--auto-feedback` with `--repair-planes` or external reports.
 
 To keep a separate project and DRC report for each attempt, run the slower process-per-pass version instead:
 
