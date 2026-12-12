@@ -126,10 +126,14 @@ def run(args, name):
                                       sha256=hashlib.sha256(repaired.read_bytes()).hexdigest())
     print(json.dumps(result, sort_keys=True), flush=True)
     (folder/'results.json').write_text(json.dumps(result, indent=2, sort_keys=True)+'\n')
-    if 'ocean' in result:
-        final = result.get('repaired', result['ocean'])
-        return final['unconnected'] or final['new_errors']
-    return False
+    return failed_check(result)
+
+
+def failed_check(result):
+    # The input is a reference. Every requested output must pass.
+    ocean = result.get('repaired', result.get('ocean'))
+    return any(report['unconnected'] or report['new_errors']
+               for report in (ocean, result.get('freeroute')) if report is not None)
 
 
 def feedback_cycle(args, name):
