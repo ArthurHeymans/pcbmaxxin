@@ -187,6 +187,9 @@ impl KeepoutZone {
 /// expose copper underneath their stroke, including rounded line caps.
 pub enum Artwork {
     Copper(Rect),
+    // A footprint can explicitly allow a common mask opening over its
+    // jumper lands. The window still excludes drills in that case.
+    Window { bounds: Rect, owner: Option<u32> },
     Aperture { start: (f64,f64), end: (f64,f64), radius: f64 },
 }
 
@@ -394,7 +397,7 @@ impl Board {
             nets.iter().map(|n| (n.id, n.name.clone())).collect();
         let (zone_layers_by_net, pours) =
             extract_zone_layers_from_cst(doc.cst().nodes.first(), &net_id_by_name);
-        let keepouts = extract_keepouts_from_cst(doc.cst().nodes.first(), &footprints);
+        let keepouts = extract_keepouts_from_cst(doc.cst().nodes.first());
 
         let segments: Vec<TrackSegment> = ast
             .segments
@@ -508,8 +511,9 @@ impl Board {
         // Board artwork is already in world space. Footprint artwork
         // must follow the current placement, including the back face.
         let local = self.footprints.iter().zip(children(items, "footprint"))
-            .map(|(fp, nodes)| (fp.x, fp.y, fp.rot_deg, nodes));
-        for (ox, oy, angle, nodes) in local.chain(std::iter::once((0., 0., 0., items.as_slice()))) {
+            .map(|(fp, nodes)| (Some(fp), nodes));
+        for (part, nodes) in local.chain(std::iter::once((None, items.as_slice()))) {
+            let (ox, oy, angle) = part.map_or((0., 0., 0.), |fp| (fp.x, fp.y, fp.rot_deg));
             let (sin, cos) = angle.to_radians().sin_cos();
             let world = |(u,v): (f64,f64)| (ox + u*cos + v*sin, oy - u*sin + v*cos);
             for poly in ["fp_poly", "fp_rect", "fp_line", "fp_arc", "fp_circle", "gr_poly", "gr_rect", "gr_line", "gr_arc", "gr_circle"]
@@ -553,8 +557,24 @@ impl Board {
                     bounds.y1=bounds.y1.max(y+half);
                 }
                 if bounds.x0.is_finite() {
-                    // Conservatively keep copper outside polygonal mask windows.
-                    result.push((layer.replace(".Mask", ".Cu"), Artwork::Copper(bounds)));
+                    if let Some(side) = layer.strip_suffix(".Mask") {
+                        // Some packages draw their mask openings separately
+                        // from the copper land. Its own trace must be able to
+                        // reach the terminal. Board logos have no owner.
+                        let (x, y) = bounds.center();
+                        let owner = part.and_then(|fp| fp.pads.iter().find(|pad| {
+                            let (u, v) = fp.pad_world_pos(pad);
+                            let front = pad.copper_side.unwrap_or(fp.side) == Side::Front;
+                            (pad.thru_hole || front == (side == "F")) && (x-u).hypot(y-v) < 1e-5
+                        })).map_or(0, |pad| pad.net_id);
+                        let shared = part.is_some() && children(nodes, "attr").flatten()
+                            .any(|n| atom_str(n) == Some("allow_soldermask_bridges"));
+                        result.push((format!("{side}.Cu"), Artwork::Window {
+                            bounds, owner: (!shared).then_some(owner),
+                        }));
+                    } else {
+                        result.push((layer.to_owned(), Artwork::Copper(bounds)));
+                    }
                 }
             }
         }
@@ -822,7 +842,7 @@ fn extract_courtyards_from_cst(root: Option<&Node>) -> Vec<Option<(f64, f64)>> {
         .collect()
 }
 
-fn parse_keepout_zone(node: &Node, fp: Option<&Footprint>) -> Option<KeepoutZone> {
+fn parse_keepout_zone(node: &Node) -> Option<KeepoutZone> {
     let Node::List { items: z_items, .. } = node else {
         return None;
     };
@@ -889,17 +909,11 @@ fn parse_keepout_zone(node: &Node, fp: Option<&Footprint>) -> Option<KeepoutZone
             let mut contour = Vec::new();
             for pt in pts {
                 if list_head(pt) == Some("xy")
-                    && let Some((lx, ly)) = node_xy(pt)
+                    && let Some((wx, wy)) = node_xy(pt)
                 {
-                    let (wx, wy) = if let Some(f) = fp {
-                        let rad = f.rot_deg.to_radians();
-                        let c_r = rad.cos();
-                        let s_r = rad.sin();
-                        (f.x + lx * c_r + ly * s_r, f.y - lx * s_r + ly * c_r)
-                    } else {
-                        (lx, ly)
-                    };
-                    contour.push((wx,wy));
+                    // Board files store zone vertices in board coordinates,
+                    // including zones nested in a rotated footprint.
+                    contour.push((wx, wy));
                     x0 = x0.min(wx);
                     y0 = y0.min(wy);
                     x1 = x1.max(wx);
@@ -919,34 +933,14 @@ fn parse_keepout_zone(node: &Node, fp: Option<&Footprint>) -> Option<KeepoutZone
     })
 }
 
-fn extract_keepouts_from_cst(root: Option<&Node>, footprints: &[Footprint]) -> Vec<KeepoutZone> {
+fn extract_keepouts_from_cst(root: Option<&Node>) -> Vec<KeepoutZone> {
     let mut out = Vec::new();
     let Some(Node::List { items, .. }) = root else {
         return out;
     };
-    let mut fp_idx = 0usize;
-    for node in items {
-        match list_head(node) {
-            Some("zone") => {
-                if let Some(ko) = parse_keepout_zone(node, None) {
-                    out.push(ko);
-                }
-            }
-            Some("footprint") => {
-                if let Some(fp) = footprints.get(fp_idx)
-                    && let Node::List { items: children, .. } = node
-                {
-                    for child in children {
-                        if list_head(child) == Some("zone")
-                            && let Some(ko) = parse_keepout_zone(child, Some(fp))
-                        {
-                            out.push(ko);
-                        }
-                    }
-                }
-                fp_idx += 1;
-            }
-            _ => {}
+    for node in items.iter().chain(children(items, "footprint").flatten()) {
+        if list_head(node) == Some("zone") && let Some(zone) = parse_keepout_zone(node) {
+            out.push(zone);
         }
     }
     out

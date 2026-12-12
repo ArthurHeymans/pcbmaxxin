@@ -208,8 +208,9 @@ impl Grid {
         for (layer, artwork) in board.copper_graphics() {
             use pcbmaxxin_core::board::Artwork;
             let index = grid.layers.iter().position(|l| *l == layer);
-            let rect = match artwork {
-                Artwork::Copper(rect) => rect,
+            let (rect, owner, gap) = match artwork {
+                Artwork::Copper(rect) => (rect, Some(0), clr),
+                Artwork::Window { bounds, owner } => (bounds, owner, 0.),
                 Artwork::Aperture {
                     start: a,
                     end: b,
@@ -238,7 +239,7 @@ impl Grid {
                     continue;
                 }
             };
-            let margin = via + clr;
+            let margin = via + gap;
             grid.visit(
                 rect.center(),
                 (rect.width() * 0.5 + margin, rect.height() * 0.5 + margin),
@@ -249,10 +250,10 @@ impl Grid {
                     if d < margin {
                         cells[id + holes].block(0);
                     }
-                    if let Some(li) = index
-                        && d < (radius + clr).hypot(pitch * std::f64::consts::FRAC_1_SQRT_2)
+                    if let (Some(li), Some(owner)) = (index, owner)
+                        && d < (radius + gap).hypot(pitch * std::f64::consts::FRAC_1_SQRT_2)
                     {
-                        cells[id + area * li].block(0);
+                        cells[id + area * li].block(owner);
                     }
                 },
             );
