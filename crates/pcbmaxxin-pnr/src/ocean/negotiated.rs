@@ -551,6 +551,11 @@ impl Crossover {
     }
 }
 
+enum Elbow {
+    Shorten(usize),
+    Flip,
+}
+
 #[derive(Default, Clone)]
 struct Path {
     task: usize,
@@ -563,7 +568,7 @@ impl Path {
     }
     // Try both shortest octilinear elbows between existing corners. The
     // two runs are monotone between valid endpoints on the same layer.
-    fn shortcut(grid: &Grid, net: u32, run: &[usize], bends: usize) -> Option<Vec<usize>> {
+    fn shortcut(grid: &Grid, net: u32, run: &[usize], edit: Elbow) -> Option<Vec<usize>> {
         let start = run[0];
         let end = *run.last()?;
         let (s, t) = (start % grid.area, end % grid.area);
@@ -572,9 +577,11 @@ impl Path {
         let (u, v) = (dx.signum(), dy.signum());
         let diagonal = dx.abs().min(dy.abs());
         let axial = (dx.abs() - dy.abs()).abs();
-        // Do not move an already minimal single elbow.
-        if bends == 1 && diagonal > 0 && axial > 0 && (diagonal + axial) as usize == run.len() - 1 {
-            return None;
+        let minimal = diagonal > 0 && axial > 0 && (diagonal + axial) as usize == run.len() - 1;
+        match edit {
+            Elbow::Shorten(1) if minimal => return None,
+            Elbow::Flip if !minimal => return None,
+            _ => {}
         }
         let axis = if dx.abs() > dy.abs() { (u, 0) } else { (0, v) };
         let mut parts = [((u, v), diagonal), (axis, axial)];
@@ -596,6 +603,10 @@ impl Path {
                 }
             }
             debug_assert_eq!(id, end);
+            if matches!(edit, Elbow::Flip) && result == run[1..] {
+                parts.reverse();
+                continue;
+            }
             return Some(result);
         }
         None
@@ -618,7 +629,8 @@ impl Path {
                 .skip(1)
                 .rev()
                 .find_map(|(bends, &j)| {
-                    Self::shortcut(grid, net, &nodes[i..=j], bends).map(|path| (j, path))
+                    Self::shortcut(grid, net, &nodes[i..=j], Elbow::Shorten(bends))
+                        .map(|path| (j, path))
                 });
             if let Some((j, path)) = shortcut {
                 out.extend(path);
@@ -1109,6 +1121,71 @@ impl<'a> Solver<'a> {
         ))
     }
 
+    // A diagonal followed by an axial run can be traversed in either
+    // order without changing length. Keep both terminals and every via.
+    fn flip_elbows(
+        &mut self,
+        nets: &mut [Net],
+        fixed: usize,
+        moving: usize,
+        mut score: PairScore,
+    ) -> PairScore {
+        let id = nets[moving].id;
+        nets[moving].route.occupy(&mut self.grid, false);
+        let grid = self.grid.for_net(id);
+        for p in 0..nets[moving].route.paths.len() {
+            let mut start = 0;
+            let mut attempts = 0;
+            loop {
+                let nodes = &nets[moving].route.paths[p].nodes;
+                if start + 2 >= nodes.len() || attempts == 64 {
+                    break;
+                }
+                let step = |i: usize| nodes[i + 1] as isize - nodes[i] as isize;
+                let run_end = |i: usize| {
+                    (i + 1..nodes.len() - 1)
+                        .find(|&j| step(j) != step(i))
+                        .unwrap_or(nodes.len() - 1)
+                };
+                let corner = run_end(start);
+                if corner + 1 >= nodes.len() {
+                    break;
+                }
+                let end = run_end(corner);
+                let from = start;
+                start = corner;
+                let axial =
+                    |i| matches!(step(i).unsigned_abs(), 1) || step(i).unsigned_abs() == grid.nx;
+                if axial(from) == axial(corner)
+                    || nodes[from] / grid.area != nodes[corner] / grid.area
+                    || nodes[corner] / grid.area != nodes[end] / grid.area
+                {
+                    continue;
+                }
+                let Some(mut trial) = Path::shortcut(grid, id, &nodes[from..=end], Elbow::Flip)
+                else {
+                    continue;
+                };
+                attempts += 1;
+                let swap = |nets: &mut [Net], trial: &mut [usize]| {
+                    nets[moving].route.paths[p].nodes[from + 1..=end].swap_with_slice(trial)
+                };
+                swap(nets, &mut trial);
+                let next = self.pair_score([&nets[fixed], &nets[moving]]);
+                if next.improves(score) && next.parallel > score.parallel + 0.001 {
+                    score = next;
+                    start = from + end - corner;
+                } else {
+                    swap(nets, &mut trial);
+                }
+            }
+        }
+        let paths = std::mem::take(&mut nets[moving].route.paths);
+        nets[moving].route = self.stamp_paths(id, paths);
+        nets[moving].route.occupy(&mut self.grid, true);
+        score
+    }
+
     fn refine_pairs(&mut self, nets: &mut [Net], gap: f64) {
         let pairs = differential_pairs(self.board);
         if pairs.is_empty() {
@@ -1192,6 +1269,9 @@ impl<'a> Solver<'a> {
                 for id in touched.drain(..) {
                     field[id] = 10;
                 }
+            }
+            for (fixed, moving) in [(a, b), (b, a)] {
+                score = self.flip_elbows(nets, fixed, moving, score);
             }
         }
     }
