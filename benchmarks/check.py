@@ -11,7 +11,12 @@ import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-PINS = {name: digest for digest, name in (s.split() for s in (HERE/'inputs.sha256').read_text().splitlines())}
+def pins(filename):
+    return {name: digest for digest, name in (s.split() for s in (HERE/filename).read_text().splitlines())}
+
+
+DEMOS = pins('demos.sha256')
+PINS = pins('inputs.sha256') | DEMOS
 
 
 def stage(name, src, dest):
@@ -53,6 +58,11 @@ def run(args, name):
     folder = args.output.resolve() / name
     folder.mkdir(parents=True, exist_ok=False)
     src = args.boards / name
+    if args.demo_root and name + '.kicad_pcb' in DEMOS:
+        matches = list(args.demo_root.glob('*/' + name + '.kicad_pcb'))
+        if len(matches) != 1:
+            raise ValueError(f'Expected one {name} project under {args.demo_root}')
+        src = matches[0].with_suffix('')
     if name == 'bl616cl-devboard' and not src.with_suffix('.kicad_pcb').exists():
         src = HERE.parent.parent / 'bl616cl' / name
     for ext in ('.kicad_dru', '.kicad_pro'):
@@ -189,6 +199,7 @@ if __name__ == '__main__':
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('names', nargs='+', choices=[Path(f).stem for f in PINS if f.endswith('.kicad_pcb')])
     p.add_argument('--boards', type=Path, default=HERE/'boards')
+    p.add_argument('--demo-root', type=Path, help='KiCad 10.0.8 demos directory, read only')
     p.add_argument('--binary', type=Path, default=HERE.parent/'target/release/pcbmaxxin')
     p.add_argument('--output', type=Path, default=None)
     p.add_argument('--engines', default='ocean', help='original, ocean, freeroute or comma-separated list')
