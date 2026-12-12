@@ -1393,23 +1393,34 @@ impl<'a> Solver<'a> {
         }
     }
 
-    fn compete(&mut self, nets: &mut [Net], rounds: usize, phase: Phase) -> Vec<NetRoute> {
+    fn compete(&mut self, nets: &mut [Net], rounds: usize, mut phase: Phase) -> Vec<NetRoute> {
         let mut order: Vec<usize> = (0..nets.len()).collect();
-        let mut best = (usize::MAX, usize::MAX);
-        let mut saved = Vec::new();
+        let (mut best, mut saved, first) = if let Phase::Resume(routes) = &mut phase {
+            self.restart(nets, routes);
+            let missing = nets
+                .iter()
+                .map(|n| n.tasks.len() - n.route.paths.len())
+                .sum::<usize>();
+            let active = nets.iter().filter(|n| n.contested != 0).count();
+            let penalty = nets.iter().map(|n| n.contested).sum();
+            ((active + missing, penalty), std::mem::take(routes), RESTART)
+        } else {
+            ((usize::MAX, usize::MAX), Vec::new(), 0)
+        };
         // Restart from the best topology after the ordinary negotiation
         // budget. Keep history: it records bottlenecks even in rejected
         // rounds. Give the competing nets one cheaper pass to move before
         // ramping the price above the first phase's ceiling.
-        const RESTART: usize = 160;
-        for round in 0..rounds {
+        for round in first..rounds {
             if round == RESTART && matches!(phase, Phase::Initial) {
                 self.restart(nets, &saved);
                 order.sort_unstable();
             }
             let (price, increment) = match phase {
                 Phase::Initial if round < RESTART => ((6 + round as u32 * 3).min(100), 12),
-                Phase::Initial => ((60 + (round - RESTART) as u32 * 3).min(400), 30),
+                Phase::Initial | Phase::Resume(_) => {
+                    ((60 + (round - RESTART) as u32 * 3).min(400), 30)
+                }
                 Phase::Survey => ((180 + round as u32 * 3).min(400), 30),
                 Phase::Feedback => ((250 + round as u32 * 3).min(500), 30),
             };
@@ -1592,8 +1603,11 @@ impl<'a> Solver<'a> {
     }
 }
 
+const RESTART: usize = 160;
+
 enum Phase {
     Initial,
+    Resume(Vec<NetRoute>),
     Survey,
     Feedback,
 }
@@ -1650,15 +1664,58 @@ pub fn route_automatic(
     use super::planes::repair_checked;
     let start = Instant::now();
     let rounds = rounds.clamp(1, 1000);
+    let publish = |board: &mut Board, output: Board, mut summary: OceanSummary, routing_ms: f64| {
+        summary.power_vias = output.vias.len() - summary.signal_vias;
+        summary.total_segments = output.segments.len();
+        summary.stage2_ms = routing_ms;
+        summary.total_ms = start.elapsed().as_secs_f64() * 1000.;
+        *board = output;
+        summary
+    };
+    let mut verification_ms = 0.;
     let seed = {
         let mut initial =
             Solver::new(board, rules).ok_or("unsupported layer stack or grid too large")?;
         let mut nets = requests(&initial.grid, board, rules);
-        let routes = initial.compete(&mut nets, rounds, Phase::Initial);
+        let mut routes = initial.compete(&mut nets, rounds.min(RESTART), Phase::Initial);
+        if rounds > RESTART && nets.iter().any(|n| n.contested != 0) {
+            initial.restart(&mut nets, &routes);
+            // With just two nets left, legalization may already solve the
+            // board. Verify before a restart can trade a repairable plane
+            // gap for a stranded signal. Failed trials never seed a retry.
+            if nets.iter().filter(|n| n.contested > 0).count() == 2
+                && nets.iter().all(|n| n.route.paths.len() == n.tasks.len())
+            {
+                let early = Seed {
+                    routes,
+                    history: initial.grid.cells.iter().map(|c| c.history).collect(),
+                };
+                let mut trial = board.clone();
+                if let Some(summary) = solve(
+                    &mut trial,
+                    rules,
+                    RESTART,
+                    &PlaneFeedback::default(),
+                    Some(&early),
+                ) {
+                    let verify = Instant::now();
+                    let state = repair_checked(&mut trial, project, knobs)?;
+                    verification_ms = verify.elapsed().as_secs_f64() * 1000.;
+                    let opens = state.checked.report.unconnected_count;
+                    eprintln!("[cycle] before restart: {opens} opens");
+                    if opens == 0 {
+                        let routing_ms = start.elapsed().as_secs_f64() * 1000. - verification_ms;
+                        return Ok(publish(board, trial, summary, routing_ms));
+                    }
+                }
+                routes = early.routes;
+            }
+            routes = initial.compete(&mut nets, rounds, Phase::Resume(routes));
+        }
         let history = initial.grid.cells.iter().map(|c| c.history).collect();
         Seed { routes, history }
     };
-    let mut routing_ms = start.elapsed().as_secs_f64() * 1000.;
+    let mut routing_ms = start.elapsed().as_secs_f64() * 1000. - verification_ms;
     let mut feedback = PlaneFeedback::default();
     let mut best: Option<(Board, OceanSummary, crate::drc::Checked)> = None;
     for pass in 0..3 {
@@ -1701,13 +1758,8 @@ pub fn route_automatic(
             break;
         }
     }
-    let (output, mut summary, _) = best.ok_or("no legal routing candidate")?;
-    summary.power_vias = output.vias.len() - summary.signal_vias;
-    summary.total_segments = output.segments.len();
-    summary.stage2_ms = routing_ms;
-    summary.total_ms = start.elapsed().as_secs_f64() * 1000.;
-    *board = output;
-    Ok(summary)
+    let (output, summary, _) = best.ok_or("no legal routing candidate")?;
+    Ok(publish(board, output, summary, routing_ms))
 }
 
 pub fn route(board: &mut Board, rules: &Rules, rounds: usize) -> Option<OceanSummary> {
