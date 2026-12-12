@@ -45,9 +45,28 @@ python3 benchmarks/compare_pairs.py /tmp/plain /tmp/paired \
 
 A failing board still produces a report. A successful pair comparison only means the measured geometry didn't regress. It does not override the independent board check. The original development set was the amplifier, hierarchy, USB hub, CM5 carrier, ColdFire kit and One-Air-Max. The programmer, mixer and Feather were withheld until the first evaluation, then used for fixes. Tiny Tapeout was a later independent check. None of these is an unseen holdout for future tuning.
 
-`--quality` adds a geometry summary to `results.json` and one `*.quality.json` per output stage. `--pair-gap` enables a same-layer rerouting preference for complementary suffixes and implies `--quality`. The requested gap is a preference, clamped to at least the largest project clearance. Ocean currently uses one shared width and clearance halo. That can block narrow escapes in projects with several net classes. Compare the effective rules in `ocean.log` with the project settings.
+`--quality` adds a geometry summary to `results.json` and one `*.quality.json` per output stage. `--pair-gap` enables a same-layer rerouting preference for complementary suffixes and implies `--quality`. The requested pair gap is a preference, clamped to at least the largest project clearance. Compare `ocean.log` with the project settings. The negotiated engine still uses a shared width and via geometry.
 
-- The matcher looks for a common name prefix and complementary `_P`/`_N`, `_DP`/`_DM`, `TXP`/`TXN`, `RXP`/`RXN`, `D+`/`D-` or `USB+`/`USB-` suffixes. These are candidates, not verified electrical assignments. Nets with pours are excluded.
+For inferred dimensions, Ocean can reserve different clearances per net. Two routed objects use the larger clearance. A stricter pad can reserve the project maximum. A positive local SMD clearance overrides the class where supported, subject to the board minimum. The pad setting takes precedence over its footprint setting. Explicit knobs and plane repair retain conservative spacing.
+
+The `classes` log entry lists the default gap and exceptions by net ID in millimeters. Explicitly assigned nets use at least the largest clearance of their assigned classes. For stricter pattern assignments, the supported subset is alphanumeric names with underscores, an optional leading `+`, and `?` wildcards in names starting with `+`. Unsupported selectors, legacy class membership lists or more than 32 exceptions fall back to the largest clearance. The grids share a budget of 16 million routing cells. If a level does not fit, its nets use a wider clearance. These rules do not implement arbitrary KiCad custom rules.
+
+### Focused checks
+
+```sh
+python3 benchmarks/check.py --demo-root "$DEMOS" --solver negotiated --pair-gap 0.15 \
+  --reference-net GND --repair-planes RoyalBlue54L-Feather One-Air-Max
+python3 benchmarks/check.py --demo-root "$DEMOS" --solver negotiated --pair-gap 0.15 \
+  --reference-net GND --rounds 160 --auto-feedback tinytapeout-demo
+python3 benchmarks/check.py --demo-root "$DEMOS" --solver negotiated --pair-gap 0.15 \
+  --reference-net GND --rounds 400 --auto-feedback kit-dev-coldfire-xilinx_5213
+```
+
+Keep these runs separate. Tiny Tapeout and ColdFire use additional KiCad feedback. ColdFire also uses a larger round budget. Feather exercises explicit USB assignments. Tiny Tapeout has three clearance levels, an RP2040 footprint override, solder jumpers and a net tie. One-Air-Max uses small custom anchors with off-center polygon lands. Even if every explicit copper goal is met, inspect the refilled plane and solder-mask findings.
+
+### Reading pair measurements
+
+- The matcher looks for a common name prefix and complementary `_P`/`_N`, `_DP`/`_DM`, `TXP`/`TXN`, `RXP`/`RXN`, `D+`/`D-`, `d+`/`d-` or `USB+`/`USB-` suffixes. These are candidates, not verified electrical assignments. Nets with pours are excluded.
 - Mismatch is the absolute difference in total planar track length, including branches. Parallel percentage counts same-layer parallel overlap with an edge gap up to 0.30 mm, weighted by length across both sides. A split or overlapping neighbor is counted only once per segment. Pairs missing a routed leg or named in KiCad opens are excluded from these aggregates. No tuning meanders are inserted. The shorter leg can grow, but not beyond the previous longer leg.
 - `--reference-net GND` refills another scratch project and samples the pair centerlines against immediately adjacent filled GND polygons on a 0.10 mm grid. This diagnostic covers all candidate copper, including partial routes. The longest unbacked run is per straight segment. A null result means no applicable samples, no matching fill, or a grid above the memory limit. A pour can be isolated. These numbers do not establish return continuity, delay, impedance or signal integrity. Extra quality checks run outside the routing timer.
 
@@ -59,7 +78,7 @@ To check a routed board independently:
 ./target/release/pcbmaxxin repair-planes routed.kicad_pcb -o repaired.kicad_pcb --json
 ```
 
-This step is for Ocean output with through vias. It refills a scratch copy, labels connected islands and searches from their boundaries on a 0.05 mm grid. It can add through vias and tracks. It does not move parts or change the project's rules. When the fine grid is unavailable or cannot improve the board, it tries same-layer tracks between existing contacts. That fallback avoids inner layers with another net's pours.
+This step is for Ocean output with through vias. It refills a scratch copy, labels connected islands and searches from their boundaries on a 0.05 mm grid. The flood includes dedicated inner power layers for connectivity but cannot place tracks on them. For zone-to-zone opens each front can search up to 80 mm of equivalent path cost instead of 30 mm. It can add through vias and tracks. It does not move parts or change the project's rules. When the fine grid is unavailable or cannot improve the board, it tries same-layer tracks between existing contacts. That fallback avoids inner layers with another net's pours.
 
 KiCad checks each batch after a refill. Failed batches are split and retried. A bridge must reduce opens without increasing the count on another net or adding a tracked finding. The thermal pass can instead reduce starved spokes with the same connectivity. The benchmark independently checks the exported board.
 
