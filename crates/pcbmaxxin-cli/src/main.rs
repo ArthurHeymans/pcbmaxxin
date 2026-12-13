@@ -188,6 +188,14 @@ enum Cmd {
         #[arg(long)]
         render: Option<PathBuf>,
     },
+    /// Estimate a plan locally. No board output, zone refill or KiCad verification.
+    Preview {
+        board: PathBuf,
+        #[arg(long)]
+        spec: PathBuf,
+        #[arg(long, default_value_t = 160)]
+        rounds: usize,
+    },
     /// Route named groups and publish only a verified candidate to a new board.
     Plan {
         board: PathBuf,
@@ -866,6 +874,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
+        Cmd::Preview { board, spec, rounds } => {
+            let report = pcbmaxxin_pnr::ocean::negotiated::plan::preview(&board, &spec, rounds)?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
         Cmd::Plan { board, spec, output, rounds } => {
             use std::fs;
             if output.extension().and_then(|s| s.to_str()) != Some("kicad_pcb") || output.try_exists()? {

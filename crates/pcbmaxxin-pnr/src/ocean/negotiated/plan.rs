@@ -102,7 +102,7 @@ impl Task {
         Rules::for_project(board, &knobs, project, base.pitch, true)
     }
 
-    fn measure(&self, board: &Board) -> Result<Value> {
+    fn geometry(&self, board: &Board) -> Result<Value> {
         let names = self.route.names();
         let mut lengths = vec![];
         let mut vias = vec![];
@@ -167,6 +167,12 @@ impl Task {
             out["parallel_mm"] = json!(metrics.parallel_mm);
             out["parallel_percent"] = json!(pct);
         }
+        Ok(out)
+    }
+
+    fn measure(&self, board: &Board) -> Result<Value> {
+        let mut out = self.geometry(board)?;
+        let names = self.route.names();
         if let Some(reference) = &self.reference {
             let mut coverage = vec![];
             for name in names {
@@ -193,15 +199,33 @@ impl Task {
     }
 }
 
+#[derive(Default, serde::Serialize)]
+struct Stages {
+    build: f64,
+    freeze: f64,
+    search: f64,
+    emit: f64,
+    local_check: f64,
+    kicad: f64,
+    repair: f64,
+}
+
+struct Pass<'a> {
+    rounds: usize,
+    plan: &'a Plan,
+    placement: tune::Placement,
+    stages: &'a mut Stages,
+}
+
 fn group(
     board: &mut Board,
     rules: &Rules,
     task: Option<&Task>,
     ids: &HashSet<u32>,
-    rounds: usize,
-    plan: &Plan,
-    placement: tune::Placement,
+    pass: &mut Pass<'_>,
 ) -> Result<usize> {
+    let (rounds, plan, placement) = (pass.rounds, pass.plan, pass.placement);
+    let build = Instant::now();
     let mut solver =
         Solver::new(board, rules).ok_or("unsupported layer stack or grid too large")?;
     let layers = task.map_or(&[][..], |t| &t.layers[..]);
@@ -210,7 +234,11 @@ fn group(
             return Err(format!("unavailable signal layer {layer}").into());
         }
     }
+    pass.stages.build += build.elapsed().as_secs_f64();
+    let freeze = Instant::now();
     solver.grid.freeze(board, rules, layers);
+    pass.stages.freeze += freeze.elapsed().as_secs_f64();
+    let search = Instant::now();
     let mut nets = selected_requests(&solver.grid, board, rules, |id| {
         ids.contains(&id) == task.is_some()
     });
@@ -277,6 +305,8 @@ fn group(
     {
         pair::negotiate(&mut solver, &mut nets, *gap_mm, *max_skew_mm, rounds.min(6));
     }
+    pass.stages.search += search.elapsed().as_secs_f64();
+    let emit = Instant::now();
     let mut tracks = Vec::new();
     let mut vias = Vec::new();
     for n in &nets {
@@ -299,14 +329,62 @@ fn group(
             );
         }
     }
+    pass.stages.emit += emit.elapsed().as_secs_f64();
+    let check = Instant::now();
+    if let Some(t) = task {
+        let goals: Vec<_> = nets
+            .iter()
+            .flat_map(|net| net.tasks.iter())
+            .filter_map(|job| {
+                let Goal::Pin(other) = job.goal else {
+                    return None;
+                };
+                Some(super::Pin2Pin {
+                    net_id: job.net,
+                    net_name: String::new(),
+                    src_xy: job.start.center,
+                    dst_xy: other.center,
+                    src_layers: job.start.terminal_mask,
+                    dst_layers: other.terminal_mask,
+                    hpwl: 0.,
+                })
+            })
+            .collect();
+        let circuit = super::Circuit::new(
+            board,
+            &solver.grid.layers,
+            &goals,
+            &Default::default(),
+            &[],
+            &[],
+        );
+        let state = circuit.measure(&tracks, &vias);
+        if state.failed != 0 {
+            return Err(format!(
+                "{:?}: {} disconnected explicit routes",
+                t.route.names(),
+                state.failed
+            )
+            .into());
+        }
+    }
     board.append_routes(tracks, vias);
+    if let Some(t) = task {
+        t.geometry(board)?;
+    }
+    pass.stages.local_check += check.elapsed().as_secs_f64();
     Ok(seeded)
 }
 
-/// The caller supplies a private sibling project for refill, never the input.
-pub fn run(input: &Path, spec: &Path, scratch: &Path, rounds: usize) -> Result<(Board, Value)> {
-    let start = Instant::now();
-    let plan: Plan = serde_json::from_slice(&fs::read(spec)?)?;
+struct Prepared<'a> {
+    board: Board,
+    knobs: Knobs,
+    base: Rules,
+    selected: HashSet<u32>,
+    groups: Vec<(&'a Task, HashSet<u32>, Rules)>,
+}
+
+fn prepare<'a>(input: &Path, plan: &'a Plan, rounds: usize) -> Result<Prepared<'a>> {
     if !(1..=1000).contains(&rounds) || (plan.tasks.is_empty() && plan.remaining == Remaining::Keep)
     {
         return Err("need 1..1000 rounds and at least one routing target".into());
@@ -334,6 +412,14 @@ pub fn run(input: &Path, spec: &Path, scratch: &Path, rounds: usize) -> Result<(
         {
             return Err("max_skew_mm must be non-negative".into());
         }
+        if let Some(reference) = &t.reference {
+            resolve(&board, &reference.net)?;
+            if !(0.0..=100.0).contains(&reference.min_percent)
+                || t.route.names().contains(&reference.net)
+            {
+                return Err("invalid reference net or coverage percentage".into());
+            }
+        }
         let mut ids = HashSet::new();
         for name in t.route.names() {
             let id = resolve(&board, name)?;
@@ -349,11 +435,6 @@ pub fn run(input: &Path, spec: &Path, scratch: &Path, rounds: usize) -> Result<(
     {
         return Err("shift_mm must be in (0, 1]".into());
     }
-    let original = board
-        .footprints
-        .iter()
-        .map(|fp| (fp.x, fp.y))
-        .collect::<Vec<_>>();
     match plan.remaining {
         Remaining::Keep => {
             if plan.shift_mm.is_some() {
@@ -366,58 +447,125 @@ pub fn run(input: &Path, spec: &Path, scratch: &Path, rounds: usize) -> Result<(
             board.strip_nets(&all)?;
         }
     }
-    // Running KiCad in the source directory can create local project state.
-    fs::copy(input, scratch)?;
-    let before = crate::drc::check(scratch, false)?;
-    let route = |board: &mut Board, placement| -> Result<_> {
-        let routing = Instant::now();
+    Ok(Prepared {
+        board,
+        knobs,
+        base,
+        selected,
+        groups,
+    })
+}
+
+impl Prepared<'_> {
+    fn route(&mut self, pass: &mut Pass<'_>) -> Result<usize> {
+        let board = &mut self.board;
         let mut seeded = 0;
         let initial = (board.segments.len(), board.vias.len());
-        for (task, ids, rules) in &groups {
-            seeded += group(board, rules, Some(task), ids, rounds, &plan, placement)?;
+        for (task, ids, rules) in &self.groups {
+            seeded += group(board, rules, Some(task), ids, pass)?;
         }
-        if plan.remaining == Remaining::Route {
-            seeded += group(board, &base, None, &selected, rounds, &plan, placement)?;
+        if pass.plan.remaining == Remaining::Route {
+            seeded += group(board, &self.base, None, &self.selected, pass)?;
         }
         if (board.segments.len(), board.vias.len()) == initial {
             return Err("no copper routed".into());
         }
+        Ok(seeded)
+    }
+}
+
+/// No output board or verified state can escape a local preview.
+pub fn preview(input: &Path, spec: &Path, rounds: usize) -> Result<Value> {
+    let start = Instant::now();
+    let plan: Plan = serde_json::from_slice(&fs::read(spec)?)?;
+    let mut prepared = prepare(input, &plan, rounds)?;
+    let mut stages = Stages::default();
+    let seeded = prepared.route(&mut Pass {
+        rounds,
+        plan: &plan,
+        placement: tune::Placement::First,
+        stages: &mut stages,
+    })?;
+    let tasks = plan
+        .tasks
+        .iter()
+        .map(|t| t.geometry(&prepared.board))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(
+        json!({"verified":false,"tasks":tasks,"guided_routes":seeded,"stages_seconds":stages,"preview_seconds":start.elapsed().as_secs_f64()}),
+    )
+}
+
+/// The caller supplies a private sibling project for refill, never the input.
+pub fn run(input: &Path, spec: &Path, scratch: &Path, rounds: usize) -> Result<(Board, Value)> {
+    let start = Instant::now();
+    let plan: Plan = serde_json::from_slice(&fs::read(spec)?)?;
+    let mut prepared = prepare(input, &plan, rounds)?;
+    let mut stages = Stages::default();
+    let original = prepared
+        .board
+        .footprints
+        .iter()
+        .map(|fp| (fp.x, fp.y))
+        .collect::<Vec<_>>();
+    // Defer baseline DRC until local geometry accepts a candidate.
+    let mut before = None;
+    let mut route = |prepared: &mut Prepared<'_>, placement| -> Result<_> {
+        let routing = Instant::now();
+        let seeded = prepared.route(&mut Pass {
+            rounds,
+            plan: &plan,
+            placement,
+            stages: &mut stages,
+        })?;
         let route_seconds = routing.elapsed().as_secs_f64();
+        let board = &mut prepared.board;
+        let check = Instant::now();
+        if before.is_none() {
+            fs::copy(input, scratch)?;
+            before = Some(crate::drc::check(scratch, false)?);
+        }
         board.save(scratch)?;
         let mut checked = crate::drc::refill_copy(scratch)?;
+        stages.kicad += check.elapsed().as_secs_f64();
         // Never allow plane repair to touch preserved copper or a named net.
         if plan.remaining == Remaining::Route
-            && groups.is_empty()
+            && prepared.groups.is_empty()
             && (checked.report.unconnected_count != 0 || !checked.thermals.is_empty())
         {
-            super::super::planes::repair_checked(board, input, &knobs)?;
+            let repair = Instant::now();
+            super::super::planes::repair_checked(board, input, &prepared.knobs)?;
             board.save(scratch)?;
             checked = crate::drc::refill_copy(scratch)?;
+            stages.repair += repair.elapsed().as_secs_f64();
         }
-        Ok((seeded, route_seconds, checked))
+        let valid = checked.validate_against(before.as_ref().unwrap());
+        Ok((seeded, route_seconds, checked, valid))
     };
-    let attempt = |board: &mut Board| -> Result<_> {
+    let mut attempt = |prepared: &mut Prepared<'_>| -> Result<_> {
         let try_other_end = plan.remaining == Remaining::Keep
             && plan
                 .tasks
                 .iter()
                 .any(|t| matches!(t.route, Route::Pair { .. } | Route::Bus { .. }));
-        let retry = try_other_end.then(|| board.clone());
-        let (mut seeded, mut route_seconds, mut checked) = route(board, tune::Placement::First)?;
+        let retry = try_other_end.then(|| prepared.board.clone());
+        let (mut seeded, mut route_seconds, mut checked, mut valid) =
+            route(prepared, tune::Placement::First)?;
         if checked.report.unconnected_count > 0
-            && let Some(mut other) = retry
+            && let Some(other) = retry
         {
             eprintln!(
                 "[plan] {} opens after refill, trying alternate tuning locations",
                 checked.report.unconnected_count
             );
-            let (count, elapsed, report) = route(&mut other, tune::Placement::Opposite)?;
+            prepared.board = other;
+            let (count, elapsed, report, result) = route(prepared, tune::Placement::Opposite)?;
+            valid = result;
             route_seconds += elapsed;
             seeded = count;
             checked = report;
-            *board = other;
         }
-        checked.validate_against(&before)?;
+        valid?;
         let refilled = Board::load(scratch)?;
         let tasks = plan
             .tasks
@@ -428,15 +576,15 @@ pub fn run(input: &Path, spec: &Path, scratch: &Path, rounds: usize) -> Result<(
     };
     // Try fixed placement first. Never reuse old routes or search indices
     // after moving pads. An already verified solution needs no displacement.
-    let retry = plan.shift_mm.map(|mm| (mm, board.clone()));
-    let (seeded, route_seconds, drc, tasks) = match attempt(&mut board) {
+    let retry = plan.shift_mm.map(|mm| (mm, prepared.board.clone()));
+    let (seeded, route_seconds, drc, tasks) = match attempt(&mut prepared) {
         Ok(report) => report,
         Err(first) => {
             let Some((mm, mut trial)) = retry else {
                 return Err(first);
             };
             eprintln!("[plan] fixed placement failed: {first}");
-            super::shift_passives(&mut trial, &base, &knobs, mm)?;
+            super::shift_passives(&mut trial, &prepared.base, &prepared.knobs, mm)?;
             if trial
                 .footprints
                 .iter()
@@ -445,11 +593,11 @@ pub fn run(input: &Path, spec: &Path, scratch: &Path, rounds: usize) -> Result<(
             {
                 return Err(first);
             }
-            let result = attempt(&mut trial)?;
-            board = trial;
-            result
+            prepared.board = trial;
+            attempt(&mut prepared)?
         }
     };
+    let board = prepared.board;
     let moved: Vec<_> = board
         .footprints
         .iter()
@@ -457,6 +605,6 @@ pub fn run(input: &Path, spec: &Path, scratch: &Path, rounds: usize) -> Result<(
         .filter(|(fp, old)| (fp.x, fp.y) != *old)
         .map(|(fp, old)| json!({"ref":fp.refdes,"before":old,"after":[fp.x,fp.y]}))
         .collect();
-    let report = json!({"guided_routes":seeded,"tasks":tasks,"moved":moved,"drc":drc,"routing_seconds":route_seconds,"verified_seconds":start.elapsed().as_secs_f64()});
+    let report = json!({"verified":true,"stages_seconds":stages,"guided_routes":seeded,"tasks":tasks,"moved":moved,"drc":drc,"routing_seconds":route_seconds,"verified_seconds":start.elapsed().as_secs_f64()});
     Ok((board, report))
 }
