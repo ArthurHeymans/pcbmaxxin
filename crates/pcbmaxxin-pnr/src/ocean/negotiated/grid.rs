@@ -196,6 +196,7 @@ pub(super) struct Grid {
     diagonal: Vec<[u32; 2]>,
     // Offsets relative to the center of a straight track and a through hole.
     wire: Vec<(isize, isize, bool)>,
+    fringe: [Vec<(isize, isize, bool)>; 9],
     drill: Vec<(isize, isize, bool)>,
 }
 
@@ -347,6 +348,7 @@ impl Grid {
             solid: vec![],
             diagonal: vec![],
             wire: vec![],
+            fringe: Default::default(),
             drill: vec![],
         };
         let radius = rules.width / 2.;
@@ -654,6 +656,20 @@ impl Grid {
                 }
             }
         }
+        // Consecutive wire samples overlap. For each unit step retain only
+        // offsets not covered by the previous sample. A drill-only exclusion
+        // there does not cover a wire exclusion here. wire is in (y, x) order.
+        for (i, fringe) in grid.fringe.iter_mut().enumerate() {
+            let (dx, dy) = ((i % 3) as isize - 1, (i / 3) as isize - 1);
+            for &(x, y, wire) in &grid.wire {
+                let prev = grid
+                    .wire
+                    .binary_search_by_key(&(y + dy, x + dx), |&(u, v, _)| (v, u));
+                if !prev.is_ok_and(|j| !wire || grid.wire[j].2) {
+                    fringe.push((x, y, wire));
+                }
+            }
+        }
         grid.cells = cells;
         grid.solid = solid;
         grid.diagonal = diagonal;
@@ -781,11 +797,31 @@ impl Grid {
             }
         }
     }
-    pub fn halo(&self, id: usize, mut f: impl FnMut(usize)) {
+    pub fn halo(&self, id: usize, f: impl FnMut(usize)) {
+        self.step_halo(id, None, f);
+    }
+
+    pub fn step_halo(&self, id: usize, previous: Option<usize>, mut f: impl FnMut(usize)) {
         let center = id % self.area;
         let (x, y) = ((center % self.nx) as isize, (center / self.nx) as isize);
         let via = id >= self.holes;
-        for &(dx, dy, wire) in if via { &self.drill } else { &self.wire } {
+        let offsets = if via {
+            &self.drill
+        } else if let Some(prev) = previous
+            && prev / self.area == id / self.area
+        {
+            let prev = prev % self.area;
+            let dx = x - (prev % self.nx) as isize;
+            let dy = y - (prev / self.nx) as isize;
+            if dx.abs() <= 1 && dy.abs() <= 1 {
+                &self.fringe[(4 + dx + 3 * dy) as usize]
+            } else {
+                &self.wire
+            }
+        } else {
+            &self.wire
+        };
+        for &(dx, dy, wire) in offsets {
             let (xx, yy) = ((x + dx) as usize, (y + dy) as usize);
             if xx >= self.nx || yy >= self.ny {
                 continue;

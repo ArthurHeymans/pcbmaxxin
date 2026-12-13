@@ -1085,8 +1085,9 @@ impl<'a> Solver<'a> {
     fn stamp(grid: &Grid, stamp: &mut [bool], paths: &[Path]) -> Vec<u32> {
         let mut halo = Vec::new();
         for p in paths {
+            let mut previous = None;
             for cell in p.used() {
-                grid.halo(cell, |i| {
+                grid.step_halo(cell, previous.replace(cell), |i| {
                     if !stamp[i] {
                         stamp[i] = true;
                         halo.push(i as u32);
