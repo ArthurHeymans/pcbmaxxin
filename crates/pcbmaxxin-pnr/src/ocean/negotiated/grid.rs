@@ -401,7 +401,10 @@ impl Grid {
                 } else {
                     clr
                 };
-                let margin = via.max(radius + pitch * std::f64::consts::SQRT_2) + gap;
+                // A pad override can relax copper spacing, not the board's
+                // clearance from the drilled hole to foreign copper.
+                let via_limit = (via + gap).max(rules.drill * 0.5 + rules.hole_clearance);
+                let margin = via_limit.max(radius + pitch * std::f64::consts::SQRT_2 + gap);
                 let layers = if pad.thru_hole {
                     bit_all
                 } else if pad.copper_side.unwrap_or(fp.side) == Side::Front {
@@ -452,12 +455,14 @@ impl Grid {
                                 }
                             }
                         }
-                        if dist < via + gap - 1e-7 {
+                        if dist < via_limit - 1e-7 {
                             // The annulus may meet its own copper. The drill
                             // must still stay outside the solder mask opening.
                             let outside = rules.annulus == super::Annulus::AllowContact
                                 && dist >= rules.drill * 0.5 + pad.mask_margin.max(0.) + 0.020;
-                            let allowed = if !pad.thru_hole && (pad.heatsink || outside) {
+                            let allowed = if dist >= via + gap - 1e-7
+                                || (!pad.thru_hole && (pad.heatsink || outside))
+                            {
                                 pad.net_id
                             } else {
                                 0
