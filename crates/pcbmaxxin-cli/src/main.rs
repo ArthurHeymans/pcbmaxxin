@@ -250,16 +250,29 @@ fn load_knobs(path: Option<&PathBuf>) -> Result<Knobs, Box<dyn std::error::Error
 }
 
 fn stage_rules(input: &std::path::Path, output: &std::path::Path) -> std::io::Result<()> {
+    // KiCad resolves rules by board stem. Validate both files before copying
+    // either: an extra destination rule is a conflict even for standalone inputs.
+    let mut missing = Vec::new();
     for ext in ["kicad_pro", "kicad_dru"] {
         let src = input.with_extension(ext);
         let dst = output.with_extension(ext);
-        if src != dst && src.try_exists()? {
-            if !dst.try_exists()? {
-                std::fs::copy(&src, &dst)?;
-            } else if std::fs::read(&src)? != std::fs::read(&dst)? {
+        if output == dst {
+            return Err(std::io::Error::other("board output would overwrite project rules"));
+        }
+        if src == dst {
+            continue;
+        }
+        if dst.try_exists()? {
+            if !src.try_exists()? || std::fs::read(&src)? != std::fs::read(&dst)? {
                 return Err(std::io::Error::other(format!("conflicting project rules: {}", dst.display())));
             }
+        } else if src.try_exists()? {
+            missing.push((src, dst));
         }
+    }
+    for (src, dst) in missing {
+        let mut file = std::fs::File::create_new(dst)?;
+        std::io::copy(&mut std::fs::File::open(src)?, &mut file)?;
     }
     Ok(())
 }
@@ -377,6 +390,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let (before, _) = evaluate_board(&board, &knobs);
             let summary = run_placement(&mut board, &knobs, seeds, gpu)?;
             let (after, cong) = evaluate_board(&board, &knobs);
+            stage_rules(&board_path, &output)?;
             board.save(&output)?;
 
             if let Some(png_path) = render {
@@ -444,6 +458,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 None
             };
+            stage_rules(&board_path, &output)?;
             board.save(&output)?;
             let (metrics, cong) = evaluate_board(&board, &knobs);
 
@@ -547,6 +562,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             let res = run_template_fanout(&board, &knobs);
             board.append_routes(res.segments, res.vias);
+            stage_rules(&board_path, &output)?;
             board.save(&output)?;
             let (metrics, _) = evaluate_board(&board, &knobs);
             if let Some(png_path) = render {
@@ -854,6 +870,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 let drc_str = if drc {
                     let out_p = tmp_dir.join(format!("routed-{name}"));
+                    stage_rules(board_path, &out_p)?;
                     b_route.save(&out_p)?;
                     match run_kicad_drc(&out_p) {
                         Ok(r) => format!("{} / {}", r.violation_count, r.unconnected_count),
