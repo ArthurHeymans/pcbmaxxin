@@ -18,6 +18,7 @@ const DIRS: [(isize, isize, u32); 8] = [
 #[derive(Clone, Copy)]
 pub(super) enum Mode<'a> {
     Negotiate(u32),
+    Guided(&'a super::plan::guide::Corridor),
     // Rescue tries both directions explicitly, even on dense boards.
     Rescue(u32),
     Legal,
@@ -33,6 +34,7 @@ impl Mode<'_> {
         }
         match self {
             Self::Legal | Self::Follow { .. } => (cell.demand == 0).then_some(0),
+            Self::Guided(_) => Some(6 * u32::from(cell.demand.min(4))),
             Self::Negotiate(price) | Self::Rescue(price) => {
                 Some(cell.history as u32 + price * (cell.demand as u32).min(4))
             }
@@ -333,6 +335,7 @@ impl Search {
                     continue;
                 };
                 let separation = match mode {
+                    Mode::Guided(corridor) => corridor.cost(u, v, layer),
                     Mode::Follow { field, weight } => {
                         u32::from(field[next]) * u32::from(weight) / 10
                     }

@@ -188,6 +188,16 @@ enum Cmd {
         #[arg(long)]
         render: Option<PathBuf>,
     },
+    /// Route named groups and publish only a verified candidate to a new board.
+    Plan {
+        board: PathBuf,
+        #[arg(long)]
+        spec: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(long, default_value_t = 160)]
+        rounds: usize,
+    },
     /// Run kicad-cli DRC and report structured violation counts
     Drc { board: PathBuf },
     /// Benchmark CPU vs GPU placement and routing across one or more KiCad boards
@@ -856,6 +866,33 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
+        Cmd::Plan { board, spec, output, rounds } => {
+            use std::fs;
+            if output.extension().and_then(|s| s.to_str()) != Some("kicad_pcb") || output.try_exists()? {
+                return Err("plan requires a new .kicad_pcb output".into());
+            }
+            let tmp = std::env::temp_dir().join(format!("pcbmaxxin-plan-{}", std::process::id()));
+            fs::create_dir(&tmp)?;
+            let scratch = tmp.join("candidate.kicad_pcb");
+            let result = (|| -> Result<_, Box<dyn std::error::Error>> {
+                stage_rules(&board, &scratch)?;
+                let (candidate, report) = pcbmaxxin_pnr::ocean::negotiated::plan::run(
+                    &board, &spec, &scratch, rounds,
+                )?;
+                // Publish the original CST edits, not KiCad's normalized scratch copy.
+                candidate.save(&scratch)?;
+                stage_rules(&board, &output)?;
+                let mut src = fs::File::open(&scratch)?;
+                let mut dst = fs::File::create_new(&output)?;
+                if let Err(e) = std::io::copy(&mut src, &mut dst) {
+                    let _ = fs::remove_file(&output);
+                    return Err(e.into());
+                }
+                Ok(report)
+            })();
+            let _ = fs::remove_dir_all(&tmp);
+            println!("{}", serde_json::to_string_pretty(&result?)?);
+        }
         Cmd::Drc { board } => {
             let report = run_kicad_drc(&board)?;
             if cli.json {

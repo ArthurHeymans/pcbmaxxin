@@ -654,6 +654,65 @@ impl Grid {
         grid.diagonal = diagonal;
         Some(grid)
     }
+    /// Existing copper is continuous, not snapped to the new lattice. For a
+    /// wire crossing between samples, allow for half a diagonal step along
+    /// the moving segment. Through drills see obstacles on every layer.
+    pub(super) fn freeze(&mut self, board: &Board, rules: &Rules, allowed: &[String]) {
+        let mut cells = std::mem::take(&mut self.cells);
+        let swept = |radius: f64| radius.hypot(self.pitch * std::f64::consts::FRAC_1_SQRT_2);
+        for (i, layer) in self.layers.iter().enumerate() {
+            if !allowed.is_empty() && !allowed.contains(layer) {
+                for c in &mut cells[i * self.area..(i + 1) * self.area] {
+                    c.block(0);
+                }
+            }
+        }
+        let via = (rules.diameter * 0.5 + rules.clearance)
+            .max(rules.drill * 0.5 + rules.hole_clearance);
+        for s in &board.segments {
+            let layer = self.layers.iter().position(|l| *l == s.layer);
+            let wire = swept((rules.width + s.width) * 0.5 + rules.clearance);
+            let hole = via + s.width * 0.5;
+            let r = wire.max(hole);
+            self.visit(
+                ((s.x0 + s.x1) * 0.5, (s.y0 + s.y1) * 0.5),
+                ((s.x1 - s.x0).abs() * 0.5 + r, (s.y1 - s.y0).abs() * 0.5 + r),
+                |i, (x, y)| {
+                    let d = pt_seg_dist((x, y), (s.x0, s.y0), (s.x1, s.y1));
+                    if d < wire && let Some(l) = layer {
+                        cells[l * self.area + i].block(0);
+                    }
+                    if d < hole {
+                        cells[self.holes + i].block(0);
+                    }
+                },
+            );
+        }
+        for v in &board.vias {
+            let land = (v.size * 0.5 + rules.clearance).max(v.drill * 0.5 + rules.hole_clearance);
+            let wire = swept(rules.width * 0.5 + land);
+            let hole = (via + v.size * 0.5)
+                .max(rules.diameter * 0.5 + land)
+                .max((rules.drill + v.drill) * 0.5 + rules.drill_spacing);
+            let r = wire.max(hole);
+            self.visit((v.x, v.y), (r, r), |i, (x, y)| {
+                let d = (x - v.x).hypot(y - v.y);
+                if d < wire {
+                    for l in 0..self.layers.len() {
+                        cells[l * self.area + i].block(0);
+                    }
+                }
+                if d < hole {
+                    cells[self.holes + i].block(0);
+                }
+            });
+        }
+        self.cells = cells;
+        for grid in &mut self.wider {
+            grid.freeze(board, rules, allowed);
+        }
+    }
+
     pub fn free_for_wire(&self, id: usize, net: u32) -> bool {
         let c = self.cells[id];
         !self.solid[id % self.area] && c.demand == 0 && (c.owner == 0 || c.owner == net)

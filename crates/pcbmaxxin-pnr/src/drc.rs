@@ -25,6 +25,8 @@ struct RawDrc {
 #[derive(Deserialize)]
 struct RawItem {
     #[serde(default)]
+    severity: String,
+    #[serde(default)]
     description: String,
     #[serde(rename = "type", default)]
     kind: String,
@@ -73,14 +75,30 @@ pub(crate) struct Thermal {
     pub item: String,
 }
 
+type Findings = BTreeMap<(String, Vec<String>), usize>;
+
 pub(crate) struct Checked {
     pub report: DrcReport,
     pub open_items: BTreeMap<String, Vec<[Endpoint; 2]>>,
     pub thermals: Vec<Thermal>,
-    violations: BTreeMap<(String, Vec<String>), usize>,
+    violations: Findings,
+    blocking: Findings,
 }
 
 impl Checked {
+    pub(crate) fn validate_against(&self, before: &Self) -> Result<(), PnrError> {
+        if self.report.unconnected_count != 0 {
+            return Err(PnrError::Drc(format!("{} open connections after refill: {:?}",
+                self.report.unconnected_count, self.open_items.keys().take(6).collect::<Vec<_>>())));
+        }
+        for (item, count) in &self.blocking {
+            if *count > before.blocking.get(item).copied().unwrap_or(0) {
+                return Err(PnrError::Drc(format!("new {}: {}", item.0, item.1.join(", "))));
+            }
+        }
+        Ok(())
+    }
+
     pub fn improves(&self, before: &Self) -> bool {
         (self.report.unconnected_count < before.report.unconnected_count
             || (self.report.unconnected_count == before.report.unconnected_count
@@ -108,7 +126,7 @@ pub(crate) fn refill_copy(path: &Path) -> Result<Checked, PnrError> {
     check(path, true)
 }
 
-fn check(board_path: &Path, save: bool) -> Result<Checked, PnrError> {
+pub(crate) fn check(board_path: &Path, save: bool) -> Result<Checked, PnrError> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let tmp = std::env::temp_dir().join(format!(
@@ -153,6 +171,7 @@ pub(crate) fn parse_report(text: &str) -> Result<Checked, PnrError> {
 
     let mut by_type = BTreeMap::new();
     let mut violations = BTreeMap::new();
+    let mut blocking = BTreeMap::new();
     let mut thermals = Vec::new();
     for item in &raw.violations {
         if item.kind == "starved_thermal"
@@ -180,6 +199,9 @@ pub(crate) fn parse_report(text: &str) -> Result<Checked, PnrError> {
             })
             .collect();
         objects.sort();
+        if item.severity != "warning" || matches!(item.kind.as_str(), "track_dangling" | "via_dangling") {
+            *blocking.entry((item.kind.clone(), objects.clone())).or_insert(0) += 1;
+        }
         *violations.entry((item.kind.clone(), objects)).or_insert(0) += 1;
     }
 
@@ -211,6 +233,7 @@ pub(crate) fn parse_report(text: &str) -> Result<Checked, PnrError> {
         thermals,
         open_items,
         violations,
+        blocking,
     })
 }
 

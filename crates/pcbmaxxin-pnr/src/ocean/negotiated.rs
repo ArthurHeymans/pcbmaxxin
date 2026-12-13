@@ -4,6 +4,7 @@
 mod escape;
 mod grid;
 pub(super) mod islands;
+pub mod plan;
 mod search;
 use super::{Board, Circuit, Knobs, OceanSummary, Pin2Pin, TrackSegment, Via};
 pub use escape::shift_passives;
@@ -805,12 +806,16 @@ impl Net {
 }
 
 fn requests(grid: &Grid, board: &Board, rules: &Rules) -> Vec<Net> {
+    selected_requests(grid, board, rules, |_| true)
+}
+
+fn selected_requests(grid: &Grid, board: &Board, rules: &Rules, include: impl Fn(u32) -> bool) -> Vec<Net> {
     let pairs = differential_pairs(board);
     let mut groups = BTreeMap::<u32, Vec<Pin>>::new();
     let all = (1 << grid.layers.len()) - 1;
     for fp in &board.footprints {
         for pad in &fp.pads {
-            if pad.net_id == 0 {
+            if pad.net_id == 0 || !include(pad.net_id) {
                 continue;
             }
             let grid = grid.for_net(pad.net_id);
