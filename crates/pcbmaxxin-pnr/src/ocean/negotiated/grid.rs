@@ -273,6 +273,21 @@ impl Grid {
         Some(grid)
     }
 
+    pub(super) fn pad_phase(board: &Board, pitch: f64) -> [f64; 2] {
+        let mut offsets = [[0usize; 100]; 2];
+        for fp in &board.footprints {
+            for pad in &fp.pads {
+                let (x, y) = fp.pad_world_pos(pad);
+                for (i, p) in [x, y].into_iter().enumerate() {
+                    offsets[i][((p.rem_euclid(pitch) / pitch * 100.).round() as usize) % 100] += 1;
+                }
+            }
+        }
+        offsets.map(|axis| {
+            axis.iter().enumerate().max_by_key(|(_, n)| *n).unwrap().0 as f64 * pitch / 100.
+        })
+    }
+
     fn build(board: &Board, rules: &Rules, gap: Option<f64>, layers: Vec<String>) -> Option<Self> {
         if !(2..=8).contains(&layers.len()) || layers.first()? != "F.Cu" || layers.last()? != "B.Cu"
         {
@@ -288,25 +303,9 @@ impl Grid {
         }
         // Fit the routing lattice to pad rows, not to the location of the
         // surrounding sheet. Keep the two axes independent.
-        let mut offsets = [[0usize; 100]; 2];
-        for fp in &board.footprints {
-            for pad in &fp.pads {
-                let (x, y) = fp.pad_world_pos(pad);
-                for (i, p) in [x, y].into_iter().enumerate() {
-                    offsets[i][((p.rem_euclid(pitch) / pitch * 100.).round() as usize) % 100] += 1;
-                }
-            }
-        }
+        let phases = Self::pad_phase(board, pitch);
         let origin = |start: f64, i: usize| {
-            let phase = offsets[i]
-                .iter()
-                .enumerate()
-                .max_by_key(|(_, n)| *n)
-                .unwrap()
-                .0 as f64
-                * pitch
-                / 100.;
-            let phase = rules.lead_phase[i].unwrap_or(phase);
+            let phase = rules.lead_phase[i].unwrap_or(phases[i]);
             start - (start - phase).rem_euclid(pitch)
         };
         let plane_cost = layers

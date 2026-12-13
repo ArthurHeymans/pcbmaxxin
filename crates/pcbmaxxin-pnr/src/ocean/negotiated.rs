@@ -351,8 +351,11 @@ impl Rules {
         };
         let mut lead_phase = [None; 2];
         let mut pitch = pitch;
-        if matches!(source, Dimensions::FromBoard) && !dense && classes.is_none()
-            && let Some((aligned, phase)) = escape::align_leads(board, pitch, width, clearance, pad_floor)
+        if matches!(source, Dimensions::FromBoard)
+            && !dense
+            && classes.is_none()
+            && let Some((aligned, phase)) =
+                escape::align_leads(board, pitch, width, clearance, pad_floor)
         {
             pitch = aligned;
             lead_phase = phase;

@@ -43,7 +43,7 @@ pub(super) fn align_leads(
                 let period = run[1] - run[0];
                 let slack = 2 * period - land - nm(width) - 2 * gap;
                 if period > 0 && run[2] - run[1] == period && (0..nm(pitch)).contains(&slack) {
-                    critical.push((period, axis, run[1]));
+                    critical.push((period, axis, run[1], slack));
                 }
             }
         }
@@ -51,8 +51,22 @@ pub(super) fn align_leads(
     if critical.len() < 4 {
         return None;
     }
+    let old_phase = Grid::pad_phase(board, pitch);
+    let blocked = |pitch: f64, phase: [f64; 2]| {
+        critical
+            .iter()
+            .filter(|&&(_, axis, pos, slack)| {
+                let d = (pos as f64 / 1e6 - phase[axis]).rem_euclid(pitch);
+                2. * d.min(pitch - d) * 1e6 > slack as f64 + 0.1
+            })
+            .count()
+    };
+    let before = blocked(pitch, old_phase);
+    if before == 0 {
+        return None;
+    }
     let mut periods = BTreeMap::new();
-    for &(p, _, _) in &critical {
+    for &(p, _, _, _) in &critical {
         *periods.entry(p).or_insert(0usize) += 1;
     }
     let (period, _) = periods.into_iter().max_by_key(|&(_, count)| count)?;
@@ -66,7 +80,7 @@ pub(super) fn align_leads(
     }
     let phase = [0, 1].map(|axis| {
         let mut votes = BTreeMap::new();
-        for &(p, a, pos) in &critical {
+        for &(p, a, pos, _) in &critical {
             if p == period && a == axis {
                 *votes
                     .entry((pos * steps).rem_euclid(period))
@@ -78,7 +92,9 @@ pub(super) fn align_leads(
             .max_by_key(|&(_, count)| count)
             .map(|(pos, _)| pos as f64 / steps as f64 / 1e6)
     });
-    Some((fine, phase))
+    let fallback = Grid::pad_phase(board, fine);
+    let after = blocked(fine, [0, 1].map(|i| phase[i].unwrap_or(fallback[i])));
+    (after < before).then_some((fine, phase))
 }
 
 // A closed pocket without a drill site can only connect to a pin in
