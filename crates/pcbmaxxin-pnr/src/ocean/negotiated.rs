@@ -1299,6 +1299,104 @@ impl<'a> Solver<'a> {
         }
     }
 
+    // Outer-layer pours use a pin tree, not the inner-plane fanout jobs.
+    // Replace a contested tree edge by a different edge across the same cut.
+    // No terminal is discarded and the old path cannot seed a different job.
+    fn exchange_tree(&mut self, net: &mut Net, attempt: usize) -> usize {
+        if !(2..=512).contains(&net.tasks.len())
+            || net.routable.len() != net.tasks.len()
+            || net.tasks.iter().any(|j| !matches!(j.goal, Goal::Pin(_)))
+        {
+            return 0;
+        }
+        let cells = &self.grid.for_net(net.id).cells;
+        let mut contested: Vec<_> = net
+            .route
+            .paths
+            .iter()
+            .filter(|p| p.used().any(|id| cells[id].demand > 1))
+            .map(|p| p.task)
+            .collect();
+        contested.truncate(8);
+        if contested.is_empty() {
+            return 0;
+        }
+        let key = |p: Pin| (p.cell, p.terminal_mask);
+        let mut vertices = BTreeMap::new();
+        for job in &net.tasks {
+            vertices.insert(key(job.start), job.start);
+            if let Goal::Pin(other) = job.goal {
+                vertices.insert(key(other), other);
+            }
+        }
+        if vertices.len() != net.tasks.len() + 1 {
+            return 0;
+        }
+        let mut changed = 0;
+        for index in contested {
+            let job = net.tasks[index];
+            let Goal::Pin(end) = job.goal else {
+                continue;
+            };
+            let mut side = HashSet::from([key(job.start)]);
+            loop {
+                let size = side.len();
+                for (i, j) in net.tasks.iter().enumerate() {
+                    if i == index {
+                        continue;
+                    }
+                    let Goal::Pin(p) = j.goal else {
+                        continue;
+                    };
+                    if side.contains(&key(j.start)) || side.contains(&key(p)) {
+                        side.extend([key(j.start), key(p)]);
+                    }
+                }
+                if side.len() == size {
+                    break;
+                }
+            }
+            if side.contains(&key(end)) {
+                continue;
+            }
+            let mut alternatives = Vec::new();
+            for a in vertices.values().filter(|p| side.contains(&key(**p))) {
+                for b in vertices.values().filter(|p| !side.contains(&key(**p))) {
+                    if key(*a) == key(job.start) && key(*b) == key(end) {
+                        continue;
+                    }
+                    let cost = (a.center.0 - b.center.0).hypot(a.center.1 - b.center.1)
+                        + if a.mask & b.mask == 0 {
+                            self.rules.diameter * 2.
+                        } else {
+                            0.
+                        };
+                    alternatives.push((cost, *a, *b));
+                }
+            }
+            alternatives.sort_by(|a, b| a.0.total_cmp(&b.0));
+            // Every pass starts from the original seed. Do not retry the
+            // very same tree after a partial improvement on the first pass.
+            if let Some(&(_, a, b)) =
+                alternatives.get(attempt.min(alternatives.len().saturating_sub(1)))
+            {
+                net.tasks[index] = Job {
+                    net: net.id,
+                    start: a,
+                    goal: Goal::Pin(b),
+                    crossover: None,
+                };
+                changed += 1;
+            }
+        }
+        if changed > 0 {
+            net.route.occupy(&mut self.grid, false);
+            net.route = NetRoute::default();
+            net.contested = usize::MAX;
+        }
+        changed
+    }
+
     // KiCad can name different points along the same broken branch after
     // a refill. A nearby unrelated pad is not necessarily its terminal.
     fn add_bridges(&self, nets: &mut [Net], feedback: &PlaneFeedback) -> usize {
@@ -1391,7 +1489,24 @@ impl<'a> Solver<'a> {
         };
         if !feedback.pairs.is_empty() {
             self.restart(nets, &saved);
-            if self.add_bridges(nets, feedback) > 0 {
+            let mut added = self.add_bridges(nets, feedback);
+            for n in nets.iter_mut() {
+                if feedback
+                    .unlocated
+                    .contains(&self.board.net_name_by_id[&n.id])
+                    && self.board.pours.contains_key(&n.id)
+                {
+                    let changed = self.exchange_tree(n, feedback.reports.saturating_sub(1));
+                    if changed > 0 {
+                        eprintln!(
+                            "[feedback] changed {changed} tree edges on {}",
+                            self.board.net_name_by_id[&n.id]
+                        );
+                    }
+                    added += changed;
+                }
+            }
+            if added > 0 {
                 // The old conflicts describe a different set of jobs. Keep
                 // a small tie-breaking bias, not a wall around a new goal.
                 for c in self.grid.banks_mut().flatten() {
