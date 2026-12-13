@@ -24,6 +24,25 @@ python3 benchmarks/check.py --upgrade-copy --rounds 8 --solver negotiated hackrf
 
 `ulx3s.kicad_pro` reproduces the previous standalone 5 mil evaluation profile. It is not the upstream project file. The original boards are not equally clean: the reference STM32H7 already has two opens, and USB GbE and ULX3S have pre-existing electrical errors. The test still requires zero opens on the output.
 
+## External projects
+
+`olimex.sha256` pins ten board/project pairs by source revision and content digest. Download them into a fresh directory, not into the repository. The files retain the licenses of their upstream projects. No board data is distributed here.
+
+```sh
+export EXTERNAL=$(mktemp -d)
+while read -r hash url; do
+  name=${url##*/}
+  curl -fsSL "$url" -o "$EXTERNAL/$name" || exit 1
+  (cd "$EXTERNAL" && printf '%s  %s\n' "$hash" "$name" | sha256sum -c -) || exit 1
+done < benchmarks/olimex.sha256
+python3 benchmarks/check.py --boards "$EXTERNAL" --solver negotiated --timeout 15 --quality \
+  RVPC_Rev_B ESP32-EVB_Rev_L
+python3 benchmarks/check.py --boards "$EXTERNAL" --solver negotiated --timeout 15 --quality \
+  --upgrade-copy Neo6502_Rev_B ESP32-S3-DevKit-LiPo_Rev_B
+```
+
+Keep these four development cases separate from the other six reserved projects. The second command normalizes legacy modules on staged copies. Compare the same normalization on both sides. A timeout counts as a failure. The ESP32-S3 case tests drill clearance near pads with local copper clearance overrides. Check `ocean.new_errors.hole_clearance` independently of opens and thermal issues. Use a longer timeout to diagnose geometry, not to replace a missed deadline.
+
 ## Verified plans
 
 Run with KiCad 10.0.8, a release binary and the installed demo projects. The script prints the run directory and keeps the exact plan, logs, project, result and an independent refilled KiCad check for each exported board. Use a fresh `--output` directory each time.
