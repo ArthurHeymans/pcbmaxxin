@@ -9,6 +9,8 @@ use std::{collections::HashSet, fs, path::Path, time::Instant};
 pub(super) mod guide;
 mod pair;
 mod ribbon;
+mod session;
+pub use session::PreviewSession;
 mod tune;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -30,7 +32,7 @@ enum Remaining {
     Route,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Task {
     route: Route,
@@ -42,14 +44,14 @@ struct Task {
     max_vias: Option<usize>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Reference {
     net: String,
     min_percent: f64,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Route {
     Signal {
@@ -194,9 +196,14 @@ impl Task {
                     .into());
                 }
                 out["coupled_percent"] = json!(coupled);
-                let uncoupled = [0,1].map(|i| (lengths[i] - m.parallel_mm[i]).max(0.));
-                if let Some(max) = ribbon.max_uncoupled_mm && uncoupled.iter().any(|&v| v>max+1e-6) {
-                    return Err(format!("{names:?}: uncoupled lengths {uncoupled:?} exceed {max} mm").into());
+                let uncoupled = [0, 1].map(|i| (lengths[i] - m.parallel_mm[i]).max(0.));
+                if let Some(max) = ribbon.max_uncoupled_mm
+                    && uncoupled.iter().any(|&v| v > max + 1e-6)
+                {
+                    return Err(format!(
+                        "{names:?}: uncoupled lengths {uncoupled:?} exceed {max} mm"
+                    )
+                    .into());
                 }
                 out["uncoupled_mm"] = json!(uncoupled);
             }
@@ -434,12 +441,16 @@ struct Prepared<'a> {
     groups: Vec<(&'a Task, HashSet<u32>, Rules)>,
 }
 
-fn prepare<'a>(input: &Path, plan: &'a Plan, rounds: usize) -> Result<Prepared<'a>> {
+fn prepare<'a>(
+    input: &Path,
+    mut board: Board,
+    plan: &'a Plan,
+    rounds: usize,
+) -> Result<Prepared<'a>> {
     if !(1..=1000).contains(&rounds) || (plan.tasks.is_empty() && plan.remaining == Remaining::Keep)
     {
         return Err("need 1..1000 rounds and at least one routing target".into());
     }
-    let mut board = Board::load(input)?;
     let mut knobs = Knobs::default();
     knobs.infer_from_board(&board, input);
     let base = Rules::for_project(&board, &knobs, input, 0.25, false)?;
@@ -519,12 +530,30 @@ fn prepare<'a>(input: &Path, plan: &'a Plan, rounds: usize) -> Result<Prepared<'
 }
 
 impl Prepared<'_> {
-    fn route(&mut self, pass: &mut Pass<'_>) -> Result<usize> {
+    fn route(
+        &mut self,
+        pass: &mut Pass<'_>,
+        mut cache: Option<&mut session::Prefix>,
+    ) -> Result<usize> {
         let board = &mut self.board;
         let mut seeded = 0;
         let initial = (board.segments.len(), board.vias.len());
-        for (task, ids, rules) in &self.groups {
-            seeded += group(board, rules, Some(task), ids, pass)?;
+        for (i, (task, ids, rules)) in self.groups.iter().enumerate() {
+            if let Some(done) = cache.as_ref().and_then(|c| c.get(i)) {
+                board.append_routes(done.tracks.clone(), done.vias.clone());
+                seeded += done.seeded;
+                continue;
+            }
+            let (s, v) = (board.segments.len(), board.vias.len());
+            let count = group(board, rules, Some(task), ids, pass)?;
+            seeded += count;
+            if let Some(ref mut c) = cache {
+                c.push(std::sync::Arc::new(session::Delta {
+                    tracks: board.segments[s..].to_vec(),
+                    vias: board.vias[v..].to_vec(),
+                    seeded: count,
+                }));
+            }
         }
         if pass.plan.remaining == Remaining::Route {
             seeded += group(board, &self.base, None, &self.selected, pass)?;
@@ -540,21 +569,35 @@ impl Prepared<'_> {
 pub fn preview(input: &Path, spec: &Path, rounds: usize) -> Result<Value> {
     let start = Instant::now();
     let plan: Plan = serde_json::from_slice(&fs::read(spec)?)?;
-    let mut prepared = prepare(input, &plan, rounds)?;
+    let mut prepared = prepare(input, Board::load(input)?, &plan, rounds)?;
+    local(&mut prepared, &plan, rounds, None, start)
+}
+
+fn local(
+    prepared: &mut Prepared<'_>,
+    plan: &Plan,
+    rounds: usize,
+    cache: Option<&mut session::Prefix>,
+    start: Instant,
+) -> Result<Value> {
+    let reused = cache.as_ref().map_or(0, |c| c.len());
     let mut stages = Stages::default();
-    let seeded = prepared.route(&mut Pass {
-        rounds,
-        plan: &plan,
-        placement: tune::Placement::First,
-        stages: &mut stages,
-    })?;
+    let seeded = prepared.route(
+        &mut Pass {
+            rounds,
+            plan,
+            placement: tune::Placement::First,
+            stages: &mut stages,
+        },
+        cache,
+    )?;
     let tasks = plan
         .tasks
         .iter()
         .map(|t| t.geometry(&prepared.board))
         .collect::<Result<Vec<_>>>()?;
     Ok(
-        json!({"verified":false,"tasks":tasks,"guided_routes":seeded,"stages_seconds":stages,"preview_seconds":start.elapsed().as_secs_f64()}),
+        json!({"verified":false,"reused_groups":reused,"tasks":tasks,"guided_routes":seeded,"stages_seconds":stages,"preview_seconds":start.elapsed().as_secs_f64()}),
     )
 }
 
@@ -562,7 +605,7 @@ pub fn preview(input: &Path, spec: &Path, rounds: usize) -> Result<Value> {
 pub fn run(input: &Path, spec: &Path, scratch: &Path, rounds: usize) -> Result<(Board, Value)> {
     let start = Instant::now();
     let plan: Plan = serde_json::from_slice(&fs::read(spec)?)?;
-    let mut prepared = prepare(input, &plan, rounds)?;
+    let mut prepared = prepare(input, Board::load(input)?, &plan, rounds)?;
     let mut stages = Stages::default();
     let original = prepared
         .board
@@ -574,12 +617,15 @@ pub fn run(input: &Path, spec: &Path, scratch: &Path, rounds: usize) -> Result<(
     let mut before = None;
     let mut route = |prepared: &mut Prepared<'_>, placement| -> Result<_> {
         let routing = Instant::now();
-        let seeded = prepared.route(&mut Pass {
-            rounds,
-            plan: &plan,
-            placement,
-            stages: &mut stages,
-        })?;
+        let seeded = prepared.route(
+            &mut Pass {
+                rounds,
+                plan: &plan,
+                placement,
+                stages: &mut stages,
+            },
+            None,
+        )?;
         let route_seconds = routing.elapsed().as_secs_f64();
         let board = &mut prepared.board;
         let check = Instant::now();

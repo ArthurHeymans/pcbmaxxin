@@ -5,7 +5,7 @@ use crate::ocean::seg_seg_dist;
 use pcbmaxxin_core::metrics::PairMetrics;
 use serde::Deserialize;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Ribbon {
     pub tolerance_mm: f64,

@@ -191,8 +191,11 @@ enum Cmd {
     /// Estimate a plan locally. No board output, zone refill or KiCad verification.
     Preview {
         board: PathBuf,
-        #[arg(long)]
-        spec: PathBuf,
+        #[arg(long, required_unless_present = "stream")]
+        spec: Option<PathBuf>,
+        /// Read one JSON plan per line from stdin against one board snapshot.
+        #[arg(long, conflicts_with = "spec")]
+        stream: bool,
         #[arg(long, default_value_t = 160)]
         rounds: usize,
     },
@@ -874,9 +877,22 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
-        Cmd::Preview { board, spec, rounds } => {
-            let report = pcbmaxxin_pnr::ocean::negotiated::plan::preview(&board, &spec, rounds)?;
-            println!("{}", serde_json::to_string_pretty(&report)?);
+        Cmd::Preview { board, spec, rounds, .. } => {
+            use pcbmaxxin_pnr::ocean::negotiated::plan::{PreviewSession, preview};
+            if let Some(spec) = spec {
+                println!("{}", serde_json::to_string_pretty(&preview(&board, &spec, rounds)?)?);
+            } else {
+                use std::io::Write;
+                let mut session = PreviewSession::new(&board, rounds)?;
+                let mut out = std::io::stdout().lock();
+                for line in std::io::stdin().lines() {
+                    let report = session.preview(&line?).unwrap_or_else(|e| {
+                        serde_json::json!({"verified": false, "error": e.to_string()})
+                    });
+                    writeln!(out, "{report}")?;
+                    out.flush()?;
+                }
+            }
         }
         Cmd::Plan { board, spec, output, rounds } => {
             use std::fs;
