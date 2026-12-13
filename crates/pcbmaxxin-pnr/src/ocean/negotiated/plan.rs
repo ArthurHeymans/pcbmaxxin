@@ -1,13 +1,14 @@
 //! Ordered, explicit routing contracts. Previously accepted groups become
 //! fixed copper. Nothing is published until the exported board passes KiCad.
 use super::{Board, Goal, Knobs, Net, PlaneFeedback, Rules, Solver, selected_requests};
-use pcbmaxxin_core::metrics::{PairMetrics, net_reference_coverage};
+use pcbmaxxin_core::metrics::PairMetrics;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{collections::HashSet, fs, path::Path, time::Instant};
 
 pub(super) mod guide;
 mod pair;
+mod reference;
 mod ribbon;
 mod session;
 pub use session::PreviewSession;
@@ -51,6 +52,10 @@ struct Task {
 struct Reference {
     net: String,
     min_percent: f64,
+    #[serde(default)]
+    anchored: bool,
+    max_unbacked_segment_mm: Option<f64>,
+    max_return_via_mm: Option<f64>,
 }
 
 #[derive(Deserialize, PartialEq)]
@@ -220,28 +225,8 @@ impl Task {
 
     fn measure(&self, board: &Board) -> Result<Value> {
         let mut out = self.geometry(board)?;
-        let names = self.route.names();
         if let Some(reference) = &self.reference {
-            let mut coverage = vec![];
-            for name in names {
-                if name == &reference.net {
-                    return Err("a net cannot reference itself".into());
-                }
-                let ids = HashSet::from([resolve(board, name)?]);
-                let c = net_reference_coverage(board, &reference.net, &ids).ok_or_else(|| {
-                    format!("{name}: no measurable adjacent {} fill", reference.net)
-                })?;
-                let pct = 100. * c.backed_mm / c.sampled_mm;
-                if !(0.0..=100.0).contains(&reference.min_percent) || pct < reference.min_percent {
-                    return Err(format!(
-                        "{name}: {:.2}% adjacent {} coverage, need {}%",
-                        pct, reference.net, reference.min_percent
-                    )
-                    .into());
-                }
-                coverage.push(pct);
-            }
-            out["reference_percent"] = json!(coverage);
+            reference.check(board, self.route.names(), &mut out)?;
         }
         Ok(out)
     }
@@ -529,6 +514,10 @@ fn prepare<'a>(
         if let Some(reference) = &t.reference {
             resolve(&board, &reference.net)?;
             if !(0.0..=100.0).contains(&reference.min_percent)
+                || reference.max_unbacked_segment_mm.is_some_and(|x| x < 0.)
+                || reference
+                    .max_return_via_mm
+                    .is_some_and(|x| !(0.0..=100.).contains(&x) || x == 0.)
                 || t.route.names().contains(&reference.net)
             {
                 return Err("invalid reference net or coverage percentage".into());

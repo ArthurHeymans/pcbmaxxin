@@ -1,0 +1,206 @@
+//! Post-refill return-path checks. Do not infer connectivity from a zone
+//! name or use a nearby barrel that misses one of the reference islands.
+use super::super::Circuit;
+use super::{Board, Reference, Result, resolve};
+use pcbmaxxin_core::{board::Pour, metrics::coverage_from_fills};
+use serde_json::{Value, json};
+use std::collections::{BTreeSet, HashSet};
+
+type Point = (f64, f64);
+fn other_end(s: &pcbmaxxin_core::TrackSegment, p: Point) -> Option<Point> {
+    if (s.x0, s.y0) == p {
+        Some((s.x1, s.y1))
+    } else if (s.x1, s.y1) == p {
+        Some((s.x0, s.y0))
+    } else {
+        None
+    }
+}
+
+// Follow short chamfers out of the antipad, but never guess a continuation
+// across a branch, a second transition or an ambiguous endpoint.
+fn launch(
+    board: &Board,
+    first: &pcbmaxxin_core::TrackSegment,
+    start: Point,
+    mut limit: f64,
+    adjacent: &[(usize, &Pour)],
+) -> Vec<usize> {
+    let mut at = start;
+    let mut s = first;
+    let mut hits = Vec::new();
+    for _ in 0..board.segments.len() {
+        let Some(end) = other_end(s, at) else {
+            break;
+        };
+        let dx = end.0 - at.0;
+        let dy = end.1 - at.1;
+        let len = dx.hypot(dy);
+        if len <= 0. {
+            break;
+        }
+        for k in 1..=(len.min(limit) / 0.1).ceil() as usize {
+            let t = (k as f64 * 0.1).min(limit).min(len) / len;
+            hits.extend(adjacent.iter().filter_map(|&(i, p)| {
+                p.contains_disk(at.0 + t * dx, at.1 + t * dy, 0.)
+                    .then_some(i)
+            }));
+            if !hits.is_empty() {
+                return hits;
+            }
+        }
+        limit -= len;
+        if limit <= 0.
+            || board
+                .vias
+                .iter()
+                .any(|v| v.net_id == s.net_id && (v.x, v.y) == end)
+        {
+            break;
+        }
+        let mut next = board.segments.iter().filter(|n| {
+            n.net_id == s.net_id
+                && n.layer == s.layer
+                && !std::ptr::eq(*n, s)
+                && other_end(n, end).is_some()
+        });
+        let Some(one) = next.next() else {
+            break;
+        };
+        if next.next().is_some() {
+            break;
+        }
+        s = one;
+        at = end;
+    }
+    hits
+}
+
+impl Reference {
+    pub fn check(&self, board: &Board, names: &[String], out: &mut Value) -> Result<()> {
+        let net = resolve(board, &self.net)?;
+        let fills: Vec<Pour> = board
+            .saved_fills()
+            .into_iter()
+            .filter_map(|(name, p)| (name == self.net).then_some(p))
+            .collect();
+        let layers: Vec<_> = board.copper_layers.iter().map(|l| l.name.clone()).collect();
+        let strict = self.anchored || self.max_return_via_mm.is_some();
+        let (connected, links) = if strict {
+            if layers.len()>31 || board.doc.ast().vias.len()!=board.vias.len() || board.doc.ast().vias.iter().any(|v| {
+                !matches!(v.layers.as_slice(),[a,b] if (a=="F.Cu" && b=="B.Cu") || (a=="B.Cu" && b=="F.Cu"))
+            }) {return Err("anchored reference checks require through vias and at most 31 copper layers".into());}
+            let circuit = Circuit::new(board, &layers, &[], &Default::default(), &[], &[]);
+            circuit.anchored(board, net, &fills)
+        } else {
+            (vec![true; fills.len()], Vec::new())
+        };
+        let mut coverage = Vec::new();
+        let mut unbacked = Vec::new();
+        let mut returns = Vec::new();
+        for name in names {
+            let id = resolve(board, name)?;
+            let c = coverage_from_fills(
+                board,
+                &self.net,
+                &HashSet::from([id]),
+                fills
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, p)| connected[i].then_some(p)),
+            )
+            .ok_or_else(|| format!("{name}: no measurable adjacent {} fill", self.net))?;
+            let pct = 100. * c.backed_mm / c.sampled_mm;
+            if pct < self.min_percent {
+                return Err(format!(
+                    "{name}: {pct:.2}% adjacent {} coverage, need {}%",
+                    self.net, self.min_percent
+                )
+                .into());
+            }
+            if let Some(max) = self.max_unbacked_segment_mm
+                && c.longest_unbacked_run_mm > max + 1e-6
+            {
+                return Err(format!(
+                    "{name}: unbacked segment {:.3} exceeds {max} mm",
+                    c.longest_unbacked_run_mm
+                )
+                .into());
+            }
+            coverage.push(pct);
+            unbacked.push(c.longest_unbacked_run_mm);
+            if let Some(limit) = self.max_return_via_mm {
+                let mut distances = Vec::new();
+                for v in board.vias.iter().filter(|v| v.net_id == id) {
+                    // A signal via sits in an antipad. Find the first backed
+                    // point along each incident run within the search budget.
+                    let mut launches = Vec::new();
+                    let mut used = BTreeSet::new();
+                    for s in board.segments.iter().filter(|s| s.net_id == id) {
+                        if other_end(s, (v.x, v.y)).is_none() {
+                            continue;
+                        }
+                        let l = layers
+                            .iter()
+                            .position(|layer| *layer == s.layer)
+                            .ok_or("unknown launch layer")?;
+                        used.insert(l);
+                        let adjacent = fills
+                            .iter()
+                            .enumerate()
+                            .filter(|(i, p)| {
+                                connected[*i]
+                                    && [l.wrapping_sub(1), l + 1]
+                                        .iter()
+                                        .any(|&a| layers.get(a) == Some(&p.layer))
+                            })
+                            .collect::<Vec<_>>();
+                        let hits = launch(board, s, (v.x, v.y), limit, &adjacent);
+                        if hits.is_empty() {
+                            return Err(format!(
+                                "{name}: no anchored reference at {} via launch",
+                                s.layer
+                            )
+                            .into());
+                        }
+                        launches.push(hits);
+                    }
+                    if used.len() < 2 {
+                        return Err(format!("{name}: cannot establish both via launches").into());
+                    }
+                    let distance = board
+                        .vias
+                        .iter()
+                        .filter(|b| b.net_id == net)
+                        .zip(&links)
+                        .filter(|(_, islands)| {
+                            launches
+                                .iter()
+                                .all(|l| l.iter().any(|i| islands.contains(i)))
+                        })
+                        .map(|(b, _)| (b.x - v.x).hypot(b.y - v.y))
+                        .fold(f64::INFINITY, f64::min);
+                    if distance > limit {
+                        return Err(format!(
+                            "{name}: no {} via within {limit} mm connecting the launch references",
+                            self.net
+                        )
+                        .into());
+                    }
+                    distances.push(distance);
+                }
+                returns.push(distances);
+            }
+        }
+        out["reference_percent"] = json!(coverage);
+        out["longest_unbacked_segment_mm"] = json!(unbacked);
+        if strict {
+            out["anchored_islands"] = json!(connected.iter().filter(|&&c| c).count());
+            out["reference_islands"] = json!(fills.len());
+        }
+        if self.max_return_via_mm.is_some() {
+            out["return_via_mm"] = json!(returns);
+        }
+        Ok(())
+    }
+}

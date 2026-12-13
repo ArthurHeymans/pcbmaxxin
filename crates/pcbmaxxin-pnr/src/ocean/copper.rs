@@ -118,10 +118,13 @@ impl Obstacles {
     /// Keep adjacent pads and via exits fixed even on the edited net.
     pub(super) fn clear(&self, circuit: &Circuit<'_>, wire: &TrackSegment, gap: f64) -> bool {
         let body = circuit.segment(wire);
-        body.layers != 0 && self.0.locate_in_envelope_intersecting(body.bounds(gap))
-            .all(|Entry(_, other)| {
-                body.layers & other.layers == 0 || body.gap(*other) + 1e-7 >= gap
-            })
+        body.layers != 0
+            && self
+                .0
+                .locate_in_envelope_intersecting(body.bounds(gap))
+                .all(|Entry(_, other)| {
+                    body.layers & other.layers == 0 || body.gap(*other) + 1e-7 >= gap
+                })
     }
 }
 
@@ -321,6 +324,73 @@ impl<'a> Circuit<'a> {
         }
         this
     }
+    /// Which polygons of one reference net reach a pad through explicit
+    /// copper or another polygon? Center contacts deliberately exclude
+    /// ambiguous edge-only thermals. Call only on refilled through-via boards.
+    pub(super) fn anchored(
+        &self,
+        board: &Board,
+        net: u32,
+        pours: &[pcbmaxxin_core::board::Pour],
+    ) -> (Vec<bool>, Vec<Vec<usize>>) {
+        let mut groups = Components::default();
+        let mut tree = RTree::<Entry>::new();
+        let mut contacts = Vec::new();
+        let mut pads = Vec::new();
+        let mut via_links = Vec::new();
+        let islands: Vec<_> = pours.iter().map(|_| groups.add()).collect();
+        let mut add = |body: Body| {
+            let id = groups.add();
+            for &Entry(j, other) in tree.locate_in_envelope_intersecting(body.bounds(0.0000005)) {
+                if body.layers & other.layers != 0 && body.gap(other) <= 0.0000005 {
+                    groups.join(id, j);
+                }
+            }
+            tree.insert(Entry(id, body));
+            contacts.push((id, body));
+            id
+        };
+        for &body in self
+            .fixed
+            .iter()
+            .filter(|b| b.net == net && b.pad.is_some())
+        {
+            pads.push(add(body));
+        }
+        for s in board.segments.iter().filter(|s| s.net_id == net) {
+            add(self.segment(s));
+        }
+        for v in board.vias.iter().filter(|v| v.net_id == net) {
+            via_links.push((add(self.via(v)), Vec::new()));
+        }
+        for (i, pour) in pours.iter().enumerate() {
+            let mask = self.mask(&pour.layer);
+            for &(id, b) in &contacts {
+                if mask & b.layers == 0 {
+                    continue;
+                }
+                if pour.contains_disk(b.a.0, b.a.1, 0.)
+                    || (b.a != b.b && pour.contains_disk(b.b.0, b.b.1, 0.))
+                {
+                    groups.join(islands[i], id);
+                    if let Ok(v) = via_links.binary_search_by_key(&id, |x| x.0) {
+                        via_links[v].1.push(i);
+                    }
+                }
+            }
+        }
+        let roots: std::collections::HashSet<_> =
+            pads.into_iter().map(|id| groups.root(id)).collect();
+        let anchored = islands
+            .iter()
+            .map(|&id| roots.contains(&groups.root(id)))
+            .collect();
+        (
+            anchored,
+            via_links.into_iter().map(|(_, links)| links).collect(),
+        )
+    }
+
     pub(super) fn set_clearance(&mut self, clearance: f64) {
         self.clearance = clearance;
     }
@@ -371,8 +441,14 @@ impl<'a> Circuit<'a> {
     /// Reuse fixed pads, retained tracks and via lands across local trials.
     /// Original route edges are tested separately since two can be replaced.
     pub(super) fn obstacle_index(&self) -> Obstacles {
-        Obstacles(RTree::bulk_load(self.fixed.iter().copied().enumerate()
-            .map(|(i, body)| Entry(i, body)).collect()))
+        Obstacles(RTree::bulk_load(
+            self.fixed
+                .iter()
+                .copied()
+                .enumerate()
+                .map(|(i, body)| Entry(i, body))
+                .collect(),
+        ))
     }
 
     pub(super) fn snapshot(&self, chains: &[OctiChain], vias: &[Via]) -> State {

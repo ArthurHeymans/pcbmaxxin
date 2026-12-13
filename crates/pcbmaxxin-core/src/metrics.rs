@@ -151,6 +151,12 @@ pub fn net_reference_coverage(
     reference: &str,
     ids: &HashSet<u32>,
 ) -> Option<ReferenceCoverage> {
+    let fills=board.saved_fills();
+    coverage_from_fills(board,reference,ids,fills.iter().filter(|(name,_)|name==reference).map(|(_,p)|p))
+}
+
+/// Restrict the samples to a caller-selected subset of the refilled polygons.
+pub fn coverage_from_fills<'a>(board:&Board, reference:&str, ids:&HashSet<u32>, fills:impl Iterator<Item=&'a crate::board::Pour>) -> Option<ReferenceCoverage> {
     const PITCH: f64 = 0.1;
     if ids.is_empty() {
         return None;
@@ -166,9 +172,8 @@ pub fn net_reference_coverage(
     }
     let mut filled = vec![false; volume];
     let mut found = false;
-    for (name, polygon) in board.saved_fills() {
-        if name == reference
-            && let Some(l) = layers.iter().position(|l| l.name == polygon.layer)
+    for polygon in fills {
+        if let Some(l) = layers.iter().position(|l| l.name == polygon.layer)
         {
             polygon.rasterize(origin, PITCH, nx, &mut filled[l * area..(l + 1) * area]);
             found = true;
