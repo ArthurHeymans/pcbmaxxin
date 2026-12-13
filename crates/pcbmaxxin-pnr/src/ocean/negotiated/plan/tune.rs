@@ -58,7 +58,7 @@ fn candidates(
     n: &Net,
     target: Target,
     spacing: usize,
-    limit: usize,
+    selection: Selection,
     placement: Placement,
 ) -> Vec<Excursion> {
     let mut edits = Vec::new();
@@ -98,7 +98,7 @@ fn candidates(
         }
         Placement::Opposite => sizes.sort_by_key(|&(_, _, bevel, h, lobes)| (2 * bevel + h, lobes)),
     }
-    for (_, _, bevel, h, lobes) in sizes {
+    'size: for (_, _, bevel, h, lobes) in sizes {
         let span = (4 * bevel + 2 * spacing) * lobes - spacing;
         for i in 0..n.route.paths.len() {
             let path = match placement {
@@ -180,8 +180,10 @@ fn candidates(
                             end,
                             nodes,
                         });
-                        if edits.len() == limit {
-                            return edits;
+                        match selection {
+                            Selection::DistinctSizes if edits.len() < 16 => continue 'size,
+                            Selection::CompareOverlap if edits.len() < 128 => {}
+                            _ => return edits,
                         }
                     }
                 }
@@ -195,6 +197,11 @@ fn candidates(
 pub(super) enum Placement {
     First,
     Opposite,
+}
+
+enum Selection {
+    DistinctSizes,
+    CompareOverlap,
 }
 
 struct Target {
@@ -237,11 +244,7 @@ pub(super) fn tune(
         let n = &nets[index];
         n.route.occupy(&mut solver.grid, false);
         let grid = solver.grid.for_net(n.id);
-        let limit = if coupled && placement == Placement::First {
-            128
-        } else {
-            16
-        };
+
         let options = match metric {
             SkewMetric::Length(_) => vec![(None, 1.)],
             SkewMetric::Delay(timing) => grid
@@ -260,7 +263,12 @@ pub(super) fn tune(
                 tolerance: (tolerance + 1e-6) / rate,
                 layer,
             };
-            edits.extend(candidates(grid, n, budget, spacing, limit, placement));
+            let selection = if coupled && placement == Placement::First {
+                Selection::CompareOverlap
+            } else {
+                Selection::DistinctSizes
+            };
+            edits.extend(candidates(grid, n, budget, spacing, selection, placement));
         }
         // Multiple excursions can meet skew. Prefer one that leaves a
         // parallel run intact over shortening the coupled part of the bus.
