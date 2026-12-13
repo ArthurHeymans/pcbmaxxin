@@ -392,6 +392,7 @@ fn restore_spokes(
     // The nearest fill may belong to a narrow projection that disappears
     // when the new arm is refilled. Retry farther into the pour, then try
     // the other clear directions. Each pass starts from the last commit.
+    let mut retained: Vec<TrackSegment> = Vec::new();
     for (skip, first) in [(0, 0), (0, 6), (1, 0), (2, 0)] {
         if before.thermals.is_empty() {
             break;
@@ -404,6 +405,7 @@ fn restore_spokes(
         circuit.lock(&board.segments, &board.vias);
         circuit.set_clearance(knobs.route.clearance_mm);
         let mut proposals = Vec::new();
+        circuit.lock(&retained, &[]);
         let d = std::f64::consts::FRAC_1_SQRT_2;
         let dirs = [
             (-d, d),
@@ -416,6 +418,12 @@ fn restore_spokes(
             (0., -1.),
         ];
         for thermal in &before.thermals {
+            if retained
+                .iter()
+                .any(|s| (s.x0, s.y0) == thermal.center && s.layer == thermal.layer)
+            {
+                continue;
+            }
             let (x, y) = thermal.center;
             let Some(pad) = board.footprints.iter().find_map(|fp| {
                 fp.pads.iter().find(|p| {
@@ -471,10 +479,11 @@ fn restore_spokes(
                 proposals.push(arm);
             }
         }
-        if proposals.is_empty() {
+        if proposals.is_empty() && retained.is_empty() {
             continue;
         }
-        let mut pending = vec![proposals];
+        retained.append(&mut proposals);
+        let mut pending = vec![std::mem::take(&mut retained)];
         // Each attempt is a full KiCad refill. Bound the work to one
         // batch plus a filtered retry and at most one split per direction.
         for _ in 0..4 {
@@ -507,6 +516,14 @@ fn restore_spokes(
                 continue;
             }
             if batch.len() != attempted {
+                // A filtered batch needs another refill. On the first two
+                // passes, combine it with the next set of proposals instead.
+                // Neither the board nor the accepted fills change until
+                // KiCad verifies the combined batch against the same baseline.
+                if skip == 0 && pending.is_empty() && after.improves(&before) {
+                    retained = batch;
+                    break;
+                }
                 pending.push(batch);
             } else if after.improves(&before) {
                 *board = trial;
