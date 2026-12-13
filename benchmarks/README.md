@@ -43,6 +43,10 @@ python3 benchmarks/check.py --boards "$EXTERNAL" --solver negotiated --timeout 1
 
 Keep these four development cases separate from the other six reserved projects. The second command normalizes legacy modules on staged copies. Compare the same normalization on both sides. A timeout counts as a failure. The ESP32-S3 case tests drill clearance near pads with local copper clearance overrides. Check `ocean.new_errors.hole_clearance` independently of opens and thermal issues. Use a longer timeout to diagnose geometry, not to replace a missed deadline.
 
+## Cross-section comparison
+
+Use `python3 -B benchmarks/check_section.py --demo-root "$DEMOS" --atlc /path/to/atlc` with a release binary. This optional reference check runs the independent atlc executable on two bitmaps generated from the pinned CM5 board's stackup. The pair uses a grounded symmetry wall halfway between the traces. The test compares twice that half-domain impedance with the differential estimate. The bitmap uses 400 pixels/mm and grounded boundaries eight substrate heights away. The in-process solver uses a boundary-conforming mesh with distant insulating boundaries. The test fails above 3% difference for either case. Agreement is not manufacturing validation.
+
 ## Verified plans
 
 Run with KiCad 10.0.8, a release binary and the installed demo projects. The script prints the run directory and keeps the exact plan, logs, project, result and an independent refilled KiCad check for each exported board. Use a fresh `--output` directory each time.
@@ -55,7 +59,7 @@ cargo build --release --features pcbmaxxin-cli/gpu
 python3 -B benchmarks/check_plan.py --demo-root "$DEMOS" --cuda --boards benchmarks/boards
 ```
 
-The ECC83 cases exercise independent widths, a track layer restriction, tuning of two example nets and coarse guidance. These are geometry tests, not electrical requirements for the amplifier. With `--cuda` the CPU and CUDA guided boards must match byte for byte. StickHub checks that rerouting one USB pair leaves the rest of the original project copper untouched, then exercises the whole-board approach separately. The CM5 Ethernet pair checks skew and adjacent GND coverage after refill. A longer tuning section can split a ground island; the incremental solver can retry with several shallower excursions. Duplicate requests and a deliberately impossible via limit must fail without publishing a board. USB GbE is a separate placement experiment, not part of the fixed-placement score.
+The PIC programmer test uses an illustrative three-net timing group. The fixed members leave only 0.0204 ps of upper slack, so rounding the short leg independently to the longest delay fails. The CM5 corner case checks the measured gap around matched bends, nominal microstrip estimates, pad-connected plane coverage and nearby return vias. It separately rejects a mismatched impedance and a return via that is too far away. The ECC83 cases exercise independent widths, a track layer restriction, tuning of two example nets and coarse guidance. These are geometry tests, not electrical requirements for the amplifier. With `--cuda` the CPU and CUDA guided boards must match byte for byte. StickHub checks that rerouting one USB pair leaves the rest of the original project copper untouched, then exercises the whole-board approach separately. The CM5 Ethernet pair checks skew and adjacent GND coverage after refill. A longer tuning section can split a ground island; the incremental solver can retry with several shallower excursions. Duplicate requests and a deliberately impossible via limit must fail without publishing a board. USB GbE is a separate placement experiment, not part of the fixed-placement score.
 
 ## Cross-board checks and pair geometry
 

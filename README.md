@@ -70,7 +70,7 @@ A stream keeps the initial board snapshot. Restart after changing input files. C
 
 ### Gap and delay constraints
 
-For an explicit pair, `equal_vias: true` requires equal total via counts. The optional `ribbon` object fits symmetric offsets on sufficiently long, straight parallel sections after joint routing. It does not create a constant-gap path through corners, vias or breakouts. For example, inside a pair's `route` object:
+For an explicit pair, `equal_vias: true` requires equal total via counts. The optional `ribbon` object fits symmetric offsets on straight parallel spans and matched 45° bends after joint routing. It intersects the offset lines at a bend and checks the resulting skew before accepting an edit. It does not guarantee a constant gap around every corner, via or breakout. For example, inside a pair's `route` object:
 
 ```json
 {
@@ -94,6 +94,33 @@ A two-terminal pair or bus may supply `timing` on the **task**, alongside `route
 ```
 
 Delay is the sum of track length times the rate on each used layer, a fixed delay per via and an optional package delay per member. Missing layer rates and branched timed members are errors. The tuner tries to match this delay on an existing layer. Both `max_skew_mm` and `max_skew_ps` still apply on exported copper. The model does not extract impedance, simulate reflections or infer stackup properties.
+
+### Outer microstrip and return checks
+
+```sh
+./target/release/pcbmaxxin cross-section "$DEMOS/cm5_minima/CM5_MINIMA_3.kicad_pcb" \
+    --layer F.Cu --width-mm 0.13 --gap-mm 0.20
+```
+
+Omit `--gap-mm` for single-ended impedance. The solver reads copper thickness, height to the next copper layer and relative permittivity from the KiCad stackup. It solves the two-dimensional electrostatic problem in air and in the substrate. For a pair it uses odd-mode symmetry and reports twice the odd-mode impedance. Mesh refinement above 3% is a failure, not a bound on physical accuracy. Only a bare, rectangular outer microstrip above an ideal plane with one homogeneous dielectric is modeled. Solder mask, nearby copper, etch profile, dispersion, discontinuities and losses are not included.
+
+This example runs on the CM5 demo. The numbers are test constraints, not interface specifications:
+
+```json
+{
+  "remaining": "keep",
+  "tasks": [{
+    "route": {"kind": "pair", "nets": ["/CM5/ETH_PI.TRD0_P", "/CM5/ETH_PI.TRD0_N"],
+      "gap_mm": 0.20, "max_skew_mm": 0.2,
+      "ribbon": {"tolerance_mm": 0.001, "min_percent": 48}},
+    "microstrip": {"target_ohm": 100, "tolerance_percent": 5},
+    "reference": {"net": "GND", "min_percent": 95, "anchored": true,
+      "max_unbacked_segment_mm": 0.5, "max_return_via_mm": 1}
+  }]
+}
+```
+
+`microstrip` checks a nominal cross section on each used layer, using the routed width and the specified pair gap. It requires positive anchored reference coverage, and for pairs a positive ribbon coverage constraint. It does not apply the nominal impedance to uncoupled sections or replace the supplied timing model. `anchored` counts only refilled islands that reach a reference pad in the copper graph. Arc-only and edge-only connections can be missed. `max_unbacked_segment_mm` applies to the longest sampled interruption on one straight segment, not a series of segments. `max_return_via_mm` implies anchored coverage. At each signal via it requires a nearby reference through via contacting the adjacent anchored fills on both launches. The same distance bounds the walk out of the antipad. Ambiguous branches or missing contacts fail the check. These checks are conservative geometry tests, not a field solution for the actual return current.
 
 ## Ocean routing
 
