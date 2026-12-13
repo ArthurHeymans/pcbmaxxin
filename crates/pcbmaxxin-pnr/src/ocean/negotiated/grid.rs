@@ -306,6 +306,7 @@ impl Grid {
                 .0 as f64
                 * pitch
                 / 100.;
+            let phase = rules.lead_phase[i].unwrap_or(phase);
             start - (start - phase).rem_euclid(pitch)
         };
         let plane_cost = layers

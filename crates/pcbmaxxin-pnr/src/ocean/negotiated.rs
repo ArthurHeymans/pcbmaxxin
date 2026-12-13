@@ -135,6 +135,7 @@ impl ClearanceClasses {
 pub struct Rules {
     classes: Option<ClearanceClasses>,
     pad_floor: f64,
+    lead_phase: [Option<f64>; 2],
     order: SearchOrder,
     pair_gap: Option<f64>,
     annulus: Annulus,
@@ -348,8 +349,17 @@ impl Rules {
         } else {
             pitch
         };
+        let mut lead_phase = [None; 2];
+        let mut pitch = pitch;
+        if matches!(source, Dimensions::FromBoard) && !dense && classes.is_none()
+            && let Some((aligned, phase)) = escape::align_leads(board, pitch, width, clearance, pad_floor)
+        {
+            pitch = aligned;
+            lead_phase = phase;
+        }
         Ok(Self {
             pad_floor,
+            lead_phase,
             classes,
             pair_gap: None,
             order: if dense || fine_leads {
@@ -809,7 +819,12 @@ fn requests(grid: &Grid, board: &Board, rules: &Rules) -> Vec<Net> {
     selected_requests(grid, board, rules, |_| true)
 }
 
-fn selected_requests(grid: &Grid, board: &Board, rules: &Rules, include: impl Fn(u32) -> bool) -> Vec<Net> {
+fn selected_requests(
+    grid: &Grid,
+    board: &Board,
+    rules: &Rules,
+    include: impl Fn(u32) -> bool,
+) -> Vec<Net> {
     let pairs = differential_pairs(board);
     let mut groups = BTreeMap::<u32, Vec<Pin>>::new();
     let all = (1 << grid.layers.len()) - 1;

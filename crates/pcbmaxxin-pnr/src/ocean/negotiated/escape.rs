@@ -4,6 +4,83 @@ use super::{Grid, Rules};
 use pcbmaxxin_core::{Board, Knobs, Side};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// When a trace just fits between adjacent lands, a sub-grid translation
+/// can erase every legal start on a row. Fit an integer subdivision of the
+/// pad pitch and retain the exact phase, not a histogram bin center.
+pub(super) fn align_leads(
+    board: &Board,
+    pitch: f64,
+    width: f64,
+    clearance: f64,
+    floor: f64,
+) -> Option<(f64, [Option<f64>; 2])> {
+    let mut critical = Vec::new();
+    let nm = |x: f64| (x * 1e6).round() as i64;
+    for fp in &board.footprints {
+        let mut rows = BTreeMap::<_, Vec<_>>::new();
+        for p in &fp.pads {
+            if p.thru_hole || p.net_id == 0 || p.rot_deg.rem_euclid(90.) > 1e-6 {
+                continue;
+            }
+            let (w, h) = p.world_size();
+            if w.max(h) < 2. * w.min(h) {
+                continue;
+            }
+            let (x, y) = fp.pad_world_pos(p);
+            let axis = usize::from(h < w);
+            let gap = if p.clearance > 0. {
+                floor.max(p.clearance)
+            } else {
+                clearance
+            };
+            rows.entry((axis, nm([y, x][axis]), nm(w.min(h)), nm(gap)))
+                .or_default()
+                .push(nm([x, y][axis]));
+        }
+        for ((axis, _, land, gap), mut row) in rows {
+            row.sort_unstable();
+            for run in row.windows(3) {
+                let period = run[1] - run[0];
+                let slack = 2 * period - land - nm(width) - 2 * gap;
+                if period > 0 && run[2] - run[1] == period && (0..nm(pitch)).contains(&slack) {
+                    critical.push((period, axis, run[1]));
+                }
+            }
+        }
+    }
+    if critical.len() < 4 {
+        return None;
+    }
+    let mut periods = BTreeMap::new();
+    for &(p, _, _) in &critical {
+        *periods.entry(p).or_insert(0usize) += 1;
+    }
+    let (period, _) = periods.into_iter().max_by_key(|&(_, count)| count)?;
+    let steps = (period + nm(pitch) - 1) / nm(pitch);
+    let fine = period as f64 / steps as f64 / 1e6;
+    let volume = ((board.outline.width() / fine).ceil() + 1.)
+        * ((board.outline.height() / fine).ceil() + 1.)
+        * board.copper_layers.len() as f64;
+    if fine < 0.025 || volume > 16_000_000. {
+        return None;
+    }
+    let phase = [0, 1].map(|axis| {
+        let mut votes = BTreeMap::new();
+        for &(p, a, pos) in &critical {
+            if p == period && a == axis {
+                *votes
+                    .entry((pos * steps).rem_euclid(period))
+                    .or_insert(0usize) += 1;
+            }
+        }
+        votes
+            .into_iter()
+            .max_by_key(|&(_, count)| count)
+            .map(|(pos, _)| pos as f64 / steps as f64 / 1e6)
+    });
+    Some((fine, phase))
+}
+
 // A closed pocket without a drill site can only connect to a pin in
 // the same pocket. Ignore all dynamic demand: a negative result must
 // hold after arbitrary rip-up. A budget exit proves nothing.
