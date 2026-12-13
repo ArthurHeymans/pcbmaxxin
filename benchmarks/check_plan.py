@@ -53,6 +53,7 @@ def main():
         require(proc.returncode == 0, f'{case}: {proc.stderr[-800:]}')
         out.with_suffix('.result.json').write_text(proc.stdout)
         report = read_report(out.with_suffix('.result.json'))
+        require(report['verified'] and report['stages_seconds']['kicad'] > 0, f'{case}: missing verification')
         require(original.with_suffix('.kicad_pro').read_bytes() == out.with_suffix('.kicad_pro').read_bytes(),
                 f'{case}: project changed')
         verified, _ = drc(out, baseline)
@@ -65,10 +66,32 @@ def main():
            'width_mm': 0.25, 'via': [0.7, 0.3]}
     result = run(ecc, 'bus', {'remaining': 'keep', 'tasks': [bus]})
     require(result['tasks'][0]['skew_mm'] <= 0.2, 'bus skew')
+    timed = {**bus, 'route': {**bus['route'], 'max_skew_mm': 2},
+             'timing': {'ps_per_mm': {'F.Cu': 6.2, 'B.Cu': 6.7}, 'via_ps': 8,
+                        'package_ps': {'Net-(P4-P1)': 8}, 'max_skew_ps': 0.3}}
+    metrics = run(ecc, 'timed', {'remaining': 'keep', 'tasks': [timed]})['tasks'][0]
+    require(metrics['skew_mm'] > 1 and metrics['delay_skew_ps'] <= 0.3, 'missing package compensation')
     run(ecc, 'duplicate', {'remaining': 'keep', 'tasks': [bus, bus]}, 'specified twice')
     run(ecc, 'signal', {'remaining': 'keep', 'tasks': [
         {'route': {'kind': 'signal', 'net': 'Net-(P4-P1)'}, 'layers': ['B.Cu'], 'width_mm': 0.3, 'max_vias': 0},
         {'route': {'kind': 'power', 'net': 'GND'}, 'width_mm': 0.4}]})
+    # The second group changes, then fails, then returns. A changed set
+    # of selected nets invalidates even the apparently identical first task.
+    two = read_report(root/ecc/'signal.plan.json')
+    first, second = two['tasks']
+    changed = {**two, 'tasks': [first, {**second, 'max_vias': 0}]}
+    invalid = {**two, 'tasks': [first, {**second, 'layers': ['unknown']}]}
+    requests = [two, changed, invalid, changed, {**two, 'tasks': [first]}]
+    stream = subprocess.run([args.binary, 'preview', root/ecc/'original.kicad_pcb', '--stream'],
+                            input=''.join(json.dumps(s)+'\n' for s in requests),
+                            text=True, capture_output=True, timeout=60, check=True)
+    try:
+        replies = [json.loads(line) for line in stream.stdout.splitlines()]
+    except ValueError as error:
+        raise RuntimeError('invalid preview stream') from error
+    require([r.get('reused_groups') for r in replies] == [0, 1, None, 2, 0], f'preview reuse: {replies}')
+    require(all(r['verified'] is False for r in replies) and 'error' in replies[2]
+            and replies[1]['tasks'] == replies[3]['tasks'], 'preview isolation')
     for backend in (['cpu', 'cuda'] if args.cuda else ['cpu']):
         result = run(ecc, backend, {'remaining': 'route', 'guide': backend, 'tasks': []})
         require(result['guided_routes'] > 0, f'{backend}: guide unused')
@@ -103,6 +126,14 @@ def main():
         {'route': ethernet, 'reference': {'net': 'GND', 'min_percent': 95}}]})
     metrics = result['tasks'][0]
     require(metrics['skew_mm'] <= 0.2 and min(metrics['reference_percent']) >= 95, 'CM5 pair or ground coverage')
+    ribbon = {**ethernet, 'equal_vias': True,
+              'ribbon': {'tolerance_mm': 0.001, 'min_percent': 50, 'max_uncoupled_mm': 21}}
+    result = run('CM5_MINIMA_3', 'ribbon', {'remaining': 'keep', 'tasks': [
+        {'route': ribbon, 'reference': {'net': 'GND', 'min_percent': 95}}]})
+    fitted = result['tasks'][0]
+    require(fitted['coupled_percent'] >= 50 and max(fitted['uncoupled_mm']) <= 21
+            and fitted['parallel_percent'] > metrics['parallel_percent'] and fitted['vias'] == metrics['vias'],
+            'CM5 spacing and parallelism')
     if args.boards:
         result = run('usb_gbe', 'retry', {'remaining': 'route', 'tasks': [], 'shift_mm': 0.3})
         require({m['ref'] for m in result['moved']} == {'R2', 'R3', 'R11'}, 'unexpected movement')
