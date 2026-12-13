@@ -149,6 +149,11 @@ def main():
     require(fitted['coupled_percent'] >= 50 and max(fitted['uncoupled_mm']) <= 21
             and fitted['parallel_percent'] > metrics['parallel_percent'] and fitted['vias'] == metrics['vias'],
             'CM5 spacing and parallelism')
+    # The straight-only fitter reaches 46.67% on this matched bend.
+    corner = {**ethernet, 'nets': ['/CM5/ETH_PI.TRD0_P', '/CM5/ETH_PI.TRD0_N'],
+              'ribbon': {'tolerance_mm': 0.001, 'min_percent': 48}}
+    metrics = run('CM5_MINIMA_3', 'corner', {'remaining': 'keep', 'tasks': [{'route': corner}]})['tasks'][0]
+    require(metrics['coupled_percent'] >= 48 and metrics['skew_mm'] <= 0.2, 'CM5 coupled bend')
     if args.boards:
         result = run('usb_gbe', 'retry', {'remaining': 'route', 'tasks': [], 'shift_mm': 0.3})
         require({m['ref'] for m in result['moved']} == {'R2', 'R3', 'R11'}, 'unexpected movement')

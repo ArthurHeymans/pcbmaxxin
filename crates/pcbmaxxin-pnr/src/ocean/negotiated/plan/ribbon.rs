@@ -1,5 +1,5 @@
-//! Continuous offsets for a straight common trunk. Keep the two launches,
-//! turns and drills, and join the new centerline with symmetric 45° tapers.
+//! Continuous offsets along a common trunk and around matched 45° bends.
+//! Keep launches and drills fixed and join the new span with 45° tapers.
 use super::super::{Board, Circuit, Point, Rules, TrackSegment, Via};
 use crate::ocean::seg_seg_dist;
 use pcbmaxxin_core::metrics::PairMetrics;
@@ -96,6 +96,105 @@ fn offsets(
     Some([leg(a, 0., delta), leg(b, d, d - delta)])
 }
 
+fn line(s: &TrackSegment, a: Point, b: Point) -> TrackSegment {
+    TrackSegment {
+        x0: a.0,
+        y0: a.1,
+        x1: b.0,
+        y1: b.1,
+        ..s.clone()
+    }
+}
+
+fn direction(s: &TrackSegment) -> Point {
+    let l = length(s);
+    ((s.x1 - s.x0) / l, (s.y1 - s.y0) / l)
+}
+
+fn dot(a: Point, b: Point) -> f64 {
+    a.0 * b.0 + a.1 * b.1
+}
+fn sub(a: Point, b: Point) -> Point {
+    (a.0 - b.0, a.1 - b.1)
+}
+fn normal(v: Point) -> Point {
+    (-v.1, v.0)
+}
+fn offset(p: Point, v: Point, d: f64) -> Point {
+    (p.0 + v.0 * d, p.1 + v.1 * d)
+}
+fn round(p: Point) -> Point {
+    ((p.0 * 1e6).round() / 1e6, (p.1 * 1e6).round() / 1e6)
+}
+
+// The intersection of the two shifted lines is the miter. Offsetting each
+// of the old vertices directly would change the spacing at the corner.
+fn bend(
+    a: &[TrackSegment],
+    b: &[TrackSegment],
+    gap: f64,
+    margin: f64,
+) -> Option<[Vec<TrackSegment>; 2]> {
+    let valid = |s: &[TrackSegment]| {
+        s[0].net_id == s[1].net_id
+            && s[0].layer == s[1].layer
+            && ends(&s[0])[1] == ends(&s[1])[0]
+            && s.iter().all(|l| length(l) > margin + 0.35)
+    };
+    if a[0].net_id == b[0].net_id || a[0].layer != b[0].layer || !valid(a) || !valid(b) {
+        return None;
+    }
+    let u = direction(&a[0]);
+    let v = direction(&a[1]);
+    if (dot(u, v) - std::f64::consts::FRAC_1_SQRT_2).abs() > 1e-8
+        || dot(u, direction(&b[0])) < 0.999999999
+        || dot(v, direction(&b[1])) < 0.999999999
+    {
+        return None;
+    }
+    let diff = sub(ends(&b[0])[1], ends(&a[0])[1]);
+    let d0 = dot(diff, normal(u));
+    let d1 = dot(diff, normal(v));
+    if d0 * d1 <= 0. {
+        return None;
+    }
+    let center = gap + (a[0].width + b[0].width) * 0.5 + 0.000002;
+    let x = (d0.abs() - center) * 0.5;
+    let y = (d1.abs() - center) * 0.5;
+    if x <= 0. || y <= 0. || x.max(y) > center {
+        return None;
+    }
+    let det = dot(normal(u), v);
+    let side = |s: &[TrackSegment], sign: f64| -> Option<Vec<TrackSegment>> {
+        let first = ends(&s[0])[0];
+        let last = ends(&s[1])[1];
+        let corner = ends(&s[0])[1];
+        let entry = offset(first, u, margin);
+        let exit = offset(last, v, -margin);
+        let p = offset(offset(entry, u, x), normal(u), sign * x);
+        let q = offset(offset(exit, v, -y), normal(v), sign * y);
+        let m = offset(
+            offset(corner, normal(u), sign * x),
+            u,
+            sign * (x * dot(u, v) - y) / det,
+        );
+        if dot(sub(m, p), u) < 0.3 || dot(sub(q, m), v) < 0.3 {
+            return None;
+        }
+        let points = [
+            first,
+            round(entry),
+            round(p),
+            round(m),
+            round(q),
+            round(exit),
+            last,
+        ];
+        Some(points.windows(2).map(|w| line(&s[0], w[0], w[1])).collect())
+    };
+    Some([side(a, d0.signum())?, side(b, -d0.signum())?])
+}
+
 fn separation(a: &TrackSegment, b: &TrackSegment) -> f64 {
     if a.layer != b.layer {
         return f64::INFINITY;
@@ -111,9 +210,18 @@ pub(super) fn fit(
     rules: &Rules,
     tracks: &mut Vec<TrackSegment>,
     vias: &[Via],
-    gap: f64,
-    ribbon: &Ribbon,
+    task: &super::Task,
 ) {
+    let super::Route::Pair {
+        gap_mm: gap,
+        max_skew_mm: max_skew,
+        ribbon: Some(ribbon),
+        ..
+    } = &task.route
+    else {
+        return;
+    };
+    let (gap, max_skew) = (*gap, *max_skew);
     let Some(first) = tracks.first() else {
         return;
     };
@@ -128,6 +236,23 @@ pub(super) fn fit(
     let band = ribbon.band(gap);
     let score = |wires: &[TrackSegment]| {
         let m = PairMetrics::in_band(board, ids, wires, vias, band);
+        if (m.trace_mm[0] - m.trace_mm[1]).abs() > max_skew + 1e-6 {
+            return -1.;
+        }
+        if let Some(timing) = &task.timing {
+            let [Ok(a), Ok(b)] = [0, 1].map(|i| {
+                timing.delay(
+                    &m.nets[i],
+                    m.vias[i],
+                    wires.iter().filter(|s| s.net_id == ids[i]),
+                )
+            }) else {
+                return -1.;
+            };
+            if (a - b).abs() > timing.max_skew_ps + 1e-6 {
+                return -1.;
+            }
+        }
         m.parallel_mm.iter().sum::<f64>() / m.trace_mm.iter().sum::<f64>().max(1e-9)
     };
     let mut best = score(tracks);
@@ -137,54 +262,82 @@ pub(super) fn fit(
         let mut winner = None;
         for (i, a) in tracks.iter().enumerate() {
             for (j, b) in tracks.iter().enumerate().skip(i + 1) {
-                for margin in [rules.width + rules.clearance + 0.01, 0.5, 0.75, 1., 2., 3.] {
-                    let Some([left, right]) = offsets(a, b, gap, margin) else {
+                if a.net_id == b.net_id || a.layer != b.layer {
+                    continue;
+                }
+                for count in [2, 1] {
+                    if i + count > j || j + count > tracks.len() {
                         continue;
-                    };
-                    // A legal new centerline is not enough: removing an
-                    // inline contact would leave a pad, via or stub behind.
-                    let removable = |original: &TrackSegment, parts: &[TrackSegment]| {
-                        let removed = TrackSegment {
-                            x0: parts[0].x1,
-                            y0: parts[0].y1,
-                            x1: parts[4].x0,
-                            y1: parts[4].y0,
-                            ..original.clone()
+                    }
+                    let unchanged =
+                        |k| !(i..i + count).contains(&k) && !(j..j + count).contains(&k);
+                    for margin in [rules.width + rules.clearance + 0.01, 0.5, 0.75, 1., 2., 3.] {
+                        let trial = if count == 2 {
+                            bend(&tracks[i..i + 2], &tracks[j..j + 2], gap, margin)
+                        } else {
+                            offsets(a, b, gap, margin)
                         };
-                        grid.for_net(original.net_id).clear_span(&removed)
-                            && index.clear(&circuit, &removed, 0.000002)
-                            && tracks.iter().enumerate().all(|(k, other)| {
-                                k == i || k == j || separation(&removed, other) > 0.000001
+                        let Some([left, right]) = trial else {
+                            continue;
+                        };
+                        // A legal new centerline is not enough: removing an
+                        // inline contact would leave a pad, via or stub behind.
+                        let removable = |start: usize, parts: &[TrackSegment]| {
+                            (0..count).all(|n| {
+                                let original = &tracks[start + n];
+                                let [mut p, mut q] = ends(original);
+                                if n == 0 {
+                                    p = ends(&parts[0])[1];
+                                }
+                                if n + 1 == count {
+                                    q = ends(parts.last().unwrap())[0];
+                                }
+                                let removed = line(original, p, q);
+                                grid.for_net(original.net_id).clear_span(&removed)
+                                    && index.clear(&circuit, &removed, 0.000002)
+                                    && tracks.iter().enumerate().all(|(k, other)| {
+                                        !unchanged(k) || separation(&removed, other) > 0.000001
+                                    })
                             })
-                    };
-                    if !removable(a, &left) || !removable(b, &right) {
-                        continue;
-                    }
-                    let clear = |s: &TrackSegment| {
-                        grid.for_net(s.net_id).clear_span(s)
-                            && index.clear(&circuit, s, rules.clearance.max(rules.hole_clearance))
-                            && tracks.iter().enumerate().all(|(k, other)| {
-                                k == i || k == j || separation(s, other) + 1e-7 >= rules.clearance
+                        };
+                        if !removable(i, &left) || !removable(j, &right) {
+                            continue;
+                        }
+                        let clear = |s: &TrackSegment| {
+                            grid.for_net(s.net_id).clear_span(s)
+                                && index.clear(
+                                    &circuit,
+                                    s,
+                                    rules.clearance.max(rules.hole_clearance),
+                                )
+                                && tracks.iter().enumerate().all(|(k, other)| {
+                                    !unchanged(k) || separation(s, other) + 1e-7 >= rules.clearance
+                                })
+                        };
+                        if !left[1..left.len() - 1]
+                            .iter()
+                            .chain(&right[1..right.len() - 1])
+                            .all(clear)
+                            || left.iter().any(|a| {
+                                right
+                                    .iter()
+                                    .any(|b| separation(a, b) + 1e-7 < rules.clearance)
                             })
-                    };
-                    if !left[1..4].iter().chain(&right[1..4]).all(clear)
-                        || left.iter().any(|a| {
-                            right
-                                .iter()
-                                .any(|b| separation(a, b) + 1e-7 < rules.clearance)
-                        })
-                    {
-                        continue;
+                        {
+                            continue;
+                        }
+                        let mut trial = tracks.clone();
+                        trial.splice(j..j + count, right);
+                        trial.splice(i..i + count, left);
+                        let next = score(&trial);
+                        if next > best + 1e-6 {
+                            best = next;
+                            winner = Some(trial);
+                        }
+                        if next >= 0. {
+                            break;
+                        }
                     }
-                    let mut trial = tracks.clone();
-                    trial.splice(j..=j, right);
-                    trial.splice(i..=i, left);
-                    let next = score(&trial);
-                    if next > best + 1e-6 {
-                        best = next;
-                        winner = Some(trial);
-                    }
-                    break;
                 }
             }
         }

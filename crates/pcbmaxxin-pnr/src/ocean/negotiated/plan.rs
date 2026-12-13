@@ -394,21 +394,8 @@ fn group(
             );
         }
     }
-    if let Some(Route::Pair {
-        gap_mm,
-        ribbon: Some(ribbon),
-        ..
-    }) = task.map(|t| &t.route)
-    {
-        ribbon::fit(
-            board,
-            &solver.grid,
-            rules,
-            &mut tracks,
-            &vias,
-            *gap_mm,
-            ribbon,
-        );
+    if let Some(task) = task {
+        ribbon::fit(board, &solver.grid, rules, &mut tracks, &vias, task);
     }
     pass.stages.emit += emit.elapsed().as_secs_f64();
     let check = Instant::now();
