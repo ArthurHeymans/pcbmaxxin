@@ -45,7 +45,7 @@ Keep these four development cases separate from the other six reserved projects.
 
 ## Cross-section comparison
 
-Use `python3 -B benchmarks/check_section.py --demo-root "$DEMOS" --atlc /path/to/atlc` with a release binary. This optional reference check runs the independent atlc executable on two bitmaps generated from the pinned CM5 board's stackup. The pair uses a grounded symmetry wall halfway between the traces. The test compares twice that half-domain impedance with the differential estimate. The bitmap uses 400 pixels/mm and grounded boundaries eight substrate heights away. The in-process solver uses a boundary-conforming mesh with distant insulating boundaries. The test fails above 3% difference for either case. Agreement is not manufacturing validation.
+Use `python3 -B benchmarks/check_section.py --demo-root "$DEMOS" --atlc /path/to/atlc` with a release binary. This optional reference check runs the independent atlc executable on four bitmaps generated from the pinned CM5 board's stackup. The pair uses a grounded symmetry wall halfway between the traces. The test compares twice that half-domain impedance with the differential estimate. The bitmap uses 400 pixels/mm and grounded boundaries eight substrate heights away. The in-process solver uses a boundary-conforming mesh with distant insulating boundaries. The test fails at 3% difference or above for any case. Agreement is not manufacturing validation.
 
 ## Verified plans
 

@@ -23,11 +23,16 @@ pub struct Estimate {
 
 // Mesh lines coincide with all dielectric and conductor boundaries. Grow
 // the outer air cells geometrically; the far boundary has zero normal flux.
-fn axis(spans: &[f64], step: f64, extent: f64) -> Vec<f64> {
+fn axis(spans: &[f64], h: f64, resolution: f64) -> Vec<f64> {
+    let step = h / resolution;
+    let extent = 24. * h;
     let mut x = vec![0.];
     let mut origin = 0.;
     for &w in spans {
-        let count = (w / step).ceil().max(2.) as usize;
+        // Refine even a half-gap or thin copper span smaller than the
+        // nominal cell size. Otherwise successive estimates can use the
+        // identical two cells across the strongest field gradient.
+        let count = ((w / h * 10.).ceil().max(2.) * (resolution / 10.)) as usize;
         x.extend((1..=count).map(|i| origin + w * i as f64 / count as f64));
         origin += w;
     }
@@ -52,17 +57,16 @@ struct Mesh {
 impl Mesh {
     fn new(line: &Microstrip, width: f64, gap: Option<f64>, resolution: f64) -> Self {
         let h = line.height_mm;
-        let step = h / resolution;
         let t = line.thickness_mm;
         let odd = gap.is_some();
         let a = gap.unwrap_or(0.) * 0.5;
         let w = if odd { width } else { width * 0.5 };
         let x = if odd {
-            axis(&[a, w], step, 24. * h)
+            axis(&[a, w], h, resolution)
         } else {
-            axis(&[w], step, 24. * h)
+            axis(&[w], h, resolution)
         };
-        let y = axis(&[h, t], step, 24. * h);
+        let y = axis(&[h, t], h, resolution);
         let index = |xs: &[f64], v: f64| xs.partition_point(|&p| p < v - 1e-10);
         Self {
             left: index(&x, a),

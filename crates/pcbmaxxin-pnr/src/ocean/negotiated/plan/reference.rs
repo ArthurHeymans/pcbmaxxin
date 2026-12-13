@@ -96,13 +96,22 @@ fn incident(s: &pcbmaxxin_core::TrackSegment, v: &pcbmaxxin_core::Via) -> Vec<(P
     }
     [(s.x0, s.y0), (s.x1, s.y1)]
         .into_iter()
-        .filter(|q| (p.0 - q.0).hypot(p.1 - q.1) > 0.0000005)
+        .filter(|q| {
+            (p.0 - q.0).hypot(p.1 - q.1) > 0.0000005
+                && (v.x - q.0).hypot(v.y - q.1) > v.size * 0.5 + 0.0000005
+        })
         .map(|q| (p, q))
         .collect()
 }
 
 impl Reference {
-    pub fn check(&self, board: &Board, names: &[String], out: &mut Value) -> Result<()> {
+    pub fn check(
+        &self,
+        board: &Board,
+        names: &[String],
+        layer_min: Option<f64>,
+        out: &mut Value,
+    ) -> Result<()> {
         let net = resolve(board, &self.net)?;
         let fills: Vec<Pour> = board
             .saved_fills()
@@ -120,6 +129,7 @@ impl Reference {
         } else {
             (vec![true; fills.len()], Vec::new())
         };
+        let mut by_layer = Vec::new();
         let mut coverage = Vec::new();
         let mut unbacked = Vec::new();
         let mut regions = Vec::new();
@@ -136,6 +146,29 @@ impl Reference {
                     .filter_map(|(i, p)| connected[i].then_some(p)),
             )
             .ok_or_else(|| format!("{name}: no measurable adjacent {} fill", self.net))?;
+            let mut layer_percent = std::collections::BTreeMap::new();
+            for (layer, (sampled, backed)) in &c.by_layer {
+                let percent = 100. * backed / sampled;
+                if let Some(min) = layer_min {
+                    let stack = board
+                        .microstrip(layer)
+                        .ok_or("unsupported layer in microstrip task")?;
+                    let index = layers
+                        .iter()
+                        .position(|l| l == layer)
+                        .ok_or("unknown copper layer")?;
+                    let adjacent = if index == 0 { 1 } else { index - 1 };
+                    if layers.get(adjacent) != Some(&stack.adjacent) || percent < min {
+                        return Err(format!(
+                            "{name} on {layer}: {percent:.2}% anchored coverage on {}, need {min}%",
+                            stack.adjacent
+                        )
+                        .into());
+                    }
+                }
+                layer_percent.insert(layer.clone(), percent);
+            }
+            by_layer.push(layer_percent);
             let pct = 100. * c.backed_mm / c.sampled_mm;
             if pct < self.min_percent {
                 return Err(format!(
@@ -233,6 +266,7 @@ impl Reference {
             }
         }
         out["reference_percent"] = json!(coverage);
+        out["layer_reference_percent"] = json!(by_layer);
         out["longest_unbacked_segment_mm"] = json!(unbacked);
         out["largest_unbacked_region_mm"] = json!(regions);
         if strict {

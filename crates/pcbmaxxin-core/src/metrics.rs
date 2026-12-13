@@ -138,6 +138,9 @@ pub struct ReferenceCoverage {
     /// A branching region includes all arms, not just its longest path.
     #[serde(default)]
     pub largest_unbacked_region_mm: f64,
+    /// Per signal layer: (sampled mm, backed mm).
+    #[serde(default)]
+    pub by_layer: std::collections::BTreeMap<String, (f64,f64)>,
 }
 
 pub fn reference_coverage(board: &Board, reference: &str) -> Option<ReferenceCoverage> {
@@ -192,6 +195,7 @@ pub fn coverage_from_fills<'a>(board:&Board, reference:&str, ids:&HashSet<u32>, 
         backed_mm: 0.,
         longest_unbacked_run_mm: 0.,
         largest_unbacked_region_mm: 0.,
+        by_layer: Default::default(),
     };
     let mut tails=HashMap::<(u32,usize,i64,i64),f64>::new();
     let mut joins=HashMap::<_,Vec<_>>::new();
@@ -208,6 +212,7 @@ pub fn coverage_from_fills<'a>(board:&Board, reference:&str, ids:&HashSet<u32>, 
             continue;
         }
         let step = length / samples as f64;
+        let tally=result.by_layer.entry(s.layer.clone()).or_default();
         let mut unbacked: f64 = 0.;
         let endpoint=|x:f64,y:f64|(s.net_id,l,(x*1e6).round() as i64,(y*1e6).round() as i64);
         let start=endpoint(s.x0,s.y0);
@@ -223,7 +228,9 @@ pub fn coverage_from_fills<'a>(board:&Board, reference:&str, ids:&HashSet<u32>, 
                     .iter()
                     .any(|&i| i < layers.len() && filled[i * area + y as usize * nx + x as usize]);
             result.sampled_mm += step;
+            tally.0+=step;
             if backed {
+                tally.1+=step;
                 result.backed_mm += step;
                 if prefix {
                     *tails.entry(start).or_default()+=unbacked;

@@ -113,14 +113,14 @@ This example runs on the CM5 demo. The numbers are test constraints, not interfa
     "route": {"kind": "pair", "nets": ["/CM5/ETH_PI.TRD0_P", "/CM5/ETH_PI.TRD0_N"],
       "gap_mm": 0.20, "max_skew_mm": 0.2,
       "ribbon": {"tolerance_mm": 0.001, "min_percent": 48}},
-    "microstrip": {"target_ohm": 100, "tolerance_percent": 5},
+    "microstrip": {"target_ohm": 100, "tolerance_percent": 5, "min_layer_reference_percent": 70},
     "reference": {"net": "GND", "min_percent": 95, "anchored": true,
       "max_unbacked_segment_mm": 0.5, "max_return_via_mm": 1}
   }]
 }
 ```
 
-`microstrip` checks a nominal cross section on each used layer, using the routed width and the specified pair gap. It requires positive anchored reference coverage, and for pairs a positive ribbon coverage constraint. It does not apply the nominal impedance to uncoupled sections or replace the supplied timing model. `anchored` counts only refilled islands that reach a reference pad in the copper graph. Arc-only and edge-only connections can be missed. `max_unbacked_segment_mm` applies to the longest sampled interruption on one straight segment. `max_unbacked_region_mm` joins adjacent interruptions across bends at coincident same-layer endpoints, including all arms at a branch. It does not join across vias. `max_return_via_mm` implies anchored coverage. At each signal via it requires a nearby reference through via contacting all reference islands seen at the launches. A transition that stays on the same reference island reports zero distance. The same distance bounds the walk out of the antipad. Ambiguous branches or missing contacts fail the check. These checks are conservative geometry tests, not a field solution for the actual return current.
+`microstrip` checks a nominal cross section on each used layer, using the routed width and the specified pair gap. It requires a uniform width on each layer, positive anchored reference coverage on every used layer of each member (`min_layer_reference_percent`), and for pairs a positive ribbon coverage constraint. Net-wide `min_percent` is a separate check. It does not apply the nominal impedance to uncoupled sections or replace the supplied timing model. `anchored` counts only refilled islands that reach a reference pad in the copper graph. Arc-only and edge-only connections can be missed. `max_unbacked_segment_mm` applies to the longest sampled interruption on one straight segment. `max_unbacked_region_mm` joins adjacent interruptions across bends at coincident same-layer endpoints, including all arms at a branch. It does not join across vias. `max_return_via_mm` implies anchored coverage. At each signal via it requires a nearby reference through via contacting all reference islands seen at the launches. A transition that stays on the same reference island reports zero distance. The same distance bounds the walk out of the antipad. Ambiguous branches or missing contacts fail the check. These checks are conservative geometry tests, not a field solution for the actual return current.
 
 ## Ocean routing
 

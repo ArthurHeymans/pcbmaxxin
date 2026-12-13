@@ -51,6 +51,7 @@ struct Task {
 #[derive(Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Impedance {
+    min_layer_reference_percent: f64,
     target_ohm: f64,
     tolerance_percent: f64,
 }
@@ -234,11 +235,18 @@ impl Task {
                 Route::Pair { gap_mm, .. } => Some(*gap_mm),
                 _ => None,
             };
-            let mut profiles = std::collections::BTreeMap::new();
+            let mut profiles = std::collections::BTreeMap::<String, (f64, Value)>::new();
             for name in names {
                 let id = resolve(board, name)?;
                 for s in board.segments.iter().filter(|s| s.net_id == id) {
-                    if profiles.contains_key(&s.layer) {
+                    if let Some((width, _)) = profiles.get(&s.layer) {
+                        if (s.width - *width).abs() > 1e-7 {
+                            return Err(format!(
+                                "{}: mixed trace widths cannot share a nominal microstrip model",
+                                s.layer
+                            )
+                            .into());
+                        }
                         continue;
                     }
                     let stack = board.microstrip(&s.layer).ok_or_else(|| {
@@ -255,11 +263,15 @@ impl Task {
                     }
                     profiles.insert(
                         s.layer.clone(),
-                        json!({"estimate":model,"stack":stack,"width_mm":s.width,"gap_mm":gap}),
+                        (
+                            s.width,
+                            json!({"estimate":model,"stack":stack,"width_mm":s.width,"gap_mm":gap}),
+                        ),
                     );
                 }
             }
-            out["nominal_microstrip"] = json!(profiles);
+            out["nominal_microstrip"] =
+                Value::Object(profiles.into_iter().map(|(k, (_, v))| (k, v)).collect());
         }
         Ok(out)
     }
@@ -267,7 +279,14 @@ impl Task {
     fn measure(&self, board: &Board) -> Result<Value> {
         let mut out = self.geometry(board)?;
         if let Some(reference) = &self.reference {
-            reference.check(board, self.route.names(), &mut out)?;
+            reference.check(
+                board,
+                self.route.names(),
+                self.microstrip
+                    .as_ref()
+                    .map(|m| m.min_layer_reference_percent),
+                &mut out,
+            )?;
         }
         Ok(out)
     }
@@ -547,6 +566,11 @@ fn prepare<'a>(
             return Err("max_skew_mm must be non-negative".into());
         }
         if let Some(budget) = &t.microstrip {
+            if !(budget.min_layer_reference_percent > 0.
+                && budget.min_layer_reference_percent <= 100.)
+            {
+                return Err("min_layer_reference_percent must be in (0,100]".into());
+            }
             if budget.target_ohm <= 0. || !(0.0..100.0).contains(&budget.tolerance_percent) {
                 return Err("invalid nominal impedance or tolerance".into());
             }
