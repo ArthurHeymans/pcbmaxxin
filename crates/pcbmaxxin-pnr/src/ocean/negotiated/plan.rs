@@ -11,6 +11,7 @@ mod pair;
 mod ribbon;
 mod session;
 pub use session::PreviewSession;
+mod timing;
 mod tune;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -41,6 +42,7 @@ struct Task {
     #[serde(default)]
     layers: Vec<String>,
     reference: Option<Reference>,
+    timing: Option<timing::Timing>,
     max_vias: Option<usize>,
 }
 
@@ -146,6 +148,11 @@ impl Task {
             vias.push(count);
         }
         let mut out = json!({"nets": names, "trace_mm": lengths, "vias": vias});
+        if let Some(timing) = &self.timing {
+            let (times, skew) = timing.measure(board, names)?;
+            out["delay_ps"] = json!(times);
+            out["delay_skew_ps"] = json!(skew);
+        }
         if let Route::Pair { max_skew_mm, .. } | Route::Bus { max_skew_mm, .. } = self.route {
             let skew = lengths.iter().copied().fold(0., f64::max)
                 - lengths.iter().copied().fold(f64::INFINITY, f64::min);
@@ -293,8 +300,8 @@ fn group(
             {
                 return Err("use a power task for plane connections".into());
             }
-            if matches!(t.route, Route::Bus { .. }) && n.tasks.len() != 1 {
-                return Err("bus members must each have two terminals".into());
+            if (matches!(t.route, Route::Bus { .. }) || t.timing.is_some()) && n.tasks.len() != 1 {
+                return Err("bus and timed members must each have two terminals".into());
             }
         }
     }
@@ -329,13 +336,16 @@ fn group(
         }
         solver.straighten(&mut nets);
     }
-    if let Some(Route::Pair { max_skew_mm, .. } | Route::Bus { max_skew_mm, .. }) =
+    if let Some(timing) = task.and_then(|t| t.timing.as_ref()) {
+        tune::match_delay(&mut solver, &mut nets, timing, placement)?;
+    } else if let Some(Route::Pair { max_skew_mm, .. } | Route::Bus { max_skew_mm, .. }) =
         task.map(|t| &t.route)
     {
         let coupled = task.is_some_and(|t| matches!(t.route, Route::Pair { .. }));
         tune::match_lengths(&mut solver, &mut nets, *max_skew_mm, coupled, placement);
     }
     if plan.remaining == Remaining::Route
+        && task.is_some_and(|t| t.timing.is_none())
         && let Some(Route::Pair {
             gap_mm,
             max_skew_mm,
@@ -508,6 +518,12 @@ fn prepare<'a>(
             && max_skew_mm < 0.
         {
             return Err("max_skew_mm must be non-negative".into());
+        }
+        if let Some(timing) = &t.timing {
+            if !matches!(t.route, Route::Bus { .. } | Route::Pair { .. }) {
+                return Err("timing requires a pair or bus".into());
+            }
+            timing.validate(&board, t.route.names())?;
         }
         if let Some(reference) = &t.reference {
             resolve(&board, &reference.net)?;

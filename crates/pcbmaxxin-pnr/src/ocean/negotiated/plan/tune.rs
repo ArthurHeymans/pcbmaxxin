@@ -34,8 +34,7 @@ struct Excursion {
 fn candidates(
     grid: &Grid,
     n: &Net,
-    deficit: f64,
-    tolerance: f64,
+    target: Target,
     spacing: usize,
     limit: usize,
     placement: Placement,
@@ -58,9 +57,9 @@ fn candidates(
         let pitch = grid.pitch * lobes as f64;
         for bevel in 1..=8 {
             let extra = 4. * bevel as f64 * (std::f64::consts::SQRT_2 - 1.);
-            let h = ((deficit / pitch - extra) / 2.).round().max(0.) as usize;
-            let error = ((extra + 2. * h as f64) * pitch - deficit).abs();
-            if error <= tolerance && h <= 64 {
+            let h = ((target.deficit / pitch - extra) / 2.).round().max(0.) as usize;
+            let error = ((extra + 2. * h as f64) * pitch - target.deficit).abs();
+            if error <= target.tolerance && h <= 64 {
                 sizes.push((error, bevel, h, lobes));
             }
         }
@@ -86,7 +85,8 @@ fn candidates(
                 let window = &p.nodes[offset..offset + span + 3];
                 let a = window[0];
                 let step = window[1] as isize - a as isize;
-                if !(step.unsigned_abs() == 1 || step.unsigned_abs() == grid.nx)
+                if target.layer.is_some_and(|l| l != a / grid.area)
+                    || !(step.unsigned_abs() == 1 || step.unsigned_abs() == grid.nx)
                     || window
                         .windows(2)
                         .any(|w| w[1] as isize - w[0] as isize != step)
@@ -167,6 +167,69 @@ pub(super) enum Placement {
     Opposite,
 }
 
+struct Target {
+    deficit: f64,
+    tolerance: f64,
+    layer: Option<usize>,
+}
+
+/// Pick the best attainable delay correction across the layers already
+/// used by the member. Never add a transition to make a meander fit.
+pub(super) fn match_delay(
+    solver: &mut Solver<'_>,
+    nets: &mut [Net],
+    timing: &super::timing::Timing,
+    placement: Placement,
+) -> super::Result<()> {
+    let times = nets
+        .iter()
+        .map(|n| timing.routed(solver, n))
+        .collect::<super::Result<Vec<_>>>()?;
+    let longest = times.iter().copied().fold(0., f64::max);
+    let spacing =
+        ((solver.rules.width + solver.rules.clearance) / solver.grid.pitch).ceil() as usize;
+    for (n, time) in nets.iter_mut().zip(times) {
+        let delta = longest - time;
+        if delta <= timing.max_skew_ps {
+            continue;
+        }
+        n.route.occupy(&mut solver.grid, false);
+        let g = solver.grid.for_net(n.id);
+        let mut best = None;
+        let mut error = delta;
+        for (i, layer) in g.layers.iter().enumerate() {
+            let Ok(rate) = timing.rate(layer) else {
+                continue;
+            };
+            let target = Target {
+                deficit: delta / rate,
+                tolerance: timing.max_skew_ps / rate,
+                layer: Some(i),
+            };
+            let Some(edit) = candidates(g, n, target, spacing, 1, placement).pop() else {
+                continue;
+            };
+            let nodes = &mut n.route.paths[edit.path].nodes;
+            let mut trial = nodes.clone();
+            trial.splice(edit.start + 1..=edit.end, edit.nodes);
+            std::mem::swap(nodes, &mut trial);
+            let residual = (longest - timing.routed(solver, n)?).abs();
+            std::mem::swap(&mut n.route.paths[edit.path].nodes, &mut trial);
+            if residual < error {
+                best = Some(trial);
+                error = residual;
+            }
+        }
+        if let Some(nodes) = best {
+            let mut paths = std::mem::take(&mut n.route.paths);
+            paths[0].nodes = nodes;
+            n.route = solver.stamp_paths(n.id, paths);
+        }
+        n.route.occupy(&mut solver.grid, true);
+    }
+    Ok(())
+}
+
 pub(super) fn match_lengths(
     solver: &mut Solver<'_>,
     nets: &mut [Net],
@@ -187,8 +250,11 @@ pub(super) fn match_lengths(
         let edits = candidates(
             solver.grid.for_net(n.id),
             n,
-            target - len,
-            tolerance,
+            Target {
+                deficit: target - len,
+                tolerance,
+                layer: None,
+            },
             spacing,
             if coupled && placement == Placement::First {
                 128
