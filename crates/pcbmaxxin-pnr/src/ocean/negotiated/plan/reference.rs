@@ -157,8 +157,17 @@ impl Reference {
                         .iter()
                         .position(|l| l == layer)
                         .ok_or("unknown copper layer")?;
-                    let adjacent = if index == 0 { 1 } else { index - 1 };
-                    if layers.get(adjacent) != Some(&stack.adjacent) || percent < min {
+                    let adjacent = match index {
+                        0 => 1,
+                        i if i + 1 == layers.len() => i - 1,
+                        _ => return Err(format!("{layer} is not outer copper").into()),
+                    };
+                    if layers.get(adjacent) != Some(&stack.adjacent) {
+                        return Err(
+                            format!("{layer}: stackup and copper layer order disagree").into()
+                        );
+                    }
+                    if percent < min {
                         return Err(format!(
                             "{name} on {layer}: {percent:.2}% anchored coverage on {}, need {min}%",
                             stack.adjacent
@@ -226,7 +235,8 @@ impl Reference {
                             })
                             .collect::<Vec<_>>();
                         for (start, end) in runs {
-                            let hits = launch(board, s, start, end, limit, &adjacent);
+                            let remaining = limit - (start.0 - v.x).hypot(start.1 - v.y);
+                            let hits = launch(board, s, start, end, remaining.max(0.), &adjacent);
                             if hits.is_empty() {
                                 return Err(format!(
                                     "{name}: no anchored reference at {} via launch",
