@@ -1310,13 +1310,15 @@ impl<'a> Solver<'a> {
             return 0;
         }
         let cells = &self.grid.for_net(net.id).cells;
-        let mut contested: Vec<_> = net
-            .route
-            .paths
-            .iter()
-            .filter(|p| p.used().any(|id| cells[id].demand > 1))
-            .map(|p| p.task)
-            .collect();
+        let mut contested = Vec::new();
+        for &i in &net.routable {
+            match net.route.paths.iter().find(|p| p.task == i) {
+                None => contested.push((0, i)),
+                Some(path) if path.used().any(|id| cells[id].demand > 1) => contested.push((1, i)),
+                Some(_) => {}
+            }
+        }
+        contested.sort_unstable();
         contested.truncate(8);
         if contested.is_empty() {
             return 0;
@@ -1333,7 +1335,7 @@ impl<'a> Solver<'a> {
             return 0;
         }
         let mut changed = 0;
-        for index in contested {
+        for (_, index) in contested {
             let job = net.tasks[index];
             let Goal::Pin(end) = job.goal else {
                 continue;
@@ -1487,7 +1489,7 @@ impl<'a> Solver<'a> {
         } else {
             self.compete(nets, rounds, Phase::Initial)
         };
-        if !feedback.pairs.is_empty() {
+        if feedback.pending(self.board) {
             self.restart(nets, &saved);
             let mut added = self.add_bridges(nets, feedback);
             for n in nets.iter_mut() {
@@ -1760,6 +1762,19 @@ pub struct PlaneFeedback {
 }
 
 impl PlaneFeedback {
+    // Pin trees can be exchanged without any via coordinates. An isolated
+    // top-side pad may be precisely the island on which there is no via.
+    fn pending(&self, board: &Board) -> bool {
+        !self.pairs.is_empty()
+            || board.pours.iter().any(|(id, pours)| {
+                !pours.iter().any(|p| p.layer.starts_with("In"))
+                    && board
+                        .net_name_by_id
+                        .get(id)
+                        .is_some_and(|name| self.unlocated.contains(name))
+            })
+    }
+
     pub fn add_report(&mut self, text: &str) -> Result<(), crate::PnrError> {
         self.observe(&crate::drc::parse_report(text)?);
         Ok(())
@@ -1892,7 +1907,7 @@ pub fn route_automatic(
             }
         }
         best = Some((trial, summary, state.checked));
-        if !retry || feedback.pairs.is_empty() {
+        if !retry || !feedback.pending(board) {
             break;
         }
     }
