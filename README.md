@@ -7,7 +7,7 @@ GPU-accelerated, knob-steerable PCB place-and-route engine for KiCad (`.kicad_pc
 - **`pcbmaxxin-core`**: Lossless KiCad 8/9/10 S-expression parser & writer, `Board` IR, declarative `Knobs` (`pcbmaxxin.toml`), layout metrics, and PNG layer/ratsnest/congestion renderer.
 - **`pcbmaxxin-gpu`**: Optional CUDA backend (`--features gpu`, via `cudarc` dynamic loading) for batched multi-seed analytical placement and 3D grid PathFinder wavefront routing.
 - **`pcbmaxxin-pnr`**: CPU/GPU placement engine + deterministic overlap legalizer, RUDY congestion estimator, 3D grid PathFinder router, and `kicad-cli pcb drc` integration.
-- **`pcbmaxxin-cli`**: Command-line interface including `inspect`, `place`, `route`, `plan`, `ocean`, `repair-planes`, `render` and `drc`.
+- **`pcbmaxxin-cli`**: Command-line interface including `inspect`, `place`, `route`, `preview`, `plan`, `ocean`, `repair-planes`, `render` and `drc`.
 
 ## Verified routing plans
 
@@ -53,6 +53,47 @@ With `remaining: "route"`, set `shift_mm` to a positive distance up to 1 mm to a
 The optional top-level `guide` is `direct` by default. `cpu` and `cuda` try 12-cell coarse corridors for individual point-to-point jobs before detailed negotiation. If guidance leaves a group incomplete, the solver retries without those seeds. `guided_routes` counts seeds used in accepted attempts, not the number of final paths that stayed inside a corridor. CUDA requires a GPU build and runtime. It can cost more than CPU routing. `--rounds` bounds each negotiation, not total time. `verified_seconds` includes both KiCad checks and retries; `routing_seconds` excludes verification and the failed fixed-placement attempt.
 
 See [the plan regression checks](benchmarks/README.md#verified-plans) for pinned examples and independent output checks.
+
+### Local previews
+
+```sh
+./target/release/pcbmaxxin preview board.kicad_pcb --spec usb.json
+# One complete JSON plan per line. Each response is one line of JSON.
+./target/release/pcbmaxxin preview board.kicad_pcb --stream < plans.jsonl
+```
+
+`preview` never exports a board. It reports `verified: false` even when the local checks pass. It checks explicit named groups against a geometric copper model, not the complete KiCad rule set. It does not refill pours, verify reference coverage, repair planes or move parts. The unlisted remainder uses the normal grid checks. Preview can accept a layout that fails KiCad or differs from a later verified retry. Use `plan` for the final board.
+
+A stream keeps the initial board snapshot. Restart after changing input files. Changed project or custom rule files invalidate the session. A rejected request leaves the previous successful preview intact. `reused_groups` counts unchanged leading tasks with the same initial obstacles and guide. Changing which nets are retained invalidates the whole prefix in `keep` mode. In `route` mode the unlisted remainder is always solved again. No cached preview is used by `plan`.
+
+`stages_seconds` totals grid construction, retained copper stamping (`freeze`), search, emission including optional ribbon fitting, local checks, KiCad checks including scratch I/O, and plane repair including its own checks. The fields exclude some overhead such as parsing and cloning, and may include work on failed attempts. Use `verified_seconds` for the complete plan, or `preview_seconds` for a local request.
+
+### Gap and delay constraints
+
+For an explicit pair, `equal_vias: true` requires equal total via counts. The optional `ribbon` object fits symmetric offsets on sufficiently long, straight parallel sections after joint routing. It does not create a constant-gap path through corners, vias or breakouts. For example, inside a pair's `route` object:
+
+```json
+{
+  "kind": "pair", "nets": ["/CM5/ETH_PI.TRD3_P", "/CM5/ETH_PI.TRD3_N"],
+  "gap_mm": 0.20, "max_skew_mm": 0.2, "equal_vias": true,
+  "ribbon": {"tolerance_mm": 0.001, "min_percent": 50, "max_uncoupled_mm": 21}
+}
+```
+
+`coupled_percent` counts same-layer projected parallel overlap within `gap_mm ± tolerance_mm`, weighted by total length. `max_uncoupled_mm` caps the total copper outside that band on each leg. This is separate from the inspector's broader `parallel_percent`. A failed constraint rejects the candidate.
+
+A two-terminal pair or bus may supply `timing` on the **task**, alongside `route`. Example using illustrative rates, not a measured stackup:
+
+```json
+{
+  "route": {"kind": "bus", "nets": ["Net-(P4-P1)", "Net-(U1B-K)"], "max_skew_mm": 2},
+  "width_mm": 0.25, "via": [0.7, 0.3],
+  "timing": {"ps_per_mm": {"F.Cu": 6.2, "B.Cu": 6.7}, "via_ps": 8,
+             "package_ps": {"Net-(P4-P1)": 8}, "max_skew_ps": 0.3}
+}
+```
+
+Delay is the sum of track length times the rate on each used layer, a fixed delay per via and an optional package delay per member. Missing layer rates and branched timed members are errors. The tuner tries to match this delay on an existing layer. Both `max_skew_mm` and `max_skew_ps` still apply on exported copper. The model does not extract impedance, simulate reflections or infer stackup properties.
 
 ## Ocean routing
 
