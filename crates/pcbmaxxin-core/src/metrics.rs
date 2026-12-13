@@ -124,12 +124,22 @@ pub struct ReferenceCoverage {
 }
 
 pub fn reference_coverage(board: &Board, reference: &str) -> Option<ReferenceCoverage> {
-    const PITCH: f64 = 0.1;
     let pair_ids: HashSet<_> = differential_pairs(board)
         .into_iter()
         .flat_map(|(a, b)| [a, b])
         .collect();
-    if pair_ids.is_empty() {
+    net_reference_coverage(board, reference, &pair_ids)
+}
+
+/// Sample only the requested nets against adjacent saved fills, independent
+/// of naming conventions. The caller must refill the candidate first.
+pub fn net_reference_coverage(
+    board: &Board,
+    reference: &str,
+    ids: &HashSet<u32>,
+) -> Option<ReferenceCoverage> {
+    const PITCH: f64 = 0.1;
+    if ids.is_empty() {
         return None;
     }
     let layers = &board.copper_layers;
@@ -163,7 +173,7 @@ pub fn reference_coverage(board: &Board, reference: &str) -> Option<ReferenceCov
     for s in board
         .segments
         .iter()
-        .filter(|s| pair_ids.contains(&s.net_id))
+        .filter(|s| ids.contains(&s.net_id))
     {
         let l = layers.iter().position(|l| l.name == s.layer)?;
         let (dx, dy) = (s.x1 - s.x0, s.y1 - s.y0);

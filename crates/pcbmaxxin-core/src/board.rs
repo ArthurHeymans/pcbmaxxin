@@ -219,9 +219,26 @@ pub struct Board {
     pub footprints: Vec<Footprint>,
     pub segments: Vec<TrackSegment>,
     pub vias: Vec<Via>,
-    strip_existing_routes: bool,
+    copper_edit: CopperEdit,
     appended_segments: Vec<TrackSegment>,
     appended_vias: Vec<Via>,
+}
+
+#[derive(Clone, Debug)]
+enum CopperEdit {
+    Keep,
+    Strip,
+    Selected(std::collections::HashSet<usize>),
+}
+
+impl CopperEdit {
+    fn removes(&self, node: &Node) -> bool {
+        match self {
+            Self::Keep => false,
+            Self::Strip => true,
+            Self::Selected(offsets) => offsets.contains(&node_span(node).start),
+        }
+    }
 }
 
 impl Board {
@@ -515,7 +532,7 @@ impl Board {
             footprints,
             segments,
             vias,
-            strip_existing_routes: false,
+            copper_edit: CopperEdit::Keep,
             appended_segments: Vec::new(),
             appended_vias: Vec::new(),
         })
@@ -723,7 +740,78 @@ impl Board {
         self.vias.clear();
         self.appended_segments.clear();
         self.appended_vias.clear();
-        self.strip_existing_routes = true;
+        self.copper_edit = CopperEdit::Strip;
+    }
+
+    /// Remove only selected nets from a freshly loaded board. Preserve original
+    /// records for all other tracks and vias, including IDs and lock flags.
+    pub fn strip_nets(&mut self, ids: &std::collections::HashSet<u32>) -> Result<(), CoreError> {
+        if !matches!(self.copper_edit, CopperEdit::Keep)
+            || !self.appended_segments.is_empty() || !self.appended_vias.is_empty()
+        {
+            return Err(CoreError::Board("select nets before editing copper".into()));
+        }
+        let Some(Node::List { items, .. }) = self.doc.cst().nodes.first() else {
+            return Err(CoreError::Board("missing board".into()));
+        };
+        let mut segments = self.segments.iter();
+        let mut vias = self.vias.iter();
+        let mut removed = std::collections::HashSet::new();
+        let mut arc_obstacles = Vec::new();
+        let names: HashMap<_, _> = self.nets.iter().map(|n| (n.name.as_str(), n.id)).collect();
+        let mismatch = || CoreError::Board("cannot map original copper records".into());
+        for node in items {
+            let id = match list_head(node) {
+                Some("segment") => segments.next().ok_or_else(mismatch)?.net_id,
+                Some("via") => vias.next().ok_or_else(mismatch)?.net_id,
+                Some("arc") => {
+                    let Node::List { items, .. } = node else { return Err(mismatch()); };
+                    let child = |key| items.iter().find(|c| list_head(c) == Some(key));
+                    let field = |key| match child(key)? {
+                        Node::List { items, .. } => items.get(1),
+                        _ => None,
+                    };
+                    let id = match field("net") {
+                        Some(Node::Atom { atom: Atom::Quoted(name), .. }) => names.get(name.as_str()).copied(),
+                        Some(n) => atom_str(n).and_then(|s| s.parse().ok()),
+                        None => Some(0),
+                    }.ok_or_else(mismatch)?;
+                    if !ids.contains(&id) {
+                        let point = |key| child(key).and_then(node_xy).ok_or_else(mismatch);
+                        let width: f64 = field("width").and_then(atom_str).and_then(|s| s.parse().ok()).ok_or_else(mismatch)?;
+                        let layer = field("layer").and_then(atom_str).ok_or_else(mismatch)?;
+                        let mut chords = Vec::new();
+                        append_edge_arc(&mut chords, point("start")?, point("mid")?, point("end")?);
+                        // Inflate by the chord error on both sides. These are
+                        // search obstacles only; save keeps the original arc.
+                        arc_obstacles.extend(chords.into_iter().map(|(x0,y0,x1,y1)| TrackSegment {
+                            x0,y0,x1,y1,width: width + 0.002,layer: layer.into(),net_id: id,
+                        }));
+                    }
+                    id
+                }
+                Some("zone") if is_teardrop_zone(node) => return Err(CoreError::Board("remove teardrops before incremental routing".into())),
+                _ => continue,
+            };
+            if !ids.contains(&id) {
+                continue;
+            }
+            if let Node::List { items, .. } = node
+                && (items.iter().any(|n| atom_str(n) == Some("locked"))
+                    || children(items, "locked").any(|c| c.get(1).and_then(atom_str) != Some("no")))
+            {
+                return Err(CoreError::Board(format!("locked copper on net {id}")));
+            }
+            removed.insert(node_span(node).start);
+        }
+        if segments.next().is_some() || vias.next().is_some() {
+            return Err(mismatch());
+        }
+        self.copper_edit = CopperEdit::Selected(removed);
+        self.segments.retain(|s| !ids.contains(&s.net_id));
+        self.segments.extend(arc_obstacles);
+        self.vias.retain(|v| !ids.contains(&v.net_id));
+        Ok(())
     }
 
     /// Append routed segments and vias.
@@ -753,6 +841,9 @@ impl Board {
             match list_head(node) {
                 Some("footprint") => {
                     if let Some(fp) = self.footprints.get(fp_idx)
+                        && (!matches!(self.copper_edit, CopperEdit::Selected(_)) || self.doc.ast().footprints.get(fp_idx).is_none_or(|src| {
+                            src.at != Some([fp.x,fp.y]) || src.rotation.unwrap_or_default() != fp.rot_deg
+                        }))
                         && let Some(at_span) = find_child_span(node, "at")
                     {
                         let replacement = if fp.rot_deg.abs() > 1e-6 {
@@ -769,11 +860,11 @@ impl Board {
                     }
                     fp_idx += 1;
                 }
-                Some("segment" | "via" | "arc") if self.strip_existing_routes => {
+                Some("segment" | "via" | "arc") if self.copper_edit.removes(node) => {
                     let s = node_span(node);
                     edits.push((s.start, s.end, String::new()));
                 }
-                Some("zone") if self.strip_existing_routes && is_teardrop_zone(node) => {
+                Some("zone") if matches!(self.copper_edit, CopperEdit::Strip) && is_teardrop_zone(node) => {
                     let s = node_span(node);
                     edits.push((s.start, s.end, String::new()));
                 }
