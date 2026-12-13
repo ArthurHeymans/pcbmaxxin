@@ -17,7 +17,7 @@ def bitmap(dest, section, scale):
     t = round(stack['thickness_mm'] * scale)
     w = round(section['width_mm'] * scale)
     gap = section['gap_mm']
-    left = 1 + round(gap * scale / 2) if gap else 8*h
+    left = round(gap * scale / 2) if gap else 8*h
     width = (left + w + 8*h + 3) // 4 * 4
     height = 1 + h + t + 8*h
     air, substrate = bytes.fromhex('ffffff'), bytes.fromhex('563412')
@@ -44,8 +44,8 @@ def main():
         src, = args.demo_root.glob(f'*/{name}')
         board = Path(tmp)/name
         stage(name, src, board)
-        for gap in (None, 0.20):
-            cmd = [args.binary, 'cross-section', board, '--layer', 'F.Cu', '--width-mm', '0.13']
+        for width, gap in ((0.13, None), (0.13, 0.20), (0.48, None), (0.90, 0.90)):
+            cmd = [args.binary, 'cross-section', board, '--layer', 'F.Cu', '--width-mm', str(width)]
             if gap:
                 cmd += ['--gap-mm', str(gap)]
             result = board.with_suffix('.json')
@@ -63,7 +63,7 @@ def main():
             reference = float(match[1]) * (2 if gap else 1)
             estimate = section['estimate']['ohm']
             relative = abs(estimate - reference) / reference
-            print(f'gap={gap}: {estimate:.3f} ohm, atlc {reference:.3f} ohm, difference {relative:.2%}')
+            print(f'width={width}, gap={gap}: {estimate:.3f} ohm, atlc {reference:.3f} ohm, difference {relative:.2%}')
             if not relative < 0.03:
                 raise RuntimeError('more than 3% disagreement with atlc')
 

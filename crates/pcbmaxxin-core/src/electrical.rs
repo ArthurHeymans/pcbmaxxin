@@ -99,6 +99,7 @@ impl Mesh {
             }
         }
         let mut free = Vec::new();
+        let mut diagonal = vec![0.; vol];
         for j in 1..ny {
             for i in usize::from(self.odd)..nx {
                 let k = j * nx + i;
@@ -106,24 +107,69 @@ impl Mesh {
                     voltage[k] = 1.;
                     continue;
                 }
-                free.push((k, 1. / (right[k - 1] + right[k] + up[k - nx] + up[k])));
+                diagonal[k] = right[k - 1] + right[k] + up[k - nx] + up[k];
+                free.push(k);
             }
         }
         // Padding avoids branches at the insulating top/right boundaries.
         voltage.resize(vol + nx, 0.);
-        for _ in 0..6000 {
-            let mut max_change: f64 = 0.;
-            for &(k, inv) in &free {
-                let mean = (right[k - 1] * voltage[k - 1]
-                    + right[k] * voltage[k + 1]
-                    + up[k - nx] * voltage[k - nx]
-                    + up[k] * voltage[k + nx])
-                    * inv;
-                let change = 1.89 * (mean - voltage[k]);
-                voltage[k] += change;
-                max_change = max_change.max(change.abs());
+        // Conjugate gradients on the free-node Laplacian. The incomplete
+        // LDLᵀ factor keeps only left and bottom neighbors. Dirichlet nodes
+        // have zero inverse pivot, so they contribute only to the RHS.
+        let mut inv = vec![0.; vol + nx];
+        for &k in &free {
+            let pivot =
+                diagonal[k] - right[k - 1].powi(2) * inv[k - 1] - up[k - nx].powi(2) * inv[k - nx];
+            if !(pivot > 0. && pivot.is_finite()) {
+                return Err("invalid microstrip field pivot");
             }
-            if max_change < 1e-8 {
+            inv[k] = 1. / pivot;
+        }
+        let apply = |x: &[f64], y: &mut [f64]| {
+            for &k in &free {
+                y[k] = diagonal[k] * x[k]
+                    - right[k - 1] * x[k - 1]
+                    - right[k] * x[k + 1]
+                    - up[k - nx] * x[k - nx]
+                    - up[k] * x[k + nx];
+            }
+        };
+        let precondition = |r: &[f64], z: &mut [f64]| {
+            for &k in &free {
+                z[k] = (r[k] + right[k - 1] * z[k - 1] + up[k - nx] * z[k - nx]) * inv[k];
+            }
+            for &k in free.iter().rev() {
+                z[k] += (right[k] * z[k + 1] + up[k] * z[k + nx]) * inv[k];
+            }
+        };
+        let dot = |a: &[f64], b: &[f64]| free.iter().map(|&k| a[k] * b[k]).sum::<f64>();
+        let mut r = vec![0.; vol + nx];
+        apply(&voltage, &mut r);
+        for &k in &free {
+            r[k] = -r[k];
+        }
+        let threshold = dot(&r, &r) * 1e-18;
+        let mut direction = vec![0.; vol + nx];
+        precondition(&r, &mut direction);
+        let mut rz = dot(&r, &direction);
+        let mut work = vec![0.; vol + nx];
+        for _ in 0..(nx + ny) * 4 {
+            apply(&direction, &mut work);
+            let alpha = rz / dot(&direction, &work);
+            if !alpha.is_finite() {
+                break;
+            }
+            for &k in &free {
+                voltage[k] += alpha * direction[k];
+                r[k] -= alpha * work[k];
+            }
+            if dot(&r, &r) <= threshold {
+                // Confirm against the actual field, not just the recursively
+                // updated residual, before accepting the stored energy.
+                apply(&voltage, &mut work);
+                if dot(&work, &work) > threshold * 4. {
+                    break;
+                }
                 let mut energy = 0.;
                 for k in 0..vol {
                     energy += right[k] * (voltage[k] - voltage[k + 1]).powi(2)
@@ -133,6 +179,13 @@ impl Mesh {
                 // For an odd pair the electric wall leaves one whole leg.
                 return Ok(energy * 8.8541878128e-12 * if self.odd { 1. } else { 2. });
             }
+            precondition(&r, &mut work);
+            let next = dot(&r, &work);
+            let beta = next / rz;
+            for &k in &free {
+                direction[k] = work[k] + beta * direction[k];
+            }
+            rz = next;
         }
         Err("microstrip field did not converge")
     }
@@ -161,18 +214,21 @@ impl Microstrip {
             }
             Ok((ohm, er, 1e9 * er.sqrt() / c))
         };
-        let coarse = solve(10.)?.0;
-        let (ohm, effective_er, ps_per_mm) = solve(20.)?;
-        let refinement_percent = 100. * (ohm - coarse).abs() / ohm;
-        if refinement_percent > 3. {
-            return Err("microstrip mesh refinement changed impedance by more than 3%");
+        let mut coarse = solve(10.)?.0;
+        for resolution in [20., 40., 80.] {
+            let (ohm, effective_er, ps_per_mm) = solve(resolution)?;
+            let refinement_percent = 100. * (ohm - coarse).abs() / ohm;
+            if refinement_percent <= 3. {
+                return Ok(Estimate {
+                    ohm,
+                    ps_per_mm,
+                    effective_er,
+                    differential: gap.is_some(),
+                    refinement_percent,
+                });
+            }
+            coarse = ohm;
         }
-        Ok(Estimate {
-            ohm,
-            ps_per_mm,
-            effective_er,
-            differential: gap.is_some(),
-            refinement_percent,
-        })
+        Err("microstrip mesh refinement changed impedance by more than 3%")
     }
 }
