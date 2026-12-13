@@ -77,7 +77,9 @@ python3 benchmarks/check.py --demo-root "$DEMOS" --solver negotiated --engines o
 
 `seconds` includes process startup, export and any internal feedback. `verified_seconds` also includes independent KiCad verification. Neither includes the original board check or optional quality measurements. The timeout applies per router command, not to the total workflow. A timed-out or unsuccessful engine gets a `failure` entry, no quality score, and a failing exit status for the suite. The other engine still runs. Compare times to valid output only. The Freerouting results measure this project's DSN export, frozen power fanout and session import together with the external router. Check the exported rules before attributing errors to Freerouting.
 
-Keep `microwave`, `vme-wren` and `jetson-agx-thor-baseboard` separate from the ten-board suite. The latter two have pinned `.kicad_dru` files as well as `.kicad_pro` files. Start with `--engines original` to measure the independent verification cost. Large-board refills can take minutes. KiCad evaluates custom rules even when the solver does not model them.
+`ocean.summary.json` contains the CLI metrics and timers. `search_seconds` is the stage 2 timer, not total time to verified copper. The `microwave` demo has zero explicit routing goals. Use it as a negative control: the benchmark must fail even when KiCad finds no opens. Do not count it as a solved board.
+
+Keep `vme-wren` and `jetson-agx-thor-baseboard` separate from the ten-board suite. Both have pinned `.kicad_dru` files as well as `.kicad_pro` files. Start with `--engines original` to measure the independent verification cost. Large-board refills can take minutes. KiCad evaluates custom rules even when the solver does not model them.
 
 ### Focused checks
 
@@ -120,7 +122,7 @@ python3 benchmarks/check.py --rounds 400 --auto-feedback ulx3s
 
 When the budget exceeds 160 rounds, automatic feedback can check a nearly complete topology before restarting. If every task has a path and just two nets still compete, it tries legalization and a KiCad refill with plane repair. Zero opens ends the search. Otherwise the router resumes the original negotiation without importing the trial's copper. The extra check costs time but avoids losing a complete board to a lower internal conflict score.
 
-This mode keeps the selected topology and its congestion history in memory. It runs up to two additional negotiations based on KiCad's remaining plane opens. Each candidate gets a separate refill and repair. If a candidate does not improve the prior verified result, Ocean keeps the earlier board. `ocean.seconds` includes these internal checks and repairs, but not the final independent benchmark DRC. In `ocean.log`, `s2` counts time spent routing across all attempts. Do not combine `--auto-feedback` with `--repair-planes` or external reports.
+This mode keeps the selected topology and its congestion history in memory. It runs up to two additional negotiations based on KiCad's remaining plane opens. Each candidate gets a separate refill and repair. If a candidate does not improve the prior verified result, Ocean keeps the earlier board. `ocean.seconds` includes these internal checks and repairs, but not the final independent benchmark DRC. In `ocean.summary.json`, `summary.stage2_ms` counts time spent routing across all attempts. Do not combine `--auto-feedback` with `--repair-planes` or external reports.
 
 To keep a separate project and DRC report for each attempt, run the slower process-per-pass version instead:
 

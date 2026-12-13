@@ -114,10 +114,15 @@ def quality(binary, board, timeout, reference_net=None):
 def run_router(cmd, folder, stage, timeout):
     # The router may spawn Java or KiCad. Killing only the parent leaves
     # those processes running during the next engine's timed interval.
-    with (folder/(stage+'.log')).open('w') as log, subprocess.Popen(
-        cmd, stdout=log, stderr=subprocess.STDOUT, cwd=folder,
-        env=dict(os.environ, TMPDIR=str(folder)), start_new_session=True,
-    ) as proc:
+    with contextlib.ExitStack() as stack:
+        log = stack.enter_context((folder/(stage+'.log')).open('w'))
+        stdout = log
+        if stage == 'ocean':
+            stdout = stack.enter_context((folder/'ocean.summary.json').open('w'))
+        proc = stack.enter_context(subprocess.Popen(
+            cmd, stdout=stdout, stderr=log, cwd=folder,
+            env=dict(os.environ, TMPDIR=str(folder)), start_new_session=True,
+        ))
         try:
             status = proc.wait(timeout=timeout)
         except BaseException as error:
@@ -181,6 +186,7 @@ def run(args, name):
             shutil.copyfile(original.with_suffix(ext), out.with_suffix(ext))
         cmd = [args.binary.resolve(), engine, original, '-o', out]
         if engine == 'ocean':
+            cmd.insert(1, '--json')
             u, iters = (16, 360) if name == 'bl616cl-devboard' else (8, 300)
             cmd += ['--pitch', '0.25', '--universes', str(u), '--shove-iters', str(iters),
                     '--solver', args.solver, '--rounds', str(args.rounds)]
@@ -213,6 +219,14 @@ def run(args, name):
         result[engine] = dict(report, seconds=round(elapsed, 2), cpu_seconds=round(cpu_seconds, 2),
                               verified_seconds=round(time.monotonic() - start, 2),
                               sha256=hashlib.sha256(out.read_bytes()).hexdigest())
+        if engine == 'ocean':
+            summary = read_report(folder/'ocean.summary.json')['summary']
+            goals = summary['routed_connections'] + summary['failed_connections']
+            result[engine]['explicit_goals'] = goals
+            result[engine]['search_seconds'] = round(summary['stage2_ms'] / 1000, 4)
+            if not goals:
+                result[engine]['failure'] = 'no explicit routing goals'
+                continue
         if engine == 'ocean' and args.repair_planes and (
             report['unconnected'] or report['new_errors']['starved_thermal']
         ):
