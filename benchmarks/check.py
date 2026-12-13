@@ -1,10 +1,12 @@
 """Run the same KiCad checks on original and generated boards, in isolated projects."""
 import argparse
 import collections
+import contextlib
 import hashlib
 import json
 import os
 import shutil
+import signal
 import subprocess
 import tempfile
 import time
@@ -35,7 +37,8 @@ def read_report(path):
 def drc(board, baseline=None):
     report = board.with_suffix('.json')
     subprocess.run(['kicad-cli', 'pcb', 'drc', '--format', 'json', '--severity-all',
-                    '--refill-zones', '-o', report, board], check=True, stdout=subprocess.DEVNULL)
+                    '--refill-zones', '-o', report, board], check=True, stdout=subprocess.DEVNULL,
+                   timeout=1200)
     data = read_report(report)
     violations = collections.Counter(v['type'] for v in data['violations'])
     # UUIDs can change on export and can repeat across footprints. Do not
@@ -98,6 +101,7 @@ def quality(binary, board, timeout, reference_net=None):
     return {
         'layers': len(inspection['copper_layers']), 'footprints': metrics['footprint_count'],
         'trace_mm': round(metrics['routed_length_mm'], 3), 'vias': metrics['via_count'],
+        'signal_vias': metrics['signal_via_count'], 'power_vias': metrics['power_via_count'],
         'candidates': len(pairs), 'measured_pairs': len(eligible),
         'mean_mismatch_mm': round(sum(lengths)/len(lengths), 4) if lengths else None,
         'worst_mismatch_mm': round(max(lengths), 4) if lengths else None,
@@ -105,6 +109,24 @@ def quality(binary, board, timeout, reference_net=None):
         'pair_vias': sum(sum(pair['vias']) for pair in eligible),
         'reference': reference,
     }
+
+
+def run_router(cmd, folder, stage, timeout):
+    # The router may spawn Java or KiCad. Killing only the parent leaves
+    # those processes running during the next engine's timed interval.
+    with (folder/(stage+'.log')).open('w') as log, subprocess.Popen(
+        cmd, stdout=log, stderr=subprocess.STDOUT, cwd=folder,
+        env=dict(os.environ, TMPDIR=str(folder)), start_new_session=True,
+    ) as proc:
+        try:
+            status = proc.wait(timeout=timeout)
+        except BaseException as error:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            if isinstance(error, subprocess.TimeoutExpired):
+                return 'timeout'
+            raise
+        return f'exit {status}' if status else None
 
 
 def run(args, name):
@@ -123,10 +145,12 @@ def run(args, name):
             raise ValueError(f'Unpinned design rules: {src.with_suffix(ext)}')
     original = folder / 'original.kicad_pcb'
     stage(name+'.kicad_pcb', src.with_suffix('.kicad_pcb'), original)
-    project = original.with_suffix('.kicad_pro')
-    if name+'.kicad_pro' in PINS:
-        pro = HERE/'ulx3s.kicad_pro' if name == 'ulx3s' else src.with_suffix('.kicad_pro')
-        stage(name+'.kicad_pro', pro, project)
+    rules = []
+    for ext in ('.kicad_pro', '.kicad_dru'):
+        if name+ext in PINS:
+            source = HERE/'ulx3s.kicad_pro' if name+ext == 'ulx3s.kicad_pro' else src.with_suffix(ext)
+            stage(name+ext, source, original.with_suffix(ext))
+            rules.append(ext)
     if args.upgrade_copy:
         # Only the isolated copy may be rewritten. A legacy module is not a
         # board without pads. Normalize before measuring either side.
@@ -136,7 +160,10 @@ def run(args, name):
     original_report, baseline = drc(original)
     result = {'board': name, 'kicad': subprocess.check_output(['kicad-cli', 'version'], text=True).strip(),
               'original': original_report, 'solver': args.solver, 'escape_shift_mm': args.escape_shift_mm,
-              'upgraded': args.upgrade_copy, 'rounds': args.rounds}
+              'upgraded': args.upgrade_copy, 'rounds': args.rounds, 'timeout_seconds': args.timeout,
+              'inputs': {name+ext: PINS[name+ext] for ext in ['.kicad_pcb', *rules]}}
+    if args.engines != 'original' or args.quality or args.reference_net:
+        result['binary_sha256'] = hashlib.sha256(args.binary.read_bytes()).hexdigest()
     if args.pair_gap is not None:
         result['pair_gap_mm'] = args.pair_gap
     if args.auto_feedback:
@@ -150,8 +177,8 @@ def run(args, name):
         if engine == 'original':
             continue
         out = folder / (engine+'.kicad_pcb')
-        if project.exists():
-            shutil.copyfile(project, out.with_suffix('.kicad_pro'))
+        for ext in rules:
+            shutil.copyfile(original.with_suffix(ext), out.with_suffix(ext))
         cmd = [args.binary.resolve(), engine, original, '-o', out]
         if engine == 'ocean':
             u, iters = (16, 360) if name == 'bl616cl-devboard' else (8, 300)
@@ -175,31 +202,34 @@ def run(args, name):
         # charge the independent KiCad refill to the routing CPU time.
         cpu = os.times()
         start = time.monotonic()
-        with (folder/(engine+'.log')).open('w') as log:
-            subprocess.run(cmd, check=True, stdout=log, stderr=subprocess.STDOUT, cwd=folder,
-                           env=dict(os.environ, TMPDIR=str(folder)), timeout=args.timeout)
+        failure = run_router(cmd, folder, engine, args.timeout)
         elapsed = time.monotonic() - start
+        if failure:
+            result[engine] = {'seconds': round(elapsed, 2), 'failure': failure}
+            continue
         end = os.times()
         cpu_seconds = end.children_user + end.children_system - cpu.children_user - cpu.children_system
         report, _ = drc(out, baseline)
         result[engine] = dict(report, seconds=round(elapsed, 2), cpu_seconds=round(cpu_seconds, 2),
+                              verified_seconds=round(time.monotonic() - start, 2),
                               sha256=hashlib.sha256(out.read_bytes()).hexdigest())
         if engine == 'ocean' and args.repair_planes and (
             report['unconnected'] or report['new_errors']['starved_thermal']
         ):
             repaired = folder / 'repaired.kicad_pcb'
-            with (folder/'repair.log').open('w') as log:
-                subprocess.run([args.binary.resolve(), 'repair-planes', out, '-o', repaired],
-                               check=True, stdout=log, stderr=subprocess.STDOUT, cwd=folder,
-                               env=dict(os.environ, TMPDIR=str(folder)), timeout=args.timeout)
+            failure = run_router([args.binary.resolve(), 'repair-planes', out, '-o', repaired],
+                                 folder, 'repair', args.timeout)
+            if failure:
+                result['repaired'] = {'seconds': round(time.monotonic() - start, 2), 'failure': failure}
+                continue
             final, _ = drc(repaired, baseline)
             result['repaired'] = dict(final, seconds=round(time.monotonic() - start, 2),
                                       sha256=hashlib.sha256(repaired.read_bytes()).hexdigest())
     if args.quality or args.pair_gap is not None or args.reference_net:
         for stage_name in ('original', 'ocean', 'repaired', 'freeroute'):
-            if stage_name in result:
+            if stage_name in result and 'failure' not in result[stage_name]:
                 result[stage_name]['quality'] = quality(args.binary, folder/(stage_name+'.kicad_pcb'),
-                                                        args.timeout, args.reference_net)
+                                                        1200, args.reference_net)
     print(json.dumps(result, sort_keys=True), flush=True)
     (folder/'results.json').write_text(json.dumps(result, indent=2, sort_keys=True)+'\n')
     return failed_check(result)
@@ -208,7 +238,7 @@ def run(args, name):
 def failed_check(result):
     # The input is a reference. Every requested output must pass.
     ocean = result.get('repaired', result.get('ocean'))
-    return any(report['unconnected'] or report['new_errors']
+    return any('failure' in report or report['unconnected'] or report['new_errors']
                for report in (ocean, result.get('freeroute')) if report is not None)
 
 
@@ -230,6 +260,9 @@ def feedback_cycle(args, name):
         result = read_report(folder/'results.json')
         stage = 'repaired' if 'repaired' in result else 'ocean'
         final = result[stage]
+        if 'failure' in final:
+            attempts.append({'phase': phase, 'stage': stage, **final})
+            break
         attempts.append({'phase': phase, 'stage': stage, 'router_seconds': result['ocean']['seconds'],
                          'unconnected': final['unconnected'], 'new_errors': final['new_errors']})
         if not final['unconnected']:
@@ -282,6 +315,11 @@ if __name__ == '__main__':
                    help='KiCad JSON for a previous run at the same placement. Repeat for more reports.')
     p.add_argument('--timeout', type=int, default=1200)
     args = p.parse_args()
+    if args.timeout <= 0:
+        p.error('--timeout must be positive')
+    engines = args.engines.split(',')
+    if len(set(engines)) != len(engines) or not set(engines) <= {'original', 'ocean', 'freeroute'}:
+        p.error('supply each engine at most once: original, ocean, freeroute')
     if args.pair_gap is not None and (args.solver == 'classic' or 'ocean' not in args.engines.split(',')):
         p.error('--pair-gap requires negotiated Ocean routing')
     if args.auto_feedback:

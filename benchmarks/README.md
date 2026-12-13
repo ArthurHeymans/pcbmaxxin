@@ -26,7 +26,7 @@ python3 benchmarks/check.py --upgrade-copy --rounds 8 --solver negotiated hackrf
 
 ## Cross-board checks and pair geometry
 
-`demos.sha256` pins thirteen board/project pairs from the [KiCad 10.0.8 demos](https://gitlab.com/kicad/code/kicad/-/tree/10.0.8/demos). Use the installed `demos` directory or an unpacked release with the same hashes. The runner reads the projects in place and stages private copies. It rejects mismatched hashes and unpinned project rules. Board designs remain under their respective licenses and are not checked in here.
+`demos.sha256` pins sixteen board/project pairs from the [KiCad 10.0.8 demos](https://gitlab.com/kicad/code/kicad/-/tree/10.0.8/demos). Use the installed `demos` directory or an unpacked release with the same hashes. The runner reads the projects in place and stages private copies. It rejects mismatched hashes and unpinned project rules. Board designs remain under their respective licenses and are not checked in here.
 
 ```sh
 export DEMOS=/path/to/kicad/demos
@@ -65,6 +65,19 @@ python3 benchmarks/check.py --demo-root "$DEMOS" --solver negotiated --pair-gap 
 For inferred dimensions, Ocean can reserve different clearances per net. Two routed objects use the larger clearance. A stricter pad can reserve the project maximum. A positive local SMD clearance overrides the class where supported, subject to the board minimum. The pad setting takes precedence over its footprint setting. Explicit knobs and plane repair retain conservative spacing.
 
 The `classes` log entry lists the default gap and exceptions by net ID in millimeters. Explicitly assigned nets use at least the largest clearance of their assigned classes. For stricter pattern assignments, the supported subset is alphanumeric names with underscores, an optional leading `+`, and `?` wildcards in names starting with `+`. Unsupported selectors, legacy class membership lists or more than 32 exceptions fall back to the largest clearance. The grids share a budget of 16 million routing cells. If a level does not fit, its nets use a wider clearance. These rules do not implement arbitrary KiCad custom rules.
+
+### Timed comparisons
+
+Run one board at a time on an idle host. Put Freerouting on `PATH` first so its timer does not include provisioning. Use a fresh output directory for each budget, record the Freerouting version and alternate the engine order on repeats. For example, with Freerouting 2.6.0:
+
+```sh
+python3 benchmarks/check.py --demo-root "$DEMOS" --solver negotiated --engines ocean,freeroute \
+  --timeout 15 --quality --output /tmp/compare15 ecc83-pp complex_hierarchy pic_programmer StickHub
+```
+
+`seconds` includes process startup, export and any internal feedback. `verified_seconds` also includes independent KiCad verification. Neither includes the original board check or optional quality measurements. The timeout applies per router command, not to the total workflow. A timed-out or unsuccessful engine gets a `failure` entry, no quality score, and a failing exit status for the suite. The other engine still runs. Compare times to valid output only. The Freerouting results measure this project's DSN export, frozen power fanout and session import together with the external router. Check the exported rules before attributing errors to Freerouting.
+
+Keep `microwave`, `vme-wren` and `jetson-agx-thor-baseboard` separate from the ten-board suite. The latter two have pinned `.kicad_dru` files as well as `.kicad_pro` files. Start with `--engines original` to measure the independent verification cost. Large-board refills can take minutes. KiCad evaluates custom rules even when the solver does not model them.
 
 ### Focused checks
 
