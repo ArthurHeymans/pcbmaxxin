@@ -34,6 +34,12 @@ Placement stays fixed unless requested. With `--solver negotiated --escape-shift
 
 See [the routing checks](benchmarks/README.md) for pinned inputs and the pass criteria.
 
+## Project rules and output safety
+
+Use a new board name in a writable directory. `place`, `route`, `fanout`, `freeroute`, `ocean` and `repair-planes` copy the input's `.kicad_pro` and `.kicad_dru` alongside the output. An existing rule file must match the input byte for byte. An extra rule file is also a conflict. The board itself can still be overwritten. These files do not constitute a complete copy of the schematic project.
+
+`route`, `fanout` and `freeroute` use a single geometry. They take preferred dimensions from the Default class and reserve the largest class clearance. They reject explicit dimensions below supported project minima. This does not implement custom rules or guarantee legal routing. `--drc` prints findings; it does not turn them into a failing process status. Use the independent benchmark for pass/fail checks.
+
 ## Quick Start
 
 ```bash
@@ -43,6 +49,7 @@ cargo run --release -- inspect board.kicad_pcb --init-knobs pcbmaxxin.toml
 # Run multi-seed placement (CPU or RTX GPU with --features gpu)
 cargo run --release --features gpu -- place board.kicad_pcb -o placed.kicad_pcb --knobs pcbmaxxin.toml --seeds 128 --gpu --render placed.png
 
-# Strip and route a board, then verify with kicad-cli DRC
-cargo run --release --features gpu -- route placed.kicad_pcb -o routed.kicad_pcb --strip --gpu --drc --render routed.png
+# Route at fixed placement, then refill and verify with kicad-cli DRC
+cargo run --release -- ocean placed.kicad_pcb -o routed.kicad_pcb \
+  --solver negotiated --auto-feedback --drc --render routed.png
 ```
