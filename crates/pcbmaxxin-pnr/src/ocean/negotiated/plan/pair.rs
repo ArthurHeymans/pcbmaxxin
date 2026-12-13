@@ -453,7 +453,18 @@ pub(super) fn route(solver: &mut Solver<'_>, nets: &mut [Net], gap: f64) -> Resu
         a[0].center, b[0].center, a[1].center, b[1].center
     );
     let ids = [nets[0].id, nets[1].id];
-    for (maze, i) in [(true, 0), (true, 1), (false, 0), (false, 1)] {
+    // A retained layout can force the independent distance fields onto
+    // opposite sides of a via field. For a required layer change launch
+    // together from the tighter pad pair before building both fields.
+    let fixed = !solver.board.segments.is_empty();
+    let changes_layer = a[0].mask & a[1].mask & b[0].mask & b[1].mask == 0;
+    let attempts = if fixed && changes_layer {
+        let tight = usize::from(dist(g, a[1].cell, b[1].cell) < dist(g, a[0].cell, b[0].cell));
+        [(false, tight), (true, 0), (true, 1), (false, 1 - tight)]
+    } else {
+        [(true, 0), (true, 1), (false, 0), (false, 1)]
+    };
+    for (maze, i) in attempts {
         let Some(paths) = search(solver, ids, [a[i], b[i]], [a[1 - i], b[1 - i]], gap, maze) else {
             continue;
         };
