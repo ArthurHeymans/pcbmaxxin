@@ -1405,7 +1405,7 @@ impl<'a> Solver<'a> {
         let mut added = 0;
         for net in nets {
             let name = &self.board.net_name_by_id[&net.id];
-            let Some(pairs) = feedback.pairs.get(name) else {
+            let Some(FeedbackWork::Bridge(pairs)) = feedback.work(self.board, net.id) else {
                 continue;
             };
             if !matches!(net.tasks[0].goal, Goal::Plane) {
@@ -1493,11 +1493,10 @@ impl<'a> Solver<'a> {
             self.restart(nets, &saved);
             let mut added = self.add_bridges(nets, feedback);
             for n in nets.iter_mut() {
-                if feedback
-                    .unlocated
-                    .contains(&self.board.net_name_by_id[&n.id])
-                    && self.board.pours.contains_key(&n.id)
-                {
+                if matches!(
+                    feedback.work(self.board, n.id),
+                    Some(FeedbackWork::ExchangeTree)
+                ) {
                     let changed = self.exchange_tree(n, feedback.reports.saturating_sub(1));
                     if changed > 0 {
                         eprintln!(
@@ -1757,22 +1756,35 @@ enum Phase {
 #[derive(Default)]
 pub struct PlaneFeedback {
     reports: usize,
+    open: std::collections::BTreeSet<String>,
     unlocated: std::collections::BTreeSet<String>,
     pairs: BTreeMap<String, Vec<[Point; 2]>>,
 }
 
+enum FeedbackWork<'a> {
+    ExchangeTree,
+    Bridge(&'a [[Point; 2]]),
+}
+
 impl PlaneFeedback {
-    // Pin trees can be exchanged without any via coordinates. An isolated
-    // top-side pad may be precisely the island on which there is no via.
+    // Preserve historical coordinates for inner-plane refinement but
+    // only retry nets that are still open in the latest refill. A pin
+    // tree does not need coordinates, even for an isolated pad vs zone.
+    fn work(&self, board: &Board, id: u32) -> Option<FeedbackWork<'_>> {
+        let name = board.net_name_by_id.get(&id)?;
+        let pours = board.pours.get(&id)?;
+        if !self.open.contains(name) {
+            return None;
+        }
+        if pours.iter().any(|p| p.layer.starts_with("In")) {
+            Some(FeedbackWork::Bridge(self.pairs.get(name)?))
+        } else {
+            Some(FeedbackWork::ExchangeTree)
+        }
+    }
+
     fn pending(&self, board: &Board) -> bool {
-        !self.pairs.is_empty()
-            || board.pours.iter().any(|(id, pours)| {
-                !pours.iter().any(|p| p.layer.starts_with("In"))
-                    && board
-                        .net_name_by_id
-                        .get(id)
-                        .is_some_and(|name| self.unlocated.contains(name))
-            })
+        board.pours.keys().any(|&id| self.work(board, id).is_some())
     }
 
     pub fn add_report(&mut self, text: &str) -> Result<(), crate::PnrError> {
@@ -1783,6 +1795,7 @@ impl PlaneFeedback {
     fn observe(&mut self, report: &crate::drc::Checked) {
         use crate::drc::Endpoint::{Contact, Zone};
         self.reports += 1;
+        self.open = report.open_items.keys().cloned().collect();
         self.unlocated.clear();
         for (name, opens) in &report.open_items {
             for pair in opens {
@@ -1793,7 +1806,7 @@ impl PlaneFeedback {
                             .or_default()
                             .push([(x, y), (u, v)]);
                     }
-                    [Zone, Zone] => {
+                    [Zone, Zone] | [Contact(..), Zone] | [Zone, Contact(..)] => {
                         self.unlocated.insert(name.clone());
                     }
                     _ => {}
@@ -1801,6 +1814,51 @@ impl PlaneFeedback {
             }
         }
     }
+}
+
+#[test]
+fn outer_tree_uses_latest_open_net_not_only_via_pairs() {
+    // Real KiCad records, reduced to the fields used for dispatch. Move
+    // the fixture's GND pour between inner and outer copper to test both.
+    let mut board = Board::load(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/ulx3s-plane.kicad_pcb"),
+    )
+    .unwrap();
+    let mut hints = PlaneFeedback::default();
+    hints
+        .add_report(
+            r#"{"violations":[],"unconnected_items":[{"items":[
+        {"description":"PTH pad 2 [GND] of BAT1","pos":{"x":151.65578,"y":88.53424}},
+        {"description":"Zone [GND] on F.Cu, priority 0","pos":{"x":127.0,"y":60.96}}]}]}"#,
+        )
+        .unwrap();
+    assert!(!hints.pending(&board));
+    board.pours.get_mut(&1).unwrap()[0].layer = "F.Cu".into();
+    assert!(matches!(
+        hints.work(&board, 1),
+        Some(FeedbackWork::ExchangeTree)
+    ));
+    hints
+        .add_report(
+            r#"{"violations":[],"unconnected_items":[{"items":[
+        {"description":"Track [GND] on F.Cu, length 0.1000 mm","pos":{"x":147.92,"y":89.0}},
+        {"description":"Track [GND] on F.Cu, length 0.2828 mm","pos":{"x":147.68,"y":88.66}}]}]}"#,
+        )
+        .unwrap();
+    assert!(matches!(
+        hints.work(&board, 1),
+        Some(FeedbackWork::ExchangeTree)
+    ));
+    board.pours.get_mut(&1).unwrap()[0].layer = "In2.Cu".into();
+    assert!(matches!(
+        hints.work(&board, 1),
+        Some(FeedbackWork::Bridge([_]))
+    ));
+    hints
+        .add_report(r#"{"violations":[],"unconnected_items":[]}"#)
+        .unwrap();
+    assert!(!hints.pending(&board));
 }
 
 /// Start from one negotiated topology, then add supply trunks suggested
