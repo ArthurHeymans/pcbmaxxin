@@ -23,14 +23,19 @@ fn launch(
     board: &Board,
     first: &pcbmaxxin_core::TrackSegment,
     start: Point,
+    first_end: Point,
     mut limit: f64,
     adjacent: &[(usize, &Pour)],
 ) -> Vec<usize> {
     let mut at = start;
     let mut s = first;
     let mut hits = Vec::new();
-    for _ in 0..board.segments.len() {
-        let Some(end) = other_end(s, at) else {
+    for step in 0..board.segments.len() {
+        let end = if step == 0 {
+            first_end
+        } else if let Some(p) = other_end(s, at) {
+            p
+        } else {
             break;
         };
         let dx = end.0 - at.0;
@@ -74,6 +79,26 @@ fn launch(
         at = end;
     }
     hits
+}
+
+// Project the via center onto the finite segment. Include both directions
+// of an interior connection. Ignore the part covered by the via land.
+fn incident(s: &pcbmaxxin_core::TrackSegment, v: &pcbmaxxin_core::Via) -> Vec<(Point, Point)> {
+    let (dx, dy) = (s.x1 - s.x0, s.y1 - s.y0);
+    let d = dx * dx + dy * dy;
+    if d == 0. {
+        return Vec::new();
+    }
+    let t = (((v.x - s.x0) * dx + (v.y - s.y0) * dy) / d).clamp(0., 1.);
+    let p = (s.x0 + t * dx, s.y0 + t * dy);
+    if (p.0 - v.x).hypot(p.1 - v.y) > (s.width + v.size) * 0.5 + 0.0000005 {
+        return Vec::new();
+    }
+    [(s.x0, s.y0), (s.x1, s.y1)]
+        .into_iter()
+        .filter(|q| (p.0 - q.0).hypot(p.1 - q.1) > 0.0000005)
+        .map(|q| (p, q))
+        .collect()
 }
 
 impl Reference {
@@ -134,10 +159,11 @@ impl Reference {
                 for v in board.vias.iter().filter(|v| v.net_id == id) {
                     // A signal via sits in an antipad. Find the first backed
                     // point along each incident run within the search budget.
-                    let mut launches = Vec::new();
+                    let mut islands = BTreeSet::new();
                     let mut used = BTreeSet::new();
                     for s in board.segments.iter().filter(|s| s.net_id == id) {
-                        if other_end(s, (v.x, v.y)).is_none() {
+                        let runs = incident(s, v);
+                        if runs.is_empty() {
                             continue;
                         }
                         let l = layers
@@ -155,29 +181,32 @@ impl Reference {
                                         .any(|&a| layers.get(a) == Some(&p.layer))
                             })
                             .collect::<Vec<_>>();
-                        let hits = launch(board, s, (v.x, v.y), limit, &adjacent);
-                        if hits.is_empty() {
-                            return Err(format!(
-                                "{name}: no anchored reference at {} via launch",
-                                s.layer
-                            )
-                            .into());
+                        for (start, end) in runs {
+                            let hits = launch(board, s, start, end, limit, &adjacent);
+                            if hits.is_empty() {
+                                return Err(format!(
+                                    "{name}: no anchored reference at {} via launch",
+                                    s.layer
+                                )
+                                .into());
+                            }
+                            islands.extend(hits);
                         }
-                        launches.push(hits);
                     }
                     if used.len() < 2 {
                         return Err(format!("{name}: cannot establish both via launches").into());
+                    }
+                    // A shared reference island needs no layer transition.
+                    if islands.len() == 1 {
+                        distances.push(0.);
+                        continue;
                     }
                     let distance = board
                         .vias
                         .iter()
                         .filter(|b| b.net_id == net)
                         .zip(&links)
-                        .filter(|(_, islands)| {
-                            launches
-                                .iter()
-                                .all(|l| l.iter().any(|i| islands.contains(i)))
-                        })
+                        .filter(|(_, contacts)| islands.iter().all(|i| contacts.contains(i)))
                         .map(|(b, _)| (b.x - v.x).hypot(b.y - v.y))
                         .fold(f64::INFINITY, f64::min);
                     if distance > limit {
