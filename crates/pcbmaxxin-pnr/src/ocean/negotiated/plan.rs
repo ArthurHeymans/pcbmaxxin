@@ -8,6 +8,7 @@ use std::{collections::HashSet, fs, path::Path, time::Instant};
 
 pub(super) mod guide;
 mod pair;
+mod ribbon;
 mod tune;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -60,6 +61,9 @@ enum Route {
         max_skew_mm: f64,
         #[serde(default)]
         min_parallel_percent: f64,
+        ribbon: Option<ribbon::Ribbon>,
+        #[serde(default)]
+        equal_vias: bool,
     },
     Bus {
         nets: Vec<String>,
@@ -153,6 +157,9 @@ impl Task {
         if let Route::Pair {
             nets,
             min_parallel_percent,
+            gap_mm,
+            ribbon,
+            equal_vias,
             ..
         } = &self.route
         {
@@ -166,6 +173,33 @@ impl Task {
             }
             out["parallel_mm"] = json!(metrics.parallel_mm);
             out["parallel_percent"] = json!(pct);
+            if *equal_vias && metrics.vias[0] != metrics.vias[1] {
+                return Err(format!("{names:?}: unequal via counts {:?}", metrics.vias).into());
+            }
+            if let Some(ribbon) = ribbon {
+                let m = PairMetrics::in_band(
+                    board,
+                    ids,
+                    &board.segments,
+                    &board.vias,
+                    ribbon.band(*gap_mm),
+                );
+                let coupled =
+                    100. * m.parallel_mm.iter().sum::<f64>() / lengths.iter().sum::<f64>();
+                if coupled < ribbon.min_percent {
+                    return Err(format!(
+                        "{names:?}: {coupled:.2}% at requested gap, need {}%",
+                        ribbon.min_percent
+                    )
+                    .into());
+                }
+                out["coupled_percent"] = json!(coupled);
+                let uncoupled = [0,1].map(|i| (lengths[i] - m.parallel_mm[i]).max(0.));
+                if let Some(max) = ribbon.max_uncoupled_mm && uncoupled.iter().any(|&v| v>max+1e-6) {
+                    return Err(format!("{names:?}: uncoupled lengths {uncoupled:?} exceed {max} mm").into());
+                }
+                out["uncoupled_mm"] = json!(uncoupled);
+            }
         }
         Ok(out)
     }
@@ -329,6 +363,22 @@ fn group(
             );
         }
     }
+    if let Some(Route::Pair {
+        gap_mm,
+        ribbon: Some(ribbon),
+        ..
+    }) = task.map(|t| &t.route)
+    {
+        ribbon::fit(
+            board,
+            &solver.grid.layers,
+            rules,
+            &mut tracks,
+            &vias,
+            *gap_mm,
+            ribbon,
+        );
+    }
     pass.stages.emit += emit.elapsed().as_secs_f64();
     let check = Instant::now();
     if let Some(t) = task {
@@ -403,6 +453,18 @@ fn prepare<'a>(input: &Path, plan: &'a Plan, rounds: usize) -> Result<Prepared<'
             && !(0.0..=100.0).contains(&min_parallel_percent)
         {
             return Err("min_parallel_percent must be in [0, 100]".into());
+        }
+        if let Route::Pair {
+            ribbon: Some(ribbon),
+            gap_mm,
+            ..
+        } = &t.route
+            && (!(0.000001..=*gap_mm).contains(&ribbon.tolerance_mm)
+                || !(0.0..=100.).contains(&ribbon.min_percent))
+        {
+            return Err(
+                "ribbon tolerance must be between 1 nm and gap_mm, min_percent in [0,100]".into(),
+            );
         }
         if matches!(&t.route, Route::Bus { nets, .. } if nets.len() < 2) {
             return Err("a bus requires at least two members".into());

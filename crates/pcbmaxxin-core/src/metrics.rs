@@ -54,7 +54,7 @@ pub struct PairMetrics {
 // Merge intervals so splitting a trace or overlapping a branch cannot
 // count the same reference length twice. 0.30 mm is a reporting threshold,
 // not an impedance target or a substitute for the design's clearance.
-fn parallel_length(wire: &TrackSegment, mates: &[&TrackSegment]) -> f64 {
+fn parallel_length(wire: &TrackSegment, mates: &[&TrackSegment], band: (f64, f64)) -> f64 {
     let (dx, dy) = (wire.x1 - wire.x0, wire.y1 - wire.y0);
     let len = dx.hypot(dy);
     if len == 0. {
@@ -70,7 +70,7 @@ fn parallel_length(wire: &TrackSegment, mates: &[&TrackSegment]) -> f64 {
         let cross = (other.x1 - other.x0) * uy - (other.y1 - other.y0) * ux;
         let gap = ((other.x0 - wire.x0) * uy - (other.y0 - wire.y0) * ux).abs()
             - (wire.width + other.width) / 2.;
-        if cross.abs() > 1e-6 || !(0.0..=0.300001).contains(&gap) {
+        if cross.abs() > 1e-6 || !(band.0..=band.1).contains(&gap) {
             continue;
         }
         let (a, b) = (project(other.x0, other.y0), project(other.x1, other.y1));
@@ -96,6 +96,17 @@ impl PairMetrics {
         tracks: &[TrackSegment],
         vias: &[crate::Via],
     ) -> Self {
+        Self::in_band(board, ids, tracks, vias, (0., 0.300001))
+    }
+
+    /// Same-layer projected overlap within an inclusive edge-gap band in mm.
+    pub fn in_band(
+        board: &Board,
+        ids: [u32; 2],
+        tracks: &[TrackSegment],
+        vias: &[crate::Via],
+        band: (f64, f64),
+    ) -> Self {
         let sides = ids.map(|id| tracks.iter().filter(|s| s.net_id == id).collect::<Vec<_>>());
         Self {
             nets: ids.map(|id| board.net_name_by_id[&id].clone()),
@@ -106,7 +117,7 @@ impl PairMetrics {
             parallel_mm: [0, 1].map(|i| {
                 sides[i]
                     .iter()
-                    .map(|s| parallel_length(s, &sides[1 - i]))
+                    .map(|s| parallel_length(s, &sides[1 - i], band))
                     .sum()
             }),
         }

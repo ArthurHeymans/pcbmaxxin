@@ -111,6 +111,20 @@ impl RTreeObject for Entry {
     }
 }
 
+pub(super) struct Obstacles(RTree<Entry>);
+
+impl Obstacles {
+    /// Conservative geometric preflight, not a zone or custom-rule check.
+    /// Keep adjacent pads and via exits fixed even on the edited net.
+    pub(super) fn clear(&self, circuit: &Circuit<'_>, wire: &TrackSegment, gap: f64) -> bool {
+        let body = circuit.segment(wire);
+        body.layers != 0 && self.0.locate_in_envelope_intersecting(body.bounds(gap))
+            .all(|Entry(_, other)| {
+                body.layers & other.layers == 0 || body.gap(*other) + 1e-7 >= gap
+            })
+    }
+}
+
 #[derive(Default)]
 struct Components(Vec<usize>);
 impl Components {
@@ -354,6 +368,13 @@ impl<'a> Circuit<'a> {
             self.fixed.push(self.via(v));
         }
     }
+    /// Reuse fixed pads, retained tracks and via lands across local trials.
+    /// Original route edges are tested separately since two can be replaced.
+    pub(super) fn obstacle_index(&self) -> Obstacles {
+        Obstacles(RTree::bulk_load(self.fixed.iter().copied().enumerate()
+            .map(|(i, body)| Entry(i, body)).collect()))
+    }
+
     pub(super) fn snapshot(&self, chains: &[OctiChain], vias: &[Via]) -> State {
         let mut tracks: Vec<_> = chains
             .iter()
