@@ -336,13 +336,27 @@ fn group(
         }
         solver.straighten(&mut nets);
     }
-    if let Some(timing) = task.and_then(|t| t.timing.as_ref()) {
-        tune::match_delay(&mut solver, &mut nets, timing, placement)?;
-    } else if let Some(Route::Pair { max_skew_mm, .. } | Route::Bus { max_skew_mm, .. }) =
-        task.map(|t| &t.route)
+    if let Some(t) = task
+        && let Route::Pair { max_skew_mm, .. } | Route::Bus { max_skew_mm, .. } = &t.route
     {
-        let coupled = task.is_some_and(|t| matches!(t.route, Route::Pair { .. }));
-        tune::match_lengths(&mut solver, &mut nets, *max_skew_mm, coupled, placement);
+        if let Some(n) = nets.iter().find(|n| n.route.paths.len() != n.tasks.len()) {
+            return Err(format!(
+                "no complete, legal route for {}",
+                board.net_name_by_id[&n.id]
+            )
+            .into());
+        }
+        let metric = t.timing.as_ref().map_or(
+            tune::SkewMetric::Length(*max_skew_mm),
+            tune::SkewMetric::Delay,
+        );
+        tune::tune(
+            &mut solver,
+            &mut nets,
+            metric,
+            matches!(t.route, Route::Pair { .. }),
+            placement,
+        )?;
     }
     if plan.remaining == Remaining::Route
         && task.is_some_and(|t| t.timing.is_none())

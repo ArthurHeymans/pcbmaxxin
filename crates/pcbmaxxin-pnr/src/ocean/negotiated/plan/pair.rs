@@ -393,7 +393,14 @@ pub(super) fn negotiate(
         })
         .collect();
     if route(solver, nets, gap).is_ok() {
-        super::tune::match_lengths(solver, nets, skew, true, super::tune::Placement::First);
+        super::tune::tune(
+            solver,
+            nets,
+            super::tune::SkewMetric::Length(skew),
+            true,
+            super::tune::Placement::First,
+        )
+        .expect("planar length needs no layer rates");
         let score = solver.pair_score([&nets[0], &nets[1]]);
         for n in &others {
             n.route.occupy(&mut solver.grid, true);

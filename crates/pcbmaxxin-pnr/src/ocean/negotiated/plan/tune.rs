@@ -4,24 +4,46 @@ use super::super::{Edges, Grid};
 use super::{Net, Solver};
 use std::collections::HashSet;
 
-fn length(solver: &Solver<'_>, n: &Net) -> f64 {
-    let mut tracks = Vec::new();
-    let mut vias = Vec::new();
-    let mut edges = Edges::new(&n.route.paths);
-    for path in &n.route.paths {
-        path.emit(
-            n.id,
-            &solver.grid,
-            solver.rules,
-            &mut tracks,
-            &mut vias,
-            &mut edges,
-        );
+#[derive(Clone, Copy)]
+pub(super) enum SkewMetric<'a> {
+    Length(f64),
+    Delay(&'a super::timing::Timing),
+}
+
+impl SkewMetric<'_> {
+    fn tolerance(self) -> f64 {
+        match self {
+            Self::Length(mm) => mm,
+            Self::Delay(t) => t.max_skew_ps,
+        }
     }
-    tracks
-        .iter()
-        .map(|s| (s.x1 - s.x0).hypot(s.y1 - s.y0))
-        .sum()
+
+    fn measure(self, solver: &Solver<'_>, n: &Net) -> super::Result<f64> {
+        let mut tracks = Vec::new();
+        let mut vias = Vec::new();
+        let mut edges = Edges::new(&n.route.paths);
+        for path in &n.route.paths {
+            path.emit(
+                n.id,
+                &solver.grid,
+                solver.rules,
+                &mut tracks,
+                &mut vias,
+                &mut edges,
+            );
+        }
+        match self {
+            Self::Length(_) => Ok(tracks
+                .iter()
+                .map(|s| (s.x1 - s.x0).hypot(s.y1 - s.y0))
+                .sum()),
+            Self::Delay(timing) => timing.delay(
+                &solver.board.net_name_by_id[&n.id],
+                vias.len(),
+                tracks.iter(),
+            ),
+        }
+    }
 }
 
 struct Excursion {
@@ -57,10 +79,23 @@ fn candidates(
         let pitch = grid.pitch * lobes as f64;
         for bevel in 1..=8 {
             let extra = 4. * bevel as f64 * (std::f64::consts::SQRT_2 - 1.);
-            let h = ((target.deficit / pitch - extra) / 2.).round().max(0.) as usize;
-            let error = ((extra + 2. * h as f64) * pitch - target.deficit).abs();
-            if error <= target.tolerance && h <= 64 {
-                sizes.push((error, bevel, h, lobes));
+            let height = ((target.deficit / pitch - extra) / 2.).max(0.);
+            let nearest = height.round() as usize;
+            for h in [
+                nearest,
+                if nearest as f64 > height {
+                    nearest - 1
+                } else {
+                    nearest.saturating_add(1)
+                },
+            ] {
+                let error = (extra + 2. * h as f64) * pitch - target.deficit;
+                if error >= -target.below - 1e-7 && error <= target.above + 1e-7 && h <= 64 {
+                    sizes.push((error.abs(), bevel, h, lobes));
+                }
+                if !target.group {
+                    break;
+                }
             }
         }
     }
@@ -169,138 +204,114 @@ pub(super) enum Placement {
 
 struct Target {
     deficit: f64,
-    tolerance: f64,
+    below: f64,
+    above: f64,
+    group: bool,
     layer: Option<usize>,
 }
 
-/// Pick the best attainable delay correction across the layers already
-/// used by the member. Never add a transition to make a meander fit.
-pub(super) fn match_delay(
+/// Every accepted correction must fit the interval shared by the members
+/// left unchanged and those already tuned. Score actual emitted edges, not
+/// grid steps: a leg that retraces a branch contributes copper only once.
+pub(super) fn tune(
     solver: &mut Solver<'_>,
     nets: &mut [Net],
-    timing: &super::timing::Timing,
-    placement: Placement,
-) -> super::Result<()> {
-    let times = nets
-        .iter()
-        .map(|n| timing.routed(solver, n))
-        .collect::<super::Result<Vec<_>>>()?;
-    let longest = times.iter().copied().fold(0., f64::max);
-    let spacing =
-        ((solver.rules.width + solver.rules.clearance) / solver.grid.pitch).ceil() as usize;
-    for (n, time) in nets.iter_mut().zip(times) {
-        let delta = longest - time;
-        if delta <= timing.max_skew_ps {
-            continue;
-        }
-        n.route.occupy(&mut solver.grid, false);
-        let g = solver.grid.for_net(n.id);
-        let mut best = None;
-        let mut error = delta;
-        for (i, layer) in g.layers.iter().enumerate() {
-            let Ok(rate) = timing.rate(layer) else {
-                continue;
-            };
-            let target = Target {
-                deficit: delta / rate,
-                tolerance: timing.max_skew_ps / rate,
-                layer: Some(i),
-            };
-            let Some(edit) = candidates(g, n, target, spacing, 1, placement).pop() else {
-                continue;
-            };
-            let nodes = &mut n.route.paths[edit.path].nodes;
-            let mut trial = nodes.clone();
-            trial.splice(edit.start + 1..=edit.end, edit.nodes);
-            std::mem::swap(nodes, &mut trial);
-            let residual = (longest - timing.routed(solver, n)?).abs();
-            std::mem::swap(&mut n.route.paths[edit.path].nodes, &mut trial);
-            if residual < error {
-                best = Some(trial);
-                error = residual;
-            }
-        }
-        if let Some(nodes) = best {
-            let mut paths = std::mem::take(&mut n.route.paths);
-            paths[0].nodes = nodes;
-            n.route = solver.stamp_paths(n.id, paths);
-        }
-        n.route.occupy(&mut solver.grid, true);
-    }
-    Ok(())
-}
-
-pub(super) fn match_lengths(
-    solver: &mut Solver<'_>,
-    nets: &mut [Net],
-    tolerance: f64,
+    metric: SkewMetric<'_>,
     coupled: bool,
     placement: Placement,
-) {
-    let lengths: Vec<_> = nets.iter().map(|n| length(solver, n)).collect();
-    let target = lengths.iter().copied().fold(0., f64::max);
+) -> super::Result<()> {
+    let values = nets
+        .iter()
+        .map(|n| metric.measure(solver, n))
+        .collect::<super::Result<Vec<_>>>()?;
+    let target = values.iter().copied().fold(0., f64::max);
+    let tolerance = metric.tolerance();
+    let mut low = values
+        .iter()
+        .copied()
+        .filter(|&v| target - v <= tolerance)
+        .fold(target, f64::min);
+    let mut high = target;
     let spacing =
         ((solver.rules.width + solver.rules.clearance) / solver.grid.pitch).ceil() as usize;
-    for (index, len) in lengths.into_iter().enumerate() {
+    for (index, len) in values.into_iter().enumerate() {
         if target - len <= tolerance {
             continue;
         }
         let n = &nets[index];
         n.route.occupy(&mut solver.grid, false);
-        let edits = candidates(
-            solver.grid.for_net(n.id),
-            n,
-            Target {
-                deficit: target - len,
-                tolerance,
-                layer: None,
-            },
-            spacing,
-            if coupled && placement == Placement::First {
-                128
-            } else {
-                1
-            },
-            placement,
-        );
+        let grid = solver.grid.for_net(n.id);
+        let limit = if coupled && placement == Placement::First {
+            128
+        } else {
+            1
+        };
+        let options = match metric {
+            SkewMetric::Length(_) => vec![(None, 1.)],
+            SkewMetric::Delay(timing) => grid
+                .layers
+                .iter()
+                .enumerate()
+                .filter_map(|(i, l)| timing.rate(l).ok().map(|r| (Some(i), r)))
+                .collect(),
+        };
+        let mut edits = Vec::new();
+        for (layer, rate) in options {
+            let budget = Target {
+                deficit: (target - len) / rate,
+                below: (tolerance - (high - target)).max(0.) / rate,
+                above: (tolerance - (target - low)).max(0.) / rate,
+                group: nets.len() > 2,
+                layer,
+            };
+            edits.extend(candidates(grid, n, budget, spacing, limit, placement));
+        }
         // Multiple excursions can meet skew. Prefer one that leaves a
         // parallel run intact over shortening the coupled part of the bus.
         let mut best = None;
         let mut parallel = -1.;
         let mut skew = f64::INFINITY;
         for edit in edits {
-            if !coupled || placement == Placement::Opposite {
-                best = Some(edit);
-                break;
-            }
             let mut trial = nets[index].route.paths[edit.path].nodes.clone();
             trial.splice(edit.start + 1..=edit.end, edit.nodes.iter().copied());
             std::mem::swap(&mut nets[index].route.paths[edit.path].nodes, &mut trial);
-            let score = solver.pair_score([&nets[0], &nets[1]]);
+            let measured = metric.measure(solver, &nets[index]);
+            let overlap = if coupled {
+                solver.pair_score([&nets[0], &nets[1]]).parallel
+            } else {
+                0.
+            };
             std::mem::swap(&mut nets[index].route.paths[edit.path].nodes, &mut trial);
-            if score.mismatch <= tolerance + 1e-6
-                && (score.mismatch + 1e-6 < skew
-                    || ((skew - score.mismatch).abs() <= 1e-6 && score.parallel > parallel + 1e-6))
+            let value = measured?;
+            let spread = high.max(value) - low.min(value);
+            if spread <= tolerance + 1e-6
+                && (spread + 1e-6 < skew
+                    || ((skew - spread).abs() <= 1e-6 && overlap > parallel + 1e-6))
             {
-                best = Some(edit);
-                parallel = score.parallel;
-                skew = score.mismatch;
+                best = Some((edit, value));
+                parallel = overlap;
+                skew = spread;
             }
         }
         let n = &mut nets[index];
-        if let Some(edit) = best {
+        if let Some((edit, value)) = best {
+            low = low.min(value);
+            high = high.max(value);
             let mut paths = std::mem::take(&mut n.route.paths);
             paths[edit.path]
                 .nodes
                 .splice(edit.start + 1..=edit.end, edit.nodes);
             n.route = solver.stamp_paths(n.id, paths);
             eprintln!(
-                "[tune] {}: {:.3} -> {:.3} mm",
+                "[tune] {}: {len:.3} -> {value:.3} {}",
                 solver.board.net_name_by_id[&n.id],
-                len,
-                length(solver, n)
+                match metric {
+                    SkewMetric::Length(_) => "mm",
+                    SkewMetric::Delay(_) => "ps",
+                }
             );
         }
         n.route.occupy(&mut solver.grid, true);
     }
+    Ok(())
 }

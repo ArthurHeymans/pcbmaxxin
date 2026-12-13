@@ -71,6 +71,15 @@ def main():
                         'package_ps': {'Net-(P4-P1)': 8}, 'max_skew_ps': 0.3}}
     metrics = run(ecc, 'timed', {'remaining': 'keep', 'tasks': [timed]})['tasks'][0]
     require(metrics['skew_mm'] > 1 and metrics['delay_skew_ps'] <= 0.3, 'missing package compensation')
+    # The longest and middle members are 0.280 ps apart. Rounding the
+    # short member up to its nearest lobe used to yield 0.309 ps overall.
+    three = {'route': {'kind': 'bus', 'nets': ['/PC-DATA-IN', 'Net-(D11-A)', 'Net-(Q1-B)'],
+                       'max_skew_mm': 60},
+             'timing': {'ps_per_mm': {'F.Cu': 6, 'B.Cu': 6}, 'via_ps': 8, 'max_skew_ps': 0.3,
+                        'package_ps': {'Net-(D11-A)': 241.985, 'Net-(Q1-B)': 127.412}}}
+    metrics = run('pic_programmer', 'three', {'remaining': 'keep', 'tasks': [three]})['tasks'][0]
+    times = [mm * 6 + ps for mm, ps in zip(metrics['trace_mm'], [0, 241.985, 127.412], strict=True)]
+    require(max(times) - min(times) <= 0.3 and metrics['vias'] == [0, 0, 0], 'three-member delay spread')
     run(ecc, 'duplicate', {'remaining': 'keep', 'tasks': [bus, bus]}, 'specified twice')
     run(ecc, 'signal', {'remaining': 'keep', 'tasks': [
         {'route': {'kind': 'signal', 'net': 'Net-(P4-P1)'}, 'layers': ['B.Cu'], 'width_mm': 0.3, 'max_vias': 0},
