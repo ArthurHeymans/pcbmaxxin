@@ -19,7 +19,10 @@ pub(super) fn align_leads(
     for fp in &board.footprints {
         let mut rows = BTreeMap::<_, Vec<_>>::new();
         for p in &fp.pads {
-            if p.thru_hole || p.net_id == 0 || p.rot_deg.rem_euclid(90.) > 1e-6 {
+            if p.thru_hole
+                || p.net_id == 0
+                || (p.rot_deg - (p.rot_deg / 90.).round() * 90.).abs() > 1e-6
+            {
                 continue;
             }
             let (w, h) = p.world_size();
@@ -33,11 +36,12 @@ pub(super) fn align_leads(
             } else {
                 clearance
             };
-            rows.entry((axis, nm([y, x][axis]), nm(w.min(h)), nm(gap)))
+            let front = p.copper_side.unwrap_or(fp.side) == Side::Front;
+            rows.entry((axis, front, nm([y, x][axis]), nm(w.min(h)), nm(gap)))
                 .or_default()
                 .push(nm([x, y][axis]));
         }
-        for ((axis, _, land, gap), mut row) in rows {
+        for ((axis, _, _, land, gap), mut row) in rows {
             row.sort_unstable();
             for run in row.windows(3) {
                 let period = run[1] - run[0];

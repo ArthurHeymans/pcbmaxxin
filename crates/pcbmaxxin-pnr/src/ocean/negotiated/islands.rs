@@ -341,6 +341,7 @@ impl super::PlaneFeedback {
         }
         let mut fine = *rules;
         fine.pitch = 0.05;
+        fine.lead_phase = [None; 2];
         let Some(grid) = Grid::new(snapshot, &fine) else {
             return;
         };
