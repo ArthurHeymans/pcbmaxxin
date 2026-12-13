@@ -18,12 +18,18 @@ pub(super) struct Delta {
 
 pub(super) type Prefix = Vec<Arc<Delta>>;
 
+struct Accepted {
+    plan: Plan,
+    selected: HashSet<u32>,
+    groups: Prefix,
+}
+
 pub struct PreviewSession {
     input: PathBuf,
     source: Board,
     rules: [Option<Vec<u8>>; 2],
     rounds: usize,
-    last: Option<(Plan, HashSet<u32>, Prefix)>,
+    last: Option<Accepted>,
 }
 
 fn rules(input: &Path) -> std::io::Result<[Option<Vec<u8>>; 2]> {
@@ -37,6 +43,9 @@ fn rules(input: &Path) -> std::io::Result<[Option<Vec<u8>>; 2]> {
 
 impl PreviewSession {
     pub fn new(input: &Path, rounds: usize) -> Result<Self> {
+        if !(1..=1000).contains(&rounds) {
+            return Err("need 1..1000 rounds".into());
+        }
         Ok(Self {
             input: input.to_owned(),
             source: Board::load(input)?,
@@ -53,24 +62,29 @@ impl PreviewSession {
         }
         let mut prepared = prepare(&self.input, self.source.clone(), &plan, self.rounds)?;
         let mut prefix = Prefix::new();
-        // Even a later task can change the initial obstacle set by removing
-        // another net. Only reuse a prefix with the identical selection.
-        if let Some((old, ids, cache)) = &self.last
-            && old.guide == plan.guide
-            && old.remaining == plan.remaining
-            && ids == &prepared.selected
+        // In keep mode, even a later task can change the initial obstacle
+        // set. Full plans strip everything before routing the first task.
+        if let Some(old) = &self.last
+            && old.plan.guide == plan.guide
+            && old.plan.remaining == plan.remaining
+            && (plan.remaining == super::Remaining::Route || old.selected == prepared.selected)
         {
             let common = old
+                .plan
                 .tasks
                 .iter()
                 .zip(&plan.tasks)
                 .take_while(|(a, b)| a == b)
                 .count();
-            prefix.extend_from_slice(&cache[..common]);
+            prefix.extend_from_slice(&old.groups[..common]);
         }
         let report = local(&mut prepared, &plan, self.rounds, Some(&mut prefix), start)?;
         let selected = prepared.selected;
-        self.last = Some((plan, selected, prefix));
+        self.last = Some(Accepted {
+            plan,
+            selected,
+            groups: prefix,
+        });
         Ok(report)
     }
 }

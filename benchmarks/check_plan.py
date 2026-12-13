@@ -81,7 +81,8 @@ def main():
     first, second = two['tasks']
     changed = {**two, 'tasks': [first, {**second, 'max_vias': 0}]}
     invalid = {**two, 'tasks': [first, {**second, 'layers': ['unknown']}]}
-    requests = [two, changed, invalid, changed, {**two, 'tasks': [first]}]
+    requests = [two, changed, invalid, changed, {**two, 'tasks': [first]},
+                {'remaining': 'route', 'tasks': [first]}, {**two, 'remaining': 'route'}]
     stream = subprocess.run([args.binary, 'preview', root/ecc/'original.kicad_pcb', '--stream'],
                             input=''.join(json.dumps(s)+'\n' for s in requests),
                             text=True, capture_output=True, timeout=60, check=True)
@@ -89,9 +90,14 @@ def main():
         replies = [json.loads(line) for line in stream.stdout.splitlines()]
     except ValueError as error:
         raise RuntimeError('invalid preview stream') from error
-    require([r.get('reused_groups') for r in replies] == [0, 1, None, 2, 0], f'preview reuse: {replies}')
+    require([r.get('reused_groups') for r in replies] == [0, 1, None, 2, 0, 0, 1], f'preview reuse: {replies}')
     require(all(r['verified'] is False for r in replies) and 'error' in replies[2]
             and replies[1]['tasks'] == replies[3]['tasks'], 'preview isolation')
+    fresh = subprocess.run([args.binary, 'preview', root/ecc/'original.kicad_pcb', '--stream'],
+                           input=json.dumps(requests[-1])+'\n', text=True, capture_output=True,
+                           timeout=60, check=True)
+    (root/ecc/'fresh.json').write_text(fresh.stdout)
+    require(replies[-1]['tasks'] == read_report(root/ecc/'fresh.json')['tasks'], 'stale preview result')
     for backend in (['cpu', 'cuda'] if args.cuda else ['cpu']):
         result = run(ecc, backend, {'remaining': 'route', 'guide': backend, 'tasks': []})
         require(result['guided_routes'] > 0, f'{backend}: guide unused')
