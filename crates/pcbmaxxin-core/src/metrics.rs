@@ -67,10 +67,12 @@ fn parallel_length(wire: &TrackSegment, mates: &[&TrackSegment], band: (f64, f64
         if other.layer != wire.layer {
             continue;
         }
-        let cross = (other.x1 - other.x0) * uy - (other.y1 - other.y0) * ux;
-        let gap = ((other.x0 - wire.x0) * uy - (other.y0 - wire.y0) * ux).abs()
-            - (wire.width + other.width) / 2.;
-        if cross.abs() > 1e-6 || !(band.0..=band.1).contains(&gap) {
+        let (dx,dy) = (other.x1 - other.x0, other.y1 - other.y0);
+        let length = dx.hypot(dy);
+        let cross = dx * uy - dy * ux;
+        let normal = (other.x0 - wire.x0) * uy - (other.y0 - wire.y0) * ux;
+        let in_band = |n:f64| (band.0..=band.1).contains(&(n.abs() - (wire.width + other.width) / 2.));
+        if length == 0. || cross.abs() > 1e-6 * length || !in_band(normal) || !in_band(normal+cross) {
             continue;
         }
         let (a, b) = (project(other.x0, other.y0), project(other.x1, other.y1));

@@ -672,8 +672,8 @@ impl Grid {
                 }
             }
         }
-        let via = (rules.diameter * 0.5 + rules.clearance)
-            .max(rules.drill * 0.5 + rules.hole_clearance);
+        let via =
+            (rules.diameter * 0.5 + rules.clearance).max(rules.drill * 0.5 + rules.hole_clearance);
         for s in &board.segments {
             let layer = self.layers.iter().position(|l| *l == s.layer);
             let wire = swept((rules.width + s.width) * 0.5 + rules.clearance);
@@ -684,7 +684,9 @@ impl Grid {
                 ((s.x1 - s.x0).abs() * 0.5 + r, (s.y1 - s.y0).abs() * 0.5 + r),
                 |i, (x, y)| {
                     let d = pt_seg_dist((x, y), (s.x0, s.y0), (s.x1, s.y1));
-                    if d < wire && let Some(l) = layer {
+                    if d < wire
+                        && let Some(l) = layer
+                    {
                         cells[l * self.area + i].block(0);
                     }
                     if d < hole {
@@ -716,6 +718,35 @@ impl Grid {
         for grid in &mut self.wider {
             grid.freeze(board, rules, allowed);
         }
+    }
+
+    /// Check a continuous edit against the same static stencil as the maze.
+    /// Reject cells touching *any* pad, including the moving net's own pad.
+    /// Demand belongs to the old route and is checked separately in geometry.
+    pub(super) fn clear_span(&self, s: &pcbmaxxin_core::TrackSegment) -> bool {
+        let Some(layer) = self.layers.iter().position(|l| *l == s.layer) else {
+            return false;
+        };
+        let (dx, dy) = (s.x1 - s.x0, s.y1 - s.y0);
+        let steps = ((dx.hypot(dy) * 2. / self.pitch).ceil() as usize).max(1);
+        (0..=steps).all(|k| {
+            let t = k as f64 / steps as f64;
+            let x = (s.x0 + t * dx - self.origin.0) / self.pitch;
+            let y = (s.y0 + t * dy - self.origin.1) / self.pitch;
+            if x < 0. || y < 0. || x.ceil() >= self.nx as f64 || y.ceil() >= self.ny as f64 {
+                return false;
+            }
+            [y.floor() as usize, y.ceil() as usize]
+                .into_iter()
+                .all(|row| {
+                    [x.floor() as usize, x.ceil() as usize]
+                        .into_iter()
+                        .all(|col| {
+                            let xy = row * self.nx + col;
+                            !self.solid[xy] && self.cells[layer * self.area + xy].owner == 0
+                        })
+                })
+        })
     }
 
     pub fn free_for_wire(&self, id: usize, net: u32) -> bool {

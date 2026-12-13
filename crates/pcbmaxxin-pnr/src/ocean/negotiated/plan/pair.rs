@@ -140,13 +140,18 @@ fn potential(g: &Grid, r: &Rules, net: u32, dst: Pin, src: Pin) -> Option<Vec<u3
     (limit != u32::MAX).then_some(costs)
 }
 
+enum Heuristic {
+    Maze,
+    Octile,
+}
+
 fn search(
     solver: &Solver<'_>,
     ids: [u32; 2],
     src: [Pin; 2],
     dst: [Pin; 2],
     gap: f64,
-    maze: bool,
+    heuristic: Heuristic,
 ) -> Option<[Path; 2]> {
     let g = &solver.grid;
     let r = solver.rules;
@@ -161,7 +166,7 @@ fn search(
     if layers == 0 {
         return None;
     }
-    let costs = if maze {
+    let costs = if matches!(heuristic, Heuristic::Maze) {
         Some([
             potential(g, r, ids[0], dst[0], src[0])?,
             potential(g, r, ids[1], dst[1], src[1])?,
@@ -456,16 +461,24 @@ pub(super) fn route(solver: &mut Solver<'_>, nets: &mut [Net], gap: f64) -> Resu
     // A retained layout can force the independent distance fields onto
     // opposite sides of a via field. For a required layer change launch
     // together from the tighter pad pair before building both fields.
-    let fixed = !solver.board.segments.is_empty();
+    use Heuristic::{Maze, Octile};
+    let fixed = !solver.board.segments.is_empty() || !solver.board.vias.is_empty();
     let changes_layer = a[0].mask & a[1].mask & b[0].mask & b[1].mask == 0;
     let attempts = if fixed && changes_layer {
         let tight = usize::from(dist(g, a[1].cell, b[1].cell) < dist(g, a[0].cell, b[0].cell));
-        [(false, tight), (true, 0), (true, 1), (false, 1 - tight)]
+        [(Octile, tight), (Maze, 0), (Maze, 1), (Octile, 1 - tight)]
     } else {
-        [(true, 0), (true, 1), (false, 0), (false, 1)]
+        [(Maze, 0), (Maze, 1), (Octile, 0), (Octile, 1)]
     };
-    for (maze, i) in attempts {
-        let Some(paths) = search(solver, ids, [a[i], b[i]], [a[1 - i], b[1 - i]], gap, maze) else {
+    for (heuristic, i) in attempts {
+        let Some(paths) = search(
+            solver,
+            ids,
+            [a[i], b[i]],
+            [a[1 - i], b[1 - i]],
+            gap,
+            heuristic,
+        ) else {
             continue;
         };
         for ((net, mut path), task) in nets.iter_mut().zip(paths).zip(indices) {

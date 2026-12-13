@@ -59,7 +59,7 @@ fn offsets(
     };
     let shift =
         (((d.abs() - gap - (a.width + b.width) * 0.5) * 0.5 + 1e-10) / quantum).floor() * quantum;
-    if shift < 0.02 {
+    if shift < quantum {
         return None;
     }
     let lo = along(p).min(along(q)).max(0.) + margin;
@@ -107,7 +107,7 @@ fn separation(a: &TrackSegment, b: &TrackSegment) -> f64 {
 
 pub(super) fn fit(
     board: &Board,
-    layers: &[String],
+    grid: &super::super::Grid,
     rules: &Rules,
     tracks: &mut Vec<TrackSegment>,
     vias: &[Via],
@@ -121,7 +121,7 @@ pub(super) fn fit(
         return;
     };
     let ids = [first.net_id, second.net_id];
-    let mut circuit = Circuit::new(board, layers, &[], &Default::default(), &[], &[]);
+    let mut circuit = Circuit::new(board, &grid.layers, &[], &Default::default(), &[], &[]);
     circuit.lock(&board.segments, &board.vias);
     circuit.lock(&[], vias);
     let index = circuit.obstacle_index();
@@ -141,8 +141,28 @@ pub(super) fn fit(
                     let Some([left, right]) = offsets(a, b, gap, margin) else {
                         continue;
                     };
+                    // A legal new centerline is not enough: removing an
+                    // inline contact would leave a pad, via or stub behind.
+                    let removable = |original: &TrackSegment, parts: &[TrackSegment]| {
+                        let removed = TrackSegment {
+                            x0: parts[0].x1,
+                            y0: parts[0].y1,
+                            x1: parts[4].x0,
+                            y1: parts[4].y0,
+                            ..original.clone()
+                        };
+                        grid.for_net(original.net_id).clear_span(&removed)
+                            && index.clear(&circuit, &removed, 0.000002)
+                            && tracks.iter().enumerate().all(|(k, other)| {
+                                k == i || k == j || separation(&removed, other) > 0.000001
+                            })
+                    };
+                    if !removable(a, &left) || !removable(b, &right) {
+                        continue;
+                    }
                     let clear = |s: &TrackSegment| {
-                        index.clear(&circuit, s, rules.clearance)
+                        grid.for_net(s.net_id).clear_span(s)
+                            && index.clear(&circuit, s, rules.clearance.max(rules.hole_clearance))
                             && tracks.iter().enumerate().all(|(k, other)| {
                                 k == i || k == j || separation(s, other) + 1e-7 >= rules.clearance
                             })

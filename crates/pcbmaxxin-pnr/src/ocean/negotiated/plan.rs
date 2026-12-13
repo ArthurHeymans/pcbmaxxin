@@ -378,7 +378,7 @@ fn group(
     {
         ribbon::fit(
             board,
-            &solver.grid.layers,
+            &solver.grid,
             rules,
             &mut tracks,
             &vias,
@@ -389,25 +389,39 @@ fn group(
     pass.stages.emit += emit.elapsed().as_secs_f64();
     let check = Instant::now();
     if let Some(t) = task {
-        let goals: Vec<_> = nets
-            .iter()
-            .flat_map(|net| net.tasks.iter())
-            .filter_map(|job| {
-                let Goal::Pin(other) = job.goal else {
-                    return None;
+        let mut goals = Vec::new();
+        for net in &nets {
+            for (i, job) in net.tasks.iter().enumerate() {
+                let (dst_xy, dst_layers) = match job.goal {
+                    Goal::Pin(other) => (other.center, other.terminal_mask),
+                    Goal::Plane => {
+                        let end = *net
+                            .route
+                            .paths
+                            .iter()
+                            .find(|p| p.task == i)
+                            .and_then(|p| p.nodes.last())
+                            .ok_or("missing plane contact")?;
+                        let opposite = if end < solver.grid.area {
+                            1 << (solver.grid.layers.len() - 1)
+                        } else {
+                            1
+                        };
+                        (solver.grid.xy(end), opposite)
+                    }
                 };
-                Some(super::Pin2Pin {
+                goals.push(super::Pin2Pin {
                     net_id: job.net,
                     net_name: String::new(),
                     src_xy: job.start.center,
-                    dst_xy: other.center,
+                    dst_xy,
                     src_layers: job.start.terminal_mask,
-                    dst_layers: other.terminal_mask,
+                    dst_layers,
                     hpwl: 0.,
-                })
-            })
-            .collect();
-        let circuit = super::Circuit::new(
+                });
+            }
+        }
+        let mut circuit = super::Circuit::new(
             board,
             &solver.grid.layers,
             &goals,
@@ -415,7 +429,17 @@ fn group(
             &[],
             &[],
         );
+        circuit.lock(&board.segments, &board.vias);
+        circuit.set_clearance(rules.clearance);
         let state = circuit.measure(&tracks, &vias);
+        let conflicts = state.conflicting_nets();
+        if !conflicts.is_empty() {
+            return Err(format!(
+                "{:?}: local copper conflicts with nets {conflicts:?}",
+                t.route.names()
+            )
+            .into());
+        }
         if state.failed != 0 {
             return Err(format!(
                 "{:?}: {} disconnected explicit routes",
