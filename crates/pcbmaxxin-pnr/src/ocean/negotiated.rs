@@ -1767,24 +1767,29 @@ enum FeedbackWork<'a> {
 }
 
 impl PlaneFeedback {
-    // Preserve historical coordinates for inner-plane refinement but
-    // only retry nets that are still open in the latest refill. A pin
-    // tree does not need coordinates, even for an isolated pad vs zone.
+    // Each solve starts from the original seed. Replay earlier inner-plane
+    // bridges even if they closed their net. Only a current open should
+    // trigger another solve or a new outer-tree exchange.
     fn work(&self, board: &Board, id: u32) -> Option<FeedbackWork<'_>> {
         let name = board.net_name_by_id.get(&id)?;
         let pours = board.pours.get(&id)?;
-        if !self.open.contains(name) {
-            return None;
-        }
         if pours.iter().any(|p| p.layer.starts_with("In")) {
             Some(FeedbackWork::Bridge(self.pairs.get(name)?))
         } else {
-            Some(FeedbackWork::ExchangeTree)
+            self.open
+                .contains(name)
+                .then_some(FeedbackWork::ExchangeTree)
         }
     }
 
     fn pending(&self, board: &Board) -> bool {
-        board.pours.keys().any(|&id| self.work(board, id).is_some())
+        board.pours.keys().any(|&id| {
+            board
+                .net_name_by_id
+                .get(&id)
+                .is_some_and(|name| self.open.contains(name))
+                && self.work(board, id).is_some()
+        })
     }
 
     pub fn add_report(&mut self, text: &str) -> Result<(), crate::PnrError> {
@@ -1859,6 +1864,10 @@ fn outer_tree_uses_latest_open_net_not_only_via_pairs() {
         .add_report(r#"{"violations":[],"unconnected_items":[]}"#)
         .unwrap();
     assert!(!hints.pending(&board));
+    assert!(matches!(
+        hints.work(&board, 1),
+        Some(FeedbackWork::Bridge([_]))
+    ));
 }
 
 /// Start from one negotiated topology, then add supply trunks suggested
