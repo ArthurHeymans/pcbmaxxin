@@ -7,7 +7,52 @@ GPU-accelerated, knob-steerable PCB place-and-route engine for KiCad (`.kicad_pc
 - **`pcbmaxxin-core`**: Lossless KiCad 8/9/10 S-expression parser & writer, `Board` IR, declarative `Knobs` (`pcbmaxxin.toml`), layout metrics, and PNG layer/ratsnest/congestion renderer.
 - **`pcbmaxxin-gpu`**: Optional CUDA backend (`--features gpu`, via `cudarc` dynamic loading) for batched multi-seed analytical placement and 3D grid PathFinder wavefront routing.
 - **`pcbmaxxin-pnr`**: CPU/GPU placement engine + deterministic overlap legalizer, RUDY congestion estimator, 3D grid PathFinder router, and `kicad-cli pcb drc` integration.
-- **`pcbmaxxin-cli`**: Command-line interface including `inspect`, `place`, `route`, `ocean`, `repair-planes`, `render` and `drc`.
+- **`pcbmaxxin-cli`**: Command-line interface including `inspect`, `place`, `route`, `plan`, `ocean`, `repair-planes`, `render` and `drc`.
+
+## Verified routing plans
+
+Use `plan` to reroute named nets without discarding the rest of the board. This opt-in solver needs `kicad-cli` and a **new output filename**. It compares refilled input and output in a scratch project. It refuses to publish a candidate with any opens, new errors, new dangling tracks or vias, or an unmet plan constraint. An existing board error can remain. Review the JSON report and the board before manufacturing.
+
+For example, save this as `usb.json` for the KiCad 10.0.8 StickHub demo:
+
+```json
+{
+  "remaining": "keep",
+  "tasks": [{
+    "route": {
+      "kind": "pair", "nets": ["/U6D+", "/U6D-"],
+      "gap_mm": 0.15, "max_skew_mm": 0.20, "min_parallel_percent": 55
+    },
+    "max_vias": 1,
+    "reference": {"net": "GND", "min_percent": 70}
+  }]
+}
+```
+
+```sh
+cargo build --release
+./target/release/pcbmaxxin plan "$DEMOS/stickhub/StickHub.kicad_pcb" \
+  --spec usb.json -o usb-routed.kicad_pcb
+```
+
+`remaining` is required. `keep` preserves unselected track, arc and via records. `route` strips the original routing and negotiates unlisted nets after the named tasks. Tasks run in order, and each accepted group is fixed copper for the next. Use exact net names, once per plan. Selected locked copper and boards with teardrop zones are rejected. Keep the original project for editing: this exports the board and rule files, not a complete schematic project. Refill zones after opening the result.
+
+Each task has one `route` object:
+
+| Kind | Required fields besides `kind` | Behavior |
+|---|---|---|
+| `signal` | `net` | Route the pin tree for one signal. |
+| `power` | `net` | Route a tree or connect terminals to an inner pour. No current or temperature model. |
+| `bus` | `nets`, `max_skew_mm` | Negotiate at least two two-terminal nets; try adding length to short members. |
+| `pair` | `nets`, `gap_mm`, `max_skew_mm` | Search two tips together on the common trunk with simultaneous layer changes. Route branches separately. `gap_mm` is a target, **not** a constant-spacing guarantee. |
+
+Optional task fields are `width_mm`, `via` as `[diameter_mm, drill_mm]`, `layers` as a list of permitted track layers, `max_vias` per member and `reference` as above. Through vias span the stack. The pair's optional `min_parallel_percent` uses the inspector's fixed 0.30 mm edge-gap threshold, not `gap_mm`. Skew compares total planar track lengths, including branches. Reference coverage samples adjacent refilled polygons per member. These checks do not establish impedance, propagation delay, crosstalk or continuous return paths.
+
+With `remaining: "route"`, set `shift_mm` to a positive distance up to 1 mm to allow one placement retry after a failed fixed-placement attempt. Only the existing escape planner's eligible small R/C parts can move. Check the `moved` list. Automatic plane repair is restricted to whole-board plans with an empty task list. No component moves in `keep` mode.
+
+The optional top-level `guide` is `direct` by default. `cpu` and `cuda` try 12-cell coarse corridors for individual point-to-point jobs before detailed negotiation. If guidance leaves a group incomplete, the solver retries without those seeds. `guided_routes` counts seeds used in accepted attempts, not the number of final paths that stayed inside a corridor. CUDA requires a GPU build and runtime. It can cost more than CPU routing. `--rounds` bounds each negotiation, not total time. `verified_seconds` includes both KiCad checks and retries; `routing_seconds` excludes verification and the failed fixed-placement attempt.
+
+See [the plan regression checks](benchmarks/README.md#verified-plans) for pinned examples and independent output checks.
 
 ## Ocean routing
 

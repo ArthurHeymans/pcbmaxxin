@@ -24,6 +24,20 @@ python3 benchmarks/check.py --upgrade-copy --rounds 8 --solver negotiated hackrf
 
 `ulx3s.kicad_pro` reproduces the previous standalone 5 mil evaluation profile. It is not the upstream project file. The original boards are not equally clean: the reference STM32H7 already has two opens, and USB GbE and ULX3S have pre-existing electrical errors. The test still requires zero opens on the output.
 
+## Verified plans
+
+Run with KiCad 10.0.8, a release binary and the installed demo projects. The script prints the run directory and keeps the exact plan, logs, project, result and an independent refilled KiCad check for each exported board. Use a fresh `--output` directory each time.
+
+```sh
+export DEMOS=/path/to/kicad/demos
+python3 -B benchmarks/check_plan.py --demo-root "$DEMOS"
+# Optional: add the GPU and placement-retry cases.
+cargo build --release --features pcbmaxxin-cli/gpu
+python3 -B benchmarks/check_plan.py --demo-root "$DEMOS" --cuda --boards benchmarks/boards
+```
+
+The ECC83 cases exercise independent widths, a track layer restriction, tuning of two example nets and coarse guidance. These are geometry tests, not electrical requirements for the amplifier. With `--cuda` the CPU and CUDA guided boards must match byte for byte. StickHub checks that rerouting one USB pair leaves the rest of the original project copper untouched, then exercises the whole-board approach separately. The CM5 Ethernet pair checks skew and adjacent GND coverage after refill. A longer tuning section can split a ground island; the incremental solver can retry with several shallower excursions. Duplicate requests and a deliberately impossible via limit must fail without publishing a board. USB GbE is a separate placement experiment, not part of the fixed-placement score.
+
 ## Cross-board checks and pair geometry
 
 `demos.sha256` pins sixteen board/project pairs from the [KiCad 10.0.8 demos](https://gitlab.com/kicad/code/kicad/-/tree/10.0.8/demos). Use the installed `demos` directory or an unpacked release with the same hashes. The runner reads the projects in place and stages private copies. It rejects mismatched hashes and unpinned project rules. Board designs remain under their respective licenses and are not checked in here.

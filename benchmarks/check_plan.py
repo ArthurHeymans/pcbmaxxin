@@ -1,0 +1,112 @@
+"""Exercise verified plans against hash-pinned KiCad 10 demos and optional USB GbE."""
+import argparse
+import json
+import re
+import subprocess
+import tempfile
+from pathlib import Path
+
+from check import HERE, drc, read_report, stage
+
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--demo-root', required=True, type=Path)
+    parser.add_argument('--binary', type=Path, default=HERE.parent/'target/release/pcbmaxxin')
+    parser.add_argument('--output', type=Path)
+    parser.add_argument('--cuda', action='store_true')
+    parser.add_argument('--boards', type=Path, help='Also exercise USB GbE placement retry')
+    args = parser.parse_args()
+    root = args.output or Path(tempfile.mkdtemp(prefix='plan-'))
+    print(root, flush=True)
+    originals = {}
+
+    def run(name, case, spec, reject=None):
+        if name not in originals:
+            folder = root/name
+            folder.mkdir(parents=True, exist_ok=False)
+            if name == 'usb_gbe':
+                src = args.boards/name
+            else:
+                src, = args.demo_root.glob(f'*/{name}.kicad_pcb')
+            original = folder/'original.kicad_pcb'
+            for ext in ('.kicad_pcb', '.kicad_pro'):
+                stage(name+ext, src.with_suffix(ext), original.with_suffix(ext))
+            originals[name] = original, drc(original)[1]
+        original, baseline = originals[name]
+        out = original.with_name(case+'.kicad_pcb')
+        plan = out.with_suffix('.plan.json')
+        plan.write_text(json.dumps(spec, indent=2)+'\n')
+        proc = subprocess.run([args.binary, 'plan', original, '--spec', plan, '-o', out],
+                              capture_output=True, text=True, timeout=180, check=False)
+        out.with_suffix('.log').write_text(proc.stderr)
+        if reject:
+            require(proc.returncode and reject in proc.stderr, f'{case}: expected {reject}: {proc.stderr[-500:]}')
+            require(not out.exists() and not out.with_suffix('.kicad_pro').exists(), f'{case}: published rejected output')
+            print(case, 'rejected as expected', flush=True)
+            return {}
+        require(proc.returncode == 0, f'{case}: {proc.stderr[-800:]}')
+        out.with_suffix('.result.json').write_text(proc.stdout)
+        report = read_report(out.with_suffix('.result.json'))
+        require(original.with_suffix('.kicad_pro').read_bytes() == out.with_suffix('.kicad_pro').read_bytes(),
+                f'{case}: project changed')
+        verified, _ = drc(out, baseline)
+        require(not verified['unconnected'] and not verified['new_errors'], f'{case}: {verified}')
+        print(case, report['tasks'], 'guided:', report['guided_routes'], flush=True)
+        return report
+
+    ecc = 'ecc83-pp'
+    bus = {'route': {'kind': 'bus', 'nets': ['Net-(P4-P1)', 'Net-(U1B-K)'], 'max_skew_mm': 0.2},
+           'width_mm': 0.25, 'via': [0.7, 0.3]}
+    result = run(ecc, 'bus', {'remaining': 'keep', 'tasks': [bus]})
+    require(result['tasks'][0]['skew_mm'] <= 0.2, 'bus skew')
+    run(ecc, 'duplicate', {'remaining': 'keep', 'tasks': [bus, bus]}, 'specified twice')
+    run(ecc, 'signal', {'remaining': 'keep', 'tasks': [
+        {'route': {'kind': 'signal', 'net': 'Net-(P4-P1)'}, 'layers': ['B.Cu'], 'width_mm': 0.3, 'max_vias': 0},
+        {'route': {'kind': 'power', 'net': 'GND'}, 'width_mm': 0.4}]})
+    for backend in (['cpu', 'cuda'] if args.cuda else ['cpu']):
+        result = run(ecc, backend, {'remaining': 'route', 'guide': backend, 'tasks': []})
+        require(result['guided_routes'] > 0, f'{backend}: guide unused')
+    if args.cuda:
+        require((root/ecc/'cpu.kicad_pcb').read_bytes() == (root/ecc/'cuda.kicad_pcb').read_bytes(),
+                'CPU and CUDA guides disagree on ECC83')
+
+    pair = {'kind': 'pair', 'nets': ['/U6D+', '/U6D-'], 'gap_mm': 0.15,
+            'max_skew_mm': 0.2, 'min_parallel_percent': 55}
+    spec = {'remaining': 'keep', 'tasks': [{'route': pair, 'max_vias': 1,
+            'reference': {'net': 'GND', 'min_percent': 70}}]}
+    result = run('StickHub', 'incremental', spec)
+    metrics = result['tasks'][0]
+    require(metrics['skew_mm'] <= 0.2 and metrics['vias'] == [1, 1] and metrics['parallel_percent'] >= 55,
+            'incremental pair geometry')
+    # StickHub uses numeric net IDs 29 and 30 and multiline route records.
+    # Compare every untouched byte, including arcs and original UUIDs.
+    original = (root/'StickHub/original.kicad_pcb').read_bytes()
+    records = re.compile(rb'(?ms)^\t\((?:segment|arc|via)\n.*?^\t\)')
+    expected = records.sub(lambda m: b'\t' if re.search(rb'\(net (29|30)\)', m[0]) else m[0], original)
+    actual = (root/'StickHub/incremental.kicad_pcb').read_bytes()
+    require(actual.startswith(expected[:expected.rfind(b')')]), 'unselected copper or placement changed')
+    run('StickHub', 'reject', {**spec, 'tasks': [{'route': pair, 'max_vias': 0}]}, 'above limit')
+    route = {**pair, 'nets': ['/U1D+', '/U1D-'], 'min_parallel_percent': 0}
+    full = {'remaining': 'route', 'tasks': [{'route': route}]}
+    run('StickHub', 'full', full)
+    if args.cuda:
+        run('StickHub', 'guided', {**full, 'guide': 'cuda'})
+    ethernet = {'kind': 'pair', 'nets': ['/CM5/ETH_PI.TRD3_P', '/CM5/ETH_PI.TRD3_N'],
+                'gap_mm': 0.20, 'max_skew_mm': 0.2}
+    result = run('CM5_MINIMA_3', 'ethernet', {'remaining': 'keep', 'tasks': [
+        {'route': ethernet, 'reference': {'net': 'GND', 'min_percent': 95}}]})
+    metrics = result['tasks'][0]
+    require(metrics['skew_mm'] <= 0.2 and min(metrics['reference_percent']) >= 95, 'CM5 pair or ground coverage')
+    if args.boards:
+        result = run('usb_gbe', 'retry', {'remaining': 'route', 'tasks': [], 'shift_mm': 0.3})
+        require({m['ref'] for m in result['moved']} == {'R2', 'R3', 'R11'}, 'unexpected movement')
+
+
+if __name__ == '__main__':
+    main()
