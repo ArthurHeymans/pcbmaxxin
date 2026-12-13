@@ -122,6 +122,10 @@ def main():
     metrics = result['tasks'][0]
     require(metrics['skew_mm'] <= 0.2 and metrics['vias'] == [1, 1] and metrics['parallel_percent'] >= 55,
             'incremental pair geometry')
+    require(max(metrics['longest_unbacked_segment_mm']) < 1 and max(metrics['largest_unbacked_region_mm']) > 2,
+            'unbacked copper must remain contiguous across StickHub bends')
+    run('StickHub', 'reject-split-gap', {'remaining': 'keep', 'tasks': [{'route': pair, 'reference': {
+        'net': 'GND', 'min_percent': 70, 'max_unbacked_region_mm': 1}}]}, 'unbacked region')
     # StickHub uses numeric net IDs 29 and 30 and multiline route records.
     # Compare every untouched byte, including arcs and original UUIDs.
     original = (root/'StickHub/original.kicad_pcb').read_bytes()

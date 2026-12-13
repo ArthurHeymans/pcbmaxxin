@@ -134,6 +134,10 @@ pub struct ReferenceCoverage {
     pub sampled_mm: f64,
     pub backed_mm: f64,
     pub longest_unbacked_run_mm: f64,
+    /// Sum all contiguous unbacked fragments sharing same-layer endpoints.
+    /// A branching region includes all arms, not just its longest path.
+    #[serde(default)]
+    pub largest_unbacked_region_mm: f64,
 }
 
 pub fn reference_coverage(board: &Board, reference: &str) -> Option<ReferenceCoverage> {
@@ -187,7 +191,10 @@ pub fn coverage_from_fills<'a>(board:&Board, reference:&str, ids:&HashSet<u32>, 
         sampled_mm: 0.,
         backed_mm: 0.,
         longest_unbacked_run_mm: 0.,
+        largest_unbacked_region_mm: 0.,
     };
+    let mut tails=HashMap::<(u32,usize,i64,i64),f64>::new();
+    let mut joins=HashMap::<_,Vec<_>>::new();
     for s in board
         .segments
         .iter()
@@ -202,6 +209,10 @@ pub fn coverage_from_fills<'a>(board:&Board, reference:&str, ids:&HashSet<u32>, 
         }
         let step = length / samples as f64;
         let mut unbacked: f64 = 0.;
+        let endpoint=|x:f64,y:f64|(s.net_id,l,(x*1e6).round() as i64,(y*1e6).round() as i64);
+        let start=endpoint(s.x0,s.y0);
+        let end=endpoint(s.x1,s.y1);
+        let mut prefix=true;
         for k in 0..samples {
             let t = (k as f64 + 0.5) / samples as f64;
             let x = ((s.x0 + t * dx - origin.0) / PITCH).round() as isize;
@@ -214,12 +225,36 @@ pub fn coverage_from_fills<'a>(board:&Board, reference:&str, ids:&HashSet<u32>, 
             result.sampled_mm += step;
             if backed {
                 result.backed_mm += step;
+                if prefix {
+                    *tails.entry(start).or_default()+=unbacked;
+                    prefix=false;
+                }
                 unbacked = 0.;
             } else {
                 unbacked += step;
                 result.longest_unbacked_run_mm = result.longest_unbacked_run_mm.max(unbacked);
             }
         }
+        *tails.entry(end).or_default()+=unbacked;
+        if prefix {
+            // Entire segment is unbacked. Count its length once, but link
+            // both ends even if the adjacent track has reversed orientation.
+            tails.entry(start).or_default();
+            joins.entry(start).or_default().push(end);
+            joins.entry(end).or_default().push(start);
+        }
+    }
+    result.largest_unbacked_region_mm=result.longest_unbacked_run_mm;
+    let mut seen=HashSet::new();
+    for &seed in tails.keys() {
+        let mut pending=vec![seed];
+        let mut mm=0.;
+        while let Some(p)=pending.pop() {
+            if !seen.insert(p) {continue;}
+            mm+=tails[&p];
+            if let Some(other)=joins.get(&p) {pending.extend(other);}
+        }
+        result.largest_unbacked_region_mm=result.largest_unbacked_region_mm.max(mm);
     }
     (result.sampled_mm > 0.).then_some(result)
 }

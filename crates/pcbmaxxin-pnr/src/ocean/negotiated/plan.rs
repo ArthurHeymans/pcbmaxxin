@@ -63,6 +63,7 @@ struct Reference {
     #[serde(default)]
     anchored: bool,
     max_unbacked_segment_mm: Option<f64>,
+    max_unbacked_region_mm: Option<f64>,
     max_return_via_mm: Option<f64>,
 }
 
@@ -577,6 +578,7 @@ fn prepare<'a>(
             resolve(&board, &reference.net)?;
             if !(0.0..=100.0).contains(&reference.min_percent)
                 || reference.max_unbacked_segment_mm.is_some_and(|x| x < 0.)
+                || reference.max_unbacked_region_mm.is_some_and(|x| x < 0.)
                 || reference
                     .max_return_via_mm
                     .is_some_and(|x| !(0.0..=100.).contains(&x) || x == 0.)

@@ -122,6 +122,7 @@ impl Reference {
         };
         let mut coverage = Vec::new();
         let mut unbacked = Vec::new();
+        let mut regions = Vec::new();
         let mut returns = Vec::new();
         for name in names {
             let id = resolve(board, name)?;
@@ -152,6 +153,16 @@ impl Reference {
                 )
                 .into());
             }
+            if let Some(max) = self.max_unbacked_region_mm
+                && c.largest_unbacked_region_mm > max + 1e-6
+            {
+                return Err(format!(
+                    "{name}: unbacked region {:.3} exceeds {max} mm",
+                    c.largest_unbacked_region_mm
+                )
+                .into());
+            }
+            regions.push(c.largest_unbacked_region_mm);
             coverage.push(pct);
             unbacked.push(c.longest_unbacked_run_mm);
             if let Some(limit) = self.max_return_via_mm {
@@ -223,6 +234,7 @@ impl Reference {
         }
         out["reference_percent"] = json!(coverage);
         out["longest_unbacked_segment_mm"] = json!(unbacked);
+        out["largest_unbacked_region_mm"] = json!(regions);
         if strict {
             out["anchored_islands"] = json!(connected.iter().filter(|&&c| c).count());
             out["reference_islands"] = json!(fills.len());
