@@ -1,4 +1,5 @@
 pub mod board;
+pub mod electrical;
 pub mod knobs;
 pub mod metrics;
 pub mod render;

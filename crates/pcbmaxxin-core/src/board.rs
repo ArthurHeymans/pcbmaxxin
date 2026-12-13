@@ -711,6 +711,30 @@ impl Board {
         result
     }
 
+    /// Stackup of an outer trace and its immediately adjacent copper layer.
+    /// Reject composite substrates instead of silently choosing one ply.
+    pub fn microstrip(&self, layer: &str) -> Option<crate::electrical::Microstrip> {
+        let Some(Node::List {items, ..})=self.doc.cst().nodes.first() else {return None;};
+        let setup=children(items,"setup").next()?;
+        let stack=children(setup,"stackup").next()?;
+        let mut layers:Vec<_>=children(stack,"layer").collect();
+        match layer {"F.Cu"=>{},"B.Cu"=>layers.reverse(),_=>return None}
+        let start=layers.iter().position(|row|row.get(1).and_then(atom_str)==Some(layer))?;
+        let [trace,substrate,plane]=layers.get(start..start+3)? else {return None;};
+        let field=|row,key| {
+            let mut fields=children(row,key);
+            let value=fields.next()?.get(1).and_then(atom_str)?;
+            fields.next().is_none().then_some(value)
+        };
+        if field(trace,"type")? != "copper" || field(plane,"type")? != "copper" || !matches!(field(substrate,"type")?,"core"|"prepreg") {return None;}
+        Some(crate::electrical::Microstrip {
+            layer:layer.into(), adjacent:atom_str(plane.get(1)?)?.into(),
+            thickness_mm:field(trace,"thickness")?.parse().ok()?,
+            height_mm:field(substrate,"thickness")?.parse().ok()?,
+            epsilon_r:field(substrate,"epsilon_r")?.parse().ok()?,
+        })
+    }
+
     /// Read individual copper islands, not the zone outline. These polygons are
     /// valid only for the board as last refilled and saved by KiCad.
     pub fn saved_fills(&self) -> Vec<(String, Pour)> {

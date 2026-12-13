@@ -188,6 +188,16 @@ enum Cmd {
         #[arg(long)]
         render: Option<PathBuf>,
     },
+    /// Estimate a uniform outer microstrip, or a differential pair when a gap is supplied.
+    CrossSection {
+        board: PathBuf,
+        #[arg(long)]
+        layer: String,
+        #[arg(long)]
+        width_mm: f64,
+        #[arg(long)]
+        gap_mm: Option<f64>,
+    },
     /// Estimate a plan locally. No board output, zone refill or KiCad verification.
     Preview {
         board: PathBuf,
@@ -877,6 +887,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
+        Cmd::CrossSection { board, layer, width_mm, gap_mm } => {
+            let board=Board::load(&board)?;
+            let stack=board.microstrip(&layer).ok_or("need outer copper, one dielectric with thickness and epsilon_r, and adjacent copper")?;
+            let estimate=stack.estimate(width_mm,gap_mm)?;
+            println!("{}",serde_json::to_string_pretty(&serde_json::json!({"stack":stack,"estimate":estimate,"width_mm":width_mm,"gap_mm":gap_mm,"assumption":"uniform bare microstrip over an ideal plane"}))?);
+        }
         Cmd::Preview { board, spec, rounds, .. } => {
             use pcbmaxxin_pnr::ocean::negotiated::plan::{PreviewSession, preview};
             if let Some(spec) = spec {
