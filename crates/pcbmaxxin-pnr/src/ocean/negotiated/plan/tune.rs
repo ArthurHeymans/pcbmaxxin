@@ -79,31 +79,26 @@ fn candidates(
         let pitch = grid.pitch * lobes as f64;
         for bevel in 1..=8 {
             let extra = 4. * bevel as f64 * (std::f64::consts::SQRT_2 - 1.);
-            let height = ((target.deficit / pitch - extra) / 2.).max(0.);
-            let nearest = height.round() as usize;
-            for h in [
-                nearest,
-                if nearest as f64 > height {
-                    nearest - 1
-                } else {
-                    nearest.saturating_add(1)
-                },
-            ] {
-                let error = (extra + 2. * h as f64) * pitch - target.deficit;
-                if error >= -target.below - 1e-7 && error <= target.above + 1e-7 && h <= 64 {
-                    sizes.push((error.abs(), bevel, h, lobes));
-                }
-                if !target.group {
-                    break;
-                }
+            let height = |distance: f64| (distance / pitch - extra) * 0.5;
+            let min = height(target.high - target.tolerance).ceil().max(0.) as usize;
+            let max = height(target.low + target.tolerance).floor().min(64.);
+            if max < 0. {
+                continue;
+            }
+            for h in min..=max as usize {
+                let add = (extra + 2. * h as f64) * pitch;
+                let spread = target.high.max(add) - target.low.min(add);
+                sizes.push((spread, (add - target.deficit).abs(), bevel, h, lobes));
             }
         }
     }
     match placement {
-        Placement::First => sizes.sort_by(|a, b| a.0.total_cmp(&b.0)),
-        Placement::Opposite => sizes.sort_by_key(|&(_, bevel, h, lobes)| (2 * bevel + h, lobes)),
+        Placement::First => {
+            sizes.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)))
+        }
+        Placement::Opposite => sizes.sort_by_key(|&(_, _, bevel, h, lobes)| (2 * bevel + h, lobes)),
     }
-    for (_, bevel, h, lobes) in sizes {
+    for (_, _, bevel, h, lobes) in sizes {
         let span = (4 * bevel + 2 * spacing) * lobes - spacing;
         for i in 0..n.route.paths.len() {
             let path = match placement {
@@ -204,9 +199,10 @@ pub(super) enum Placement {
 
 struct Target {
     deficit: f64,
-    below: f64,
-    above: f64,
-    group: bool,
+    // Difference from this member, converted to mm on the candidate layer.
+    low: f64,
+    high: f64,
+    tolerance: f64,
     layer: Option<usize>,
 }
 
@@ -244,7 +240,7 @@ pub(super) fn tune(
         let limit = if coupled && placement == Placement::First {
             128
         } else {
-            1
+            16
         };
         let options = match metric {
             SkewMetric::Length(_) => vec![(None, 1.)],
@@ -259,9 +255,9 @@ pub(super) fn tune(
         for (layer, rate) in options {
             let budget = Target {
                 deficit: (target - len) / rate,
-                below: (tolerance - (high - target)).max(0.) / rate,
-                above: (tolerance - (target - low)).max(0.) / rate,
-                group: nets.len() > 2,
+                low: (low - len) / rate,
+                high: (high - len) / rate,
+                tolerance: (tolerance + 1e-6) / rate,
                 layer,
             };
             edits.extend(candidates(grid, n, budget, spacing, limit, placement));
@@ -291,6 +287,11 @@ pub(super) fn tune(
                 best = Some((edit, value));
                 parallel = overlap;
                 skew = spread;
+                // The refill retry deliberately prefers the shallowest
+                // legal footprint, not another copy of the nominal winner.
+                if placement == Placement::Opposite && nets.len() == 2 {
+                    break;
+                }
             }
         }
         let n = &mut nets[index];
