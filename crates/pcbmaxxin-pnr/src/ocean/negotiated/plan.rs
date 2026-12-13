@@ -43,8 +43,16 @@ struct Task {
     #[serde(default)]
     layers: Vec<String>,
     reference: Option<Reference>,
+    microstrip: Option<Impedance>,
     timing: Option<timing::Timing>,
     max_vias: Option<usize>,
+}
+
+#[derive(Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct Impedance {
+    target_ohm: f64,
+    tolerance_percent: f64,
 }
 
 #[derive(Deserialize, PartialEq)]
@@ -219,6 +227,38 @@ impl Task {
                 }
                 out["uncoupled_mm"] = json!(uncoupled);
             }
+        }
+        if let Some(budget) = &self.microstrip {
+            let gap = match &self.route {
+                Route::Pair { gap_mm, .. } => Some(*gap_mm),
+                _ => None,
+            };
+            let mut profiles = std::collections::BTreeMap::new();
+            for name in names {
+                let id = resolve(board, name)?;
+                for s in board.segments.iter().filter(|s| s.net_id == id) {
+                    if profiles.contains_key(&s.layer) {
+                        continue;
+                    }
+                    let stack = board.microstrip(&s.layer).ok_or_else(|| {
+                        format!("{}: missing or unsupported outer microstrip stack", s.layer)
+                    })?;
+                    let model = stack.estimate(s.width, gap)?;
+                    let error = (model.ohm / budget.target_ohm - 1.).abs() * 100.;
+                    if error > budget.tolerance_percent {
+                        return Err(format!(
+                            "{}: nominal {:.2} ohm outside {} ohm +/- {}%",
+                            s.layer, model.ohm, budget.target_ohm, budget.tolerance_percent
+                        )
+                        .into());
+                    }
+                    profiles.insert(
+                        s.layer.clone(),
+                        json!({"estimate":model,"stack":stack,"width_mm":s.width,"gap_mm":gap}),
+                    );
+                }
+            }
+            out["nominal_microstrip"] = json!(profiles);
         }
         Ok(out)
     }
@@ -504,6 +544,28 @@ fn prepare<'a>(
             && max_skew_mm < 0.
         {
             return Err("max_skew_mm must be non-negative".into());
+        }
+        if let Some(budget) = &t.microstrip {
+            if budget.target_ohm <= 0. || !(0.0..100.0).contains(&budget.tolerance_percent) {
+                return Err("invalid nominal impedance or tolerance".into());
+            }
+            if !t.reference.as_ref().is_some_and(|r| {
+                (r.anchored || r.max_return_via_mm.is_some()) && r.min_percent > 0.
+            }) {
+                return Err("microstrip requires anchored reference coverage".into());
+            }
+            match &t.route {
+                Route::Pair {
+                    ribbon: Some(r), ..
+                } if r.min_percent > 0. => {}
+                Route::Signal { .. } => {}
+                _ => {
+                    return Err(
+                        "microstrip requires a signal or a pair with positive ribbon coverage"
+                            .into(),
+                    );
+                }
+            }
         }
         if let Some(timing) = &t.timing {
             if !matches!(t.route, Route::Bus { .. } | Route::Pair { .. }) {

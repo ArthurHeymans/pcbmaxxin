@@ -152,8 +152,21 @@ def main():
     # The straight-only fitter reaches 46.67% on this matched bend.
     corner = {**ethernet, 'nets': ['/CM5/ETH_PI.TRD0_P', '/CM5/ETH_PI.TRD0_N'],
               'ribbon': {'tolerance_mm': 0.001, 'min_percent': 48}}
-    metrics = run('CM5_MINIMA_3', 'corner', {'remaining': 'keep', 'tasks': [{'route': corner}]})['tasks'][0]
+    reference = {'net': 'GND', 'min_percent': 95, 'anchored': True, 'max_return_via_mm': 1,
+                 'max_unbacked_segment_mm': 0.5}
+    impedance = {'target_ohm': 100, 'tolerance_percent': 5}
+    task = {'route': corner, 'reference': reference, 'microstrip': impedance}
+    metrics = run('CM5_MINIMA_3', 'corner', {'remaining': 'keep', 'tasks': [task]})['tasks'][0]
     require(metrics['coupled_percent'] >= 48 and metrics['skew_mm'] <= 0.2, 'CM5 coupled bend')
+    require(metrics['anchored_islands'] < metrics['reference_islands']
+            and all(len(v) == 1 and v[0] <= 1 for v in metrics['return_via_mm']), 'CM5 via returns')
+    models = metrics['nominal_microstrip']
+    require(set(models) == {'F.Cu', 'B.Cu'} and all(95 <= m['estimate']['ohm'] <= 105
+            for m in models.values()), 'CM5 differential impedance')
+    run('CM5_MINIMA_3', 'reject-impedance', {'remaining': 'keep', 'tasks': [
+        {**task, 'microstrip': {**impedance, 'target_ohm': 75}}]}, 'ohm outside')
+    run('CM5_MINIMA_3', 'reject-return', {'remaining': 'keep', 'tasks': [
+        {**task, 'reference': {**reference, 'max_return_via_mm': 0.6}}]}, 'no GND via')
     if args.boards:
         result = run('usb_gbe', 'retry', {'remaining': 'route', 'tasks': [], 'shift_mm': 0.3})
         require({m['ref'] for m in result['moved']} == {'R2', 'R3', 'R11'}, 'unexpected movement')
