@@ -72,9 +72,11 @@ pub fn export_specctra_dsn(
         }
     }
 
-    let via_d = to_um(knobs.route.via_diameter_mm);
-    let tw = to_um(knobs.route.trace_width_mm);
-    let clr = to_um(knobs.route.clearance_mm);
+    // A project minimum such as 8 mil (203.2 um) must not round down.
+    let rule_um = |mm: f64| (mm * 1000.).ceil() as i64;
+    let via_d = rule_um(knobs.route.via_diameter_mm);
+    let tw = rule_um(knobs.route.trace_width_mm);
+    let clr = rule_um(knobs.route.clearance_mm);
     out.push_str(&format!("    (via \"Via_{via_d}\")\n"));
     out.push_str(&format!(
         "    (rule\n      (width {tw})\n      (clearance {clr})\n    )\n  )\n"

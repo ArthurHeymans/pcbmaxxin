@@ -249,6 +249,62 @@ fn load_knobs(path: Option<&PathBuf>) -> Result<Knobs, Box<dyn std::error::Error
     }
 }
 
+// The grid, fanout and Specctra backends have one geometry for all nets.
+// Keep the default class's nominal dimensions but reserve the largest gap.
+fn single_class_knobs(
+    path: &std::path::Path,
+    explicit: Option<&PathBuf>,
+) -> Result<Knobs, Box<dyn std::error::Error>> {
+    let mut knobs = load_knobs(explicit)?;
+    let project = path.with_extension("kicad_pro");
+    if !project.try_exists()? {
+        return Ok(knobs);
+    }
+    let json: serde_json::Value = serde_json::from_slice(&std::fs::read(project)?)?;
+    let classes = json["net_settings"]["classes"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let rules = &json["board"]["design_settings"]["rules"];
+    let min = |key: &str| rules[key].as_f64().unwrap_or_default();
+    let route = &mut knobs.route;
+    if explicit.is_none()
+        && let Some(class) = classes.iter().find(|c| c["name"] == "Default")
+    {
+        let preferred =
+            |key: &str, fallback| class[key].as_f64().filter(|v| *v > 0.).unwrap_or(fallback);
+        route.trace_width_mm = preferred("track_width", route.trace_width_mm);
+        route.via_drill_mm = preferred("via_drill", route.via_drill_mm);
+        route.via_diameter_mm = preferred("via_diameter", route.via_diameter_mm);
+        route.clearance_mm = preferred("clearance", route.clearance_mm);
+    }
+    let width = min("min_track_width").max(min("min_connection"));
+    let gap = classes
+        .iter()
+        .filter_map(|c| c["clearance"].as_f64())
+        .fold(min("min_clearance"), f64::max);
+    let drill = route.via_drill_mm.max(min("min_through_hole_diameter"));
+    let diameter = min("min_via_diameter").max(drill + 2. * min("min_via_annular_width"));
+    if explicit.is_some()
+        && (route.trace_width_mm < width
+            || route.clearance_mm < gap
+            || route.via_drill_mm < drill
+            || route.via_diameter_mm + 1e-8 < diameter)
+    {
+        return Err(
+            "explicit routing dimensions violate project limits or net class clearance".into(),
+        );
+    }
+    route.trace_width_mm = route.trace_width_mm.max(width);
+    route.clearance_mm = route.clearance_mm.max(gap);
+    route.via_drill_mm = drill;
+    route.via_diameter_mm = route.via_diameter_mm.max(diameter);
+    if route.via_diameter_mm <= drill {
+        return Err("through via requires a positive annular ring".into());
+    }
+    Ok(knobs)
+}
+
 fn stage_rules(input: &std::path::Path, output: &std::path::Path) -> std::io::Result<()> {
     // KiCad resolves rules by board stem. Validate both files before copying
     // either: an extra destination rule is a conflict even for standalone inputs.
@@ -295,6 +351,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
             if let Some(out_k) = init_knobs {
                 let mut starter = Knobs::starter_from_board(&board);
+                starter.route = single_class_knobs(&board_path, None)?.route;
                 let sch_path = sch.or_else(|| {
                     let sibling = board_path.with_extension("kicad_sch");
                     sibling.exists().then_some(sibling)
@@ -441,7 +498,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             render,
         } => {
             let mut board = Board::load(&board_path)?;
-            let mut knobs = load_knobs(knobs_path.as_ref())?;
+            let mut knobs = single_class_knobs(&board_path, knobs_path.as_ref())?;
             if let Some(p) = pitch {
                 knobs.route.grid_pitch_mm = p;
             }
@@ -556,7 +613,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             render,
         } => {
             let mut board = Board::load(&board_path)?;
-            let knobs = load_knobs(knobs_path.as_ref())?;
+            let knobs = single_class_knobs(&board_path, knobs_path.as_ref())?;
             if strip {
                 board.strip_routes();
             }
@@ -599,8 +656,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         } => {
             let t0 = std::time::Instant::now();
             let mut board = Board::load(&board_path)?;
-            let mut knobs = load_knobs(knobs_path.as_ref())?;
-            if knobs_path.is_none() {
+            let mut knobs = single_class_knobs(&board_path, knobs_path.as_ref())?;
+            if knobs_path.is_none() && !board_path.with_extension("kicad_pro").try_exists()? {
                 knobs.infer_from_board(&board, &board_path);
             }
             board.strip_routes();
@@ -838,6 +895,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     .unwrap_or("board");
                 let orig = Board::load(board_path)?;
                 let mut knobs = Knobs::starter_from_board(&orig);
+                knobs.route = single_class_knobs(board_path, None)?.route;
                 if let Some(p) = pitch {
                     knobs.route.grid_pitch_mm = p;
                 }
