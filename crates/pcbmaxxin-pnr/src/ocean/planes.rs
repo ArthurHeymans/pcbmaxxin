@@ -53,11 +53,10 @@ pub(super) struct CheckedPlanes {
     pub fills: Vec<(String, pcbmaxxin_core::board::Pour)>,
 }
 
-pub(super) fn repair_checked(
-    board: &mut Board,
+fn staged(
+    board: &Board,
     rules_path: &Path,
-    knobs: &Knobs,
-) -> Result<CheckedPlanes, Box<dyn std::error::Error>> {
+) -> Result<(Scratch, PathBuf), Box<dyn std::error::Error>> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let path = std::env::temp_dir().join(format!(
@@ -75,6 +74,28 @@ pub(super) fn repair_checked(
         }
     }
     board.save(&copy)?;
+    Ok((scratch, copy))
+}
+
+// A local edit must not trigger new repairs elsewhere on the board.
+pub(super) fn verify_local(
+    board: &Board,
+    rules_path: &Path,
+) -> Result<CheckedPlanes, Box<dyn std::error::Error>> {
+    let (_scratch, copy) = staged(board, rules_path)?;
+    let checked = refill_copy(&copy, board)?;
+    Ok(CheckedPlanes {
+        checked,
+        fills: Board::load(&copy)?.saved_fills(),
+    })
+}
+
+pub(super) fn repair_checked(
+    board: &mut Board,
+    rules_path: &Path,
+    knobs: &Knobs,
+) -> Result<CheckedPlanes, Box<dyn std::error::Error>> {
+    let (_scratch, copy) = staged(board, rules_path)?;
     let mut before = refill_copy(&copy, board)?;
     // Keep reports and filled polygons from the same accepted candidate.
     // A rejected trial may have overwritten the on-disk scratch document.

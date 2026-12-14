@@ -4,6 +4,7 @@
 mod escape;
 mod grid;
 pub(super) mod islands;
+mod local;
 pub mod plan;
 mod search;
 use super::{Board, Circuit, Knobs, OceanSummary, Pin2Pin, TrackSegment, Via};
@@ -801,6 +802,7 @@ impl PairScore {
     }
 }
 
+#[derive(Clone)]
 struct Net {
     id: u32,
     tasks: Vec<Job>,
@@ -1912,7 +1914,7 @@ pub fn route_automatic(
                     history: initial.grid.cells.iter().map(|c| c.history).collect(),
                 };
                 let mut trial = board.clone();
-                if let Some(summary) = solve(
+                if let Some((summary, _)) = solve(
                     &mut trial,
                     rules,
                     RESTART,
@@ -1938,10 +1940,10 @@ pub fn route_automatic(
     };
     let mut routing_ms = start.elapsed().as_secs_f64() * 1000. - verification_ms;
     let mut feedback = PlaneFeedback::default();
-    let mut best: Option<(Board, OceanSummary, crate::drc::Checked)> = None;
+    let mut best: Option<local::Candidate> = None;
     for pass in 0..3 {
         let mut trial = board.clone();
-        let Some(summary) = solve(&mut trial, rules, rounds, &feedback, Some(&seed)) else {
+        let Some((summary, nets)) = solve(&mut trial, rules, rounds, &feedback, Some(&seed)) else {
             break;
         };
         routing_ms += summary.total_ms;
@@ -1953,7 +1955,7 @@ pub fn route_automatic(
         );
         if best
             .as_ref()
-            .is_some_and(|(_, _, last)| !state.checked.improves(last))
+            .is_some_and(|last| !state.checked.improves(&last.state.checked))
         {
             eprintln!("[cycle] rejected non-improving refill");
             break;
@@ -1974,13 +1976,20 @@ pub fn route_automatic(
                 feedback.locate_fills(&trial, rules, &state.fills);
             }
         }
-        best = Some((trial, summary, state.checked));
+        best = Some(local::Candidate {
+            board: trial,
+            summary,
+            state,
+            nets,
+        });
         if !retry || !feedback.pending(board) {
             break;
         }
     }
-    let (output, summary, _) = best.ok_or("no legal routing candidate")?;
-    Ok(publish(board, output, summary, routing_ms))
+    drop(seed);
+    let mut best = best.ok_or("no legal routing candidate")?;
+    best.repair(rules, project, rounds, &mut routing_ms)?;
+    Ok(publish(board, best.board, best.summary, routing_ms))
 }
 
 pub fn route(board: &mut Board, rules: &Rules, rounds: usize) -> Option<OceanSummary> {
@@ -1993,7 +2002,7 @@ pub fn route_with_feedback(
     rounds: usize,
     feedback: &PlaneFeedback,
 ) -> Option<OceanSummary> {
-    solve(board, rules, rounds, feedback, None)
+    solve(board, rules, rounds, feedback, None).map(|(summary, _)| summary)
 }
 
 fn solve(
@@ -2002,7 +2011,7 @@ fn solve(
     rounds: usize,
     feedback: &PlaneFeedback,
     seed: Option<&Seed>,
-) -> Option<OceanSummary> {
+) -> Option<(OceanSummary, Vec<Net>)> {
     let start = Instant::now();
     let mut solver = Solver::new(board, rules)?;
     let mut nets = requests(&solver.grid, board, rules);
@@ -2019,12 +2028,28 @@ fn solve(
     {
         return None;
     }
+    // A later window rebuilds demand from the paths. Do not retain the
+    // board-wide clearance stencils across KiCad verification.
+    for net in &mut nets {
+        net.route.halos.clear();
+    }
+    let summary = emit_routes(board, &solver.grid, rules, &nets, start);
+    Some((summary, nets))
+}
+
+fn emit_routes(
+    board: &mut Board,
+    grid: &Grid,
+    rules: &Rules,
+    nets: &[Net],
+    start: Instant,
+) -> OceanSummary {
     let mut tracks = vec![];
     let mut vias = vec![];
     let mut total = 0;
     let mut goals = Vec::new();
     let mut power_vias = 0;
-    for net in &nets {
+    for net in nets {
         total += net.tasks.len();
         let mut edges = Edges::new(&net.route.paths);
         if net.tasks.len() != net.route.paths.len() {
@@ -2039,14 +2064,7 @@ fn solve(
             if matches!(net.tasks[0].goal, Goal::Plane) {
                 power_vias += path.drills.len();
             }
-            path.emit(
-                net.id,
-                &solver.grid,
-                rules,
-                &mut tracks,
-                &mut vias,
-                &mut edges,
-            );
+            path.emit(net.id, grid, rules, &mut tracks, &mut vias, &mut edges);
         }
         for (i, job) in net.tasks.iter().enumerate() {
             let (dst_xy, dst_layers) = match job.goal {
@@ -2063,15 +2081,8 @@ fn solve(
                     };
                     // A planned anchor must actually have a via. Query the
                     // opposite face so a same-side track alone cannot pass.
-                    let last = 1 << (solver.grid.layers.len() - 1);
-                    (
-                        solver.grid.xy(*end),
-                        if *end / solver.grid.area == 0 {
-                            last
-                        } else {
-                            1
-                        },
-                    )
+                    let last = 1 << (grid.layers.len() - 1);
+                    (grid.xy(*end), if *end / grid.area == 0 { last } else { 1 })
                 }
             };
             goals.push(Pin2Pin {
@@ -2085,21 +2096,14 @@ fn solve(
             });
         }
     }
-    let circuit = Circuit::new(
-        board,
-        &solver.grid.layers,
-        &goals,
-        &Default::default(),
-        &[],
-        &[],
-    );
+    let circuit = Circuit::new(board, &grid.layers, &goals, &Default::default(), &[], &[]);
     let routed = goals.len() - circuit.measure(&tracks, &vias).failed;
     let total_segments = tracks.len();
     let signal_vias = vias.len() - power_vias;
     board.strip_routes();
     board.append_routes(tracks, vias);
     let total_ms = start.elapsed().as_secs_f64() * 1000.;
-    Some(OceanSummary {
+    OceanSummary {
         universes: 1,
         best_universe: 0,
         coarse_pitch_mm: rules.pitch,
@@ -2113,5 +2117,5 @@ fn solve(
         stage2_ms: total_ms,
         gpu_shove_ms: 0.,
         total_ms,
-    })
+    }
 }

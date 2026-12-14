@@ -159,7 +159,16 @@ python3 benchmarks/check.py --rounds 400 --auto-feedback ulx3s
 
 When the budget exceeds 160 rounds, automatic feedback can check a nearly complete topology before restarting. If every task has a path and just two nets still compete, it tries legalization and a KiCad refill with plane repair. Zero opens ends the search. Otherwise the router resumes the original negotiation without importing the trial's copper. The extra check costs time but avoids losing a complete board to a lower internal conflict score.
 
-This mode keeps the selected topology and its congestion history in memory. It runs up to two additional negotiations based on KiCad's remaining plane opens. Each candidate gets a separate refill and repair. If a candidate does not improve the prior verified result, Ocean keeps the earlier board. `ocean.seconds` includes these internal checks and repairs, but not the final independent benchmark DRC. In `ocean.summary.json`, `summary.stage2_ms` counts time spent routing across all attempts. Do not combine `--auto-feedback` with `--repair-planes` or external reports.
+This mode keeps the selected topology and its congestion history in memory. It runs up to two additional negotiations based on KiCad's remaining plane opens. Each candidate gets a separate refill and repair. If a candidate does not improve the prior verified result, Ocean keeps the earlier board. If a pin branch is still missing on a net that KiCad reports open, Ocean can reroute sections of nearby tracks. On a split pour, the last accepted refill identifies separate components. Bridge endpoints come from pads, tracks or vias, not the fill boundary. Copper outside the rectangle stays fixed. Each accepted edit must reduce opens without increasing the count on another net or adding a violation. This step skips multi-class clearance grids and spans over 16 mm on either axis. It tries margins of 1.5, 3 and 5 mm, with at most 32 windows, 80 rounds per window and six additional KiCad checks across the board. The local pass does not enforce pair geometry. Inspect pair metrics separately.
+
+To exercise the split-pour case on the pinned Olimex input, use a fresh output directory and require a successful independent check:
+
+```sh
+python3 benchmarks/check.py --boards "$EXTERNAL" --upgrade-copy --rounds 400 \
+  --auto-feedback --output /tmp/s3-local ESP32-S3-DevKit-LiPo_Rev_B
+```
+
+`ocean.seconds` includes these internal checks and repairs, but not the final independent benchmark DRC. In `ocean.summary.json`, `summary.stage2_ms` counts time spent routing across all attempts. Do not combine `--auto-feedback` with `--repair-planes` or external reports.
 
 To keep a separate project and DRC report for each attempt, run the slower process-per-pass version instead:
 
