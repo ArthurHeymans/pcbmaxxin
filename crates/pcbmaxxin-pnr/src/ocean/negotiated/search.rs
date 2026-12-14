@@ -15,6 +15,22 @@ const DIRS: [(isize, isize, u32); 8] = [
     (-1, -1, 14),
 ];
 
+// Reject dominated steps before checking obstacles, clearance and demand.
+// Bend and routing penalties are nonnegative, so the bare step is a lower
+// bound. Keep DIRS order for equal-cost paths and leave edges to the bounds
+// checks in the ordinary expansion loop.
+#[inline]
+fn promising(cost: &[u32], id: usize, nx: usize, base: u32) -> u8 {
+    let rows = &cost[id - nx - 1..=id + nx + 1];
+    let mut mask = 0;
+    for (i, (dx, dy, step)) in DIRS.into_iter().enumerate() {
+        let col = (dx + 1) as usize;
+        let row = (dy + 1) as usize;
+        mask |= u8::from(rows[row * nx + col] > base + step) << i;
+    }
+    mask
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum Mode<'a> {
     Negotiate(u32),
@@ -324,7 +340,14 @@ impl Search {
                 }
             }
             let layer_cost = g + grid.plane_cost[layer];
-            for (dx, dy, step) in DIRS {
+            let mut candidates = if x > 0 && x + 1 < nx && y > 0 && y + 1 < grid.ny {
+                promising(&self.cost, id, nx, layer_cost)
+            } else {
+                u8::MAX
+            };
+            while candidates != 0 {
+                let (dx, dy, step) = DIRS[candidates.trailing_zeros() as usize];
+                candidates &= candidates - 1;
                 let (u, v) = ((x as isize + dx) as usize, (y as isize + dy) as usize);
                 if u >= nx || v >= grid.ny {
                     continue;
