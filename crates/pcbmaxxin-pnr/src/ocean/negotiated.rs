@@ -249,7 +249,10 @@ impl Rules {
             || diameter < min_dia
             || diameter + 1e-8 < drill + 2. * min_ring
         {
-            return Err("invalid routing dimensions or dimensions below fabrication limits".into());
+            return Err(format!(
+                "invalid routing dimensions or dimensions below fabrication limits: requested width {width}, via {diameter}/{drill} mm; minimum width {}, via {min_dia}, drill {min_drill}, annular ring {min_ring} mm",
+                min("min_track_width", 0.)
+            ).into());
         }
         // The maximum is also the fallback for unsupported class selectors.
         let clearance = json["net_settings"]["classes"]

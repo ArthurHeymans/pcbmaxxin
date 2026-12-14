@@ -1,0 +1,138 @@
+"""Exercise the public JSONL routing loop, including rollback and verified export."""
+import argparse
+import json
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+
+from check import HERE, drc, stage
+from check_plan import require
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--binary', type=Path, default=HERE.parent/'target/release/pcbmaxxin')
+    p.add_argument('--demo-root', type=Path, required=True)
+    p.add_argument('--output', type=Path)
+    p.add_argument('--neo', type=Path, help='Optional 340/341 Neo6502 board with the A15 open')
+    args = p.parse_args()
+    root = args.output or Path(tempfile.mkdtemp(prefix='agent-'))
+    root.mkdir(exist_ok=True, parents=True)
+    print(root, flush=True)
+    demo, = args.demo_root.glob('*/ecc83-pp.kicad_pcb')
+    src = root/'original.kicad_pcb'
+    for ext in ('.kicad_pcb', '.kicad_pro'):
+        stage(demo.stem+ext, demo.with_suffix(ext), src.with_suffix(ext))
+    out = root/'output.kicad_pcb'
+    net = 'Net-(P4-P1)'
+    task = {'route': {'kind': 'signal', 'net': net}, 'width_mm': 0.3,
+            'prefer_layers': ['B.Cu'], 'via_cost': 400, 'max_vias': 0}
+
+    def cli(*cmd):
+        data = subprocess.check_output([args.binary, *cmd], text=True, timeout=180)
+        try:
+            return json.loads(data)
+        except ValueError as err:
+            raise RuntimeError(f'invalid JSON from {cmd}') from err
+
+    def apply(*tasks):
+        return {'op': 'apply', 'plan': {'remaining': 'keep', 'tasks': tasks}}
+
+    def stream(commands, dest):
+        proc = subprocess.run([args.binary, 'preview', src, '--stream', '--commit-output', dest],
+                              input=''.join(json.dumps(c)+'\n' for c in commands), text=True,
+                              capture_output=True, check=True, timeout=180)
+        dest.with_suffix('.jsonl').write_text(proc.stdout)
+        try:
+            replies = [json.loads(s) for s in proc.stdout.splitlines()]
+        except ValueError as err:
+            raise RuntimeError('invalid JSONL response') from err
+        require(len(replies) == len(commands), 'lost request')
+        return replies
+
+    second = {'route': {'kind': 'power', 'net': 'GND'}, 'width_mm': 0.4}
+    commands = [{'op': 'score'}, apply(task), {'op': 'diff'},
+                apply({**task, 'via_cost': 0}), {'op': 'diff'},
+                apply(second, {**task, 'priority': 10, 'corridor_mm': [0, 0, 500, 500]}),
+                {'op': 'rollback'}, {'op': 'diff'}, {'op': 'verify', 'revision': 1},
+                {'op': 'verify', 'revision': 3}, {'op': 'commit', 'revision': 3},
+                {'op': 'commit', 'revision': 3}]
+    r = stream(commands, out)
+    require(all(x['ok'] == ('error' not in x) for x in r), 'ambiguous stream status')
+    require(r[0]['total'] == cli('score', src)['total'], 'initial score differs')
+    require(cli('score', src, '--drc')['drc_checked'], 'missing score refill')
+    require(r[1]['revision'] == 1 and not r[1]['verified'], 'apply is speculative')
+    require('error' in r[3] and r[2] == r[4], 'failed request changed state')
+    require(r[5].get('tasks', [{}])[0].get('nets') == [net], f'priority: {r[5]}')
+    require(r[6].get('rolled_back') and r[7]['revision'] == 3 and
+            r[7]['changed_nets'] == r[2]['changed_nets'], 'rollback lost prior candidate')
+    require('error' in r[8] and r[9]['verified'] and r[10]['verified'] and 'error' in r[11],
+            f'verify or overwrite guard failed: {r[8:]}')
+    diff = cli('diff', src, out, '--drc')
+    require(not list(root.glob('*.kicad_prl')), 'analysis dirtied the input directory')
+    require(list(diff['changed_nets']) == [net] and diff['delta']['bends'] < 0 and
+            diff['delta']['vias'] == 0 and not diff['drc']['new_blocking'], 'quality regression')
+    checked, _ = drc(out, drc(src)[1])
+    require(not checked['new_errors'] and not checked['unconnected'], 'independent DRC failed')
+    require(out.with_suffix('.kicad_pro').read_bytes() == src.with_suffix('.kicad_pro').read_bytes(),
+            'export did not preserve project rules')
+    # The input may change while a long-lived session is open. Do not write
+    # the stale board or even its project file on a failed commit.
+    stale = root/'stale.kicad_pcb'
+    with subprocess.Popen([args.binary, 'preview', src, '--stream', '--commit-output', stale],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as proc:
+        assert proc.stdin is not None and proc.stdout is not None
+        print(json.dumps(apply(task)), file=proc.stdin, flush=True)
+        applied = proc.stdout.readline()
+        original = src.read_bytes()
+        try:
+            src.write_bytes(original+b'\n')
+            rest, _ = proc.communicate('{"op":"commit","revision":1}\n', timeout=60)
+            require(json.loads(applied)['ok'] and 'board or rules changed' in json.loads(rest)['error'],
+                    'commit did not detect stale snapshot')
+        except ValueError as err:
+            raise RuntimeError('invalid stale-session reply') from err
+        finally:
+            src.write_bytes(original)
+    require(not stale.exists() and not stale.with_suffix('.kicad_pro').exists(), 'published stale files')
+    rejected = root/'rejected.kicad_pcb'
+    bad = stream([apply({**task, 'layers': ['F.Cu']}), {'op': 'commit', 'revision': 1}], rejected)
+    require('error' in bad[0] and 'error' in bad[1] and not rejected.exists(), 'published invalid plan')
+    group = {'route': {'kind': 'group', 'nets': [net, 'Net-(U1B-K)']}, 'width_mm': 0.25}
+    result = stream([apply(group)], root/'group.kicad_pcb')[0]
+    require(result.get('tasks', [{}])[0].get('nets') == group['route']['nets'], f'group: {result}')
+    # KiCad 10 writes quoted net names instead of numeric net IDs. A literal
+    # backslash must survive a plan export and a second independent parse.
+    escaped = root/'escaped.kicad_pcb'
+    shutil.copyfile(src, escaped)
+    shutil.copyfile(src.with_suffix('.kicad_pro'), escaped.with_suffix('.kicad_pro'))
+    subprocess.run(['kicad-cli', 'pcb', 'drc', '--refill-zones', '--save-board',
+                    '-o', escaped.with_suffix('.rpt'), escaped], check=True, timeout=180)
+    escaped.write_text(escaped.read_text().replace(net, r'P4\\P1'))
+    spec = root/'escape.json'
+    spec.write_text(json.dumps(apply({**task, 'route': {'kind': 'signal', 'net': r'P4\P1'}})['plan']))
+    solved = root/'solved.kicad_pcb'
+    cli('--json', 'plan', escaped, '--spec', spec, '-o', solved)
+    inventory = cli('score', solved)['nets']
+    require(r'P4\P1' in inventory and 'P4P1' not in inventory, 'copper lost literal backslash')
+    print('ECC83:', diff['delta'], 'preview seconds:', r[1]['preview_seconds'], flush=True)
+    if args.neo:
+        probe = cli('explain', args.neo, '--net', '/A15')
+        require(not probe['verified'] and any(not b.get('connected_by_tracks', True) for b in probe['branches']),
+                'no disconnected branch found')
+        require(any(b['net'] == '/A14' and b['examples_mm'] for b in probe['blockers']), 'missing blocker')
+        request = apply({'route': {'kind': 'signal', 'net': '/A15'}})
+        failed = subprocess.check_output([args.binary, 'preview', args.neo, '--stream', '--rounds', '8'],
+                                         input=json.dumps(request)+'\n', text=True, timeout=60)
+        try:
+            reply = json.loads(failed)
+        except ValueError as err:
+            raise RuntimeError('invalid failure response') from err
+        require(reply['blocked']['missing_branches'] and reply['suggested_request']['net'] == '/A15'
+                and reply['revision'] == 0 and reply['blocked']['probe']['blockers'], 'missing failure context')
+        print('Neo6502:', probe['blockers'][:2])
+
+
+if __name__ == '__main__':
+    main()

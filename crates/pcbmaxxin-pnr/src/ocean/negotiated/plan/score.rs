@@ -1,0 +1,128 @@
+//! Copper inventory, not an electrical pass/fail score. Compare by net name
+//! and geometry, independent of UUIDs, segment direction and net numbering.
+use pcbmaxxin_core::Board;
+use serde::Serialize;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+
+type Point = (i64, i64);
+fn nm(v: f64) -> i64 {
+    (v * 1e6).round() as i64
+}
+
+#[derive(Ord, PartialOrd, Eq, PartialEq)]
+enum Record {
+    Track(String, Point, Point, i64),
+    Via(Point, i64, i64, Option<String>, Vec<String>),
+}
+
+#[derive(Default, Serialize)]
+struct Copper {
+    track_mm: f64,
+    segments: usize,
+    vias: usize,
+    bends: usize,
+    #[serde(skip)]
+    records: BTreeMap<Record, usize>,
+}
+
+type Inventory = BTreeMap<String, Copper>;
+fn inventory(board: &Board) -> Inventory {
+    let mut nets = Inventory::new();
+    let mut joints = BTreeMap::<_, Vec<_>>::new();
+    let name = |id| board.net_name_by_id.get(&id).cloned().unwrap_or_default();
+    for s in &board.segments {
+        let c = nets.entry(name(s.net_id)).or_default();
+        c.track_mm += (s.x0 - s.x1).hypot(s.y0 - s.y1);
+        c.segments += 1;
+        let a = (nm(s.x0), nm(s.y0));
+        let b = (nm(s.x1), nm(s.y1));
+        for (u, v) in [(a, b), (b, a)] {
+            joints.entry((s.net_id, &s.layer, u)).or_default().push(v);
+        }
+        *c.records
+            .entry(Record::Track(
+                s.layer.clone(),
+                a.min(b),
+                a.max(b),
+                nm(s.width),
+            ))
+            .or_default() += 1;
+    }
+    for ((id, _, (x, y)), neighbors) in joints {
+        if let &[(a, b), (c, d)] = neighbors.as_slice()
+            && (a as i128 - x as i128) * (d as i128 - y as i128)
+                != (b as i128 - y as i128) * (c as i128 - x as i128)
+        {
+            nets.entry(name(id)).or_default().bends += 1;
+        }
+    }
+    // Board imports only vias with positions. Match that filter to retain
+    // the original kind and layer span omitted from the routing model.
+    let mut originals = board.doc.ast().vias.iter().filter(|v| v.at.is_some());
+    for v in &board.vias {
+        let meta = originals.next();
+        let kind = meta.and_then(|via| via.via_type.clone());
+        let layers = meta.map(|via| via.layers.clone()).unwrap_or_default();
+        let c = nets.entry(name(v.net_id)).or_default();
+        c.vias += 1;
+        *c.records
+            .entry(Record::Via(
+                (nm(v.x), nm(v.y)),
+                nm(v.size),
+                nm(v.drill),
+                kind,
+                layers,
+            ))
+            .or_default() += 1;
+    }
+    nets
+}
+
+fn total(nets: &Inventory) -> Copper {
+    let mut all = Copper::default();
+    for n in nets.values() {
+        all.track_mm += n.track_mm;
+        all.segments += n.segments;
+        all.vias += n.vias;
+        all.bends += n.bends;
+    }
+    all
+}
+
+pub fn score(board: &Board) -> Value {
+    let nets = inventory(board);
+    json!({"verified":false,"scope":"segments_and_vias","total":total(&nets),"nets":nets})
+}
+
+pub fn diff(before: &Board, after: &Board) -> Value {
+    let (a, b) = (inventory(before), inventory(after));
+    let (old, new) = (total(&a), total(&b));
+    let mut changed = BTreeMap::new();
+    let mut removed = 0;
+    let mut added = 0;
+    let empty = Copper::default();
+    for name in a.keys().chain(b.keys()).collect::<BTreeSet<_>>() {
+        let (x, y) = (a.get(name).unwrap_or(&empty), b.get(name).unwrap_or(&empty));
+        if x.records == y.records {
+            continue;
+        }
+        let common: usize = x
+            .records
+            .iter()
+            .map(|(r, n)| n.min(y.records.get(r).unwrap_or(&0)))
+            .sum();
+        let lost = x.segments + x.vias - common;
+        let gained = y.segments + y.vias - common;
+        removed += lost;
+        added += gained;
+        changed.insert(
+            name,
+            json!({"before":x,"after":y,"removed":lost,"added":gained}),
+        );
+    }
+    json!({"verified":false,"scope":"segments_and_vias","before":old,"after":new,
+        "delta":{"track_mm":new.track_mm-old.track_mm,"vias":new.vias as i64-old.vias as i64,
+        "bends":new.bends as i64-old.bends as i64,"segments":new.segments as i64-old.segments as i64},
+        "removed":removed,"added":added,"unchanged":old.segments+old.vias-removed,"changed_nets":changed})
+}

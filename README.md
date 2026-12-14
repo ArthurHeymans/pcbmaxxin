@@ -16,6 +16,39 @@ Experimental PCB placement and routing for KiCad (`.kicad_pcb`). The negotiated 
 - **`pcbmaxxin-pnr`**: CPU/GPU placement engine + deterministic overlap legalizer, RUDY congestion estimator, 3D grid PathFinder router, and `kicad-cli pcb drc` integration.
 - **`pcbmaxxin-cli`**: Command-line interface including `inspect`, `place`, `route`, `preview`, `plan`, `ocean`, `repair-planes`, `render` and `drc`.
 
+## Agent routing loop
+
+Start with a routed board. `score`, `diff` and `explain` write JSON without needing `--json`.
+
+```sh
+pcbmaxxin score board.kicad_pcb --drc
+pcbmaxxin explain board.kicad_pcb --net /A15 --layers F.Cu,B.Cu
+pcbmaxxin preview board.kicad_pcb --stream --commit-output candidate.kicad_pcb
+pcbmaxxin diff board.kicad_pcb candidate.kicad_pcb --drc
+```
+
+`score` reports straight track length, segment count, via count and bends per net. A bend is a non-collinear joint between exactly two track endpoints on one layer. `diff` reports changes from the first board to the second. It compares records by net name, layer, dimensions and nanometre coordinates, including via kind and layer span. Reversing a segment does not count as a change. Splitting it does. Neither command measures arcs or pours. `--drc` adds fresh KiCad checks in scratch projects, including per-net opens and added, removed and new blocking findings in `diff`. `drc_checked` records whether KiCad ran. `verified: true` is reserved for an accepted routing plan, not an inventory.
+
+`explain` reports whether each pin branch was already connected by explicit copper (`connected_by_tracks`, excluding pours and arcs, `null` for nets with unsupported via spans). It then removes the target net in memory and probes its terminal branches independently using inferred dimensions. `clear` means a path was found with retained copper fixed. `crosses_copper` means the search only succeeded when allowed to cross retained copper at a penalty. `blockers` ranks the nets encountered on that relaxed path, with example coordinates, branch indices and distinct conflicting grid cells per layer. `through_drill` denotes a proposed drill site, not a physical layer. `no_probe_path` can mean a static obstacle, layer restriction or exhausted search. These are diagnostic hints, not proof a net must move or that all branches route together. The probe does not replay a failed plan's custom constraints.
+
+### Stream operations
+
+Pass one JSON object per line. Each apply is a **complete plan against the original board**, not a patch to the last plan. Plain plans still work. For example, on KiCad's ECC83 demo:
+
+```jsonl
+{"op":"score"}
+{"op":"apply","plan":{"remaining":"keep","tasks":[{"route":{"kind":"signal","net":"Net-(P4-P1)"},"prefer_layers":["B.Cu"],"via_cost":400,"width_mm":0.3}]}}
+{"op":"diff"}
+{"op":"verify","revision":1}
+{"op":"commit","revision":1}
+```
+
+Every stream response has `ok`, `verified` and `revision`. A failed request includes `error` and leaves the revision unchanged. Incomplete negotiation also returns `blocked` with the net, missing branch indices, conflict count and dimensions. `blocked.probe` diagnoses up to four missing branches using the failed task's dimensions, access points and provisional neighboring paths. It is `null` when all paths exist but conflict. Probes search branches independently: they do not enforce pair coupling, guide seeds or post-route constraints such as `max_vias`.
+
+`suggested_request` is a different comparison: it inspects the last accepted state with inferred rules, not the rejected copper. `score` and `explain` inspect the current candidate. `diff` compares it with the original.
+
+`{"op":"rollback"}` restores the preceding successful preview, or the original if there is no earlier preview in memory. Only one previous preview is retained. Rollback advances the revision. `verify` and `commit` require the current revision and recheck the exact preview against KiCad and plan constraints, without rerouting or moving parts. A failed verification leaves the candidate available for inspection or rollback. Only `commit` can write a board, and only to a new path authorized with `--commit-output` at startup. No output file path is accepted from the stream. Restart the stream after editing the board or project files. A commit holds an exclusive `.pmx-commit.lock` file beside its destination; if a process crashes, remove that file only after confirming no writer is active.
+
 ## Verified routing plans
 
 Use `plan` to reroute named nets without discarding the rest of the board. This opt-in solver needs `kicad-cli` and a **new output filename**. It compares refilled input and output in a scratch project. It refuses to publish a candidate with any opens, new errors, new dangling tracks or vias, or an unmet plan constraint. An existing board error can remain. Review the JSON report and the board before manufacturing.
@@ -44,12 +77,17 @@ cargo build --release
 
 `remaining` is required. `keep` preserves unselected track, arc and via records. `route` strips the original routing and negotiates unlisted nets after the named tasks. Tasks run in order, and each accepted group is fixed copper for the next. Use exact net names, once per plan. Selected locked copper and boards with teardrop zones are rejected. Keep the original project for editing: this exports the board and rule files, not a complete schematic project. Refill zones after opening the result.
 
+To let neighboring nets move together, use a task such as `{"route":{"kind":"group","nets":["/A15","/A14","/A13"]}}`. This releases each entire named net, not just its obstructing span. Use the exact net names reported by `score`. With older exports containing unescaped backslashes in net names, re-save a copy in KiCad first.
+
+Optional **task preferences** steer search without relaxing any hard limits. Higher integer `priority` goes first (default 0, stable ties); task results and cache prefixes use that order. `prefer_layers` adds five cost units per planar step on other layers. `via_cost` sets the search price of a layer change (1 to 10000; a straight step costs 10). `corridor_mm: [left, top, right, bottom]` seeds a five-unit congestion penalty outside the rectangle for direct, non-pair negotiation. Preferences are not guarantees. Use `layers` and `max_vias` for hard constraints. In `keep` mode, include all nets allowed to change in the plan; all other copper remains fixed.
+
 Each task has one `route` object:
 
 | Kind | Required fields besides `kind` | Behavior |
 |---|---|---|
 | `signal` | `net` | Route the pin tree for one signal. |
 | `power` | `net` | Route a tree or connect terminals to an inner pour. No current or temperature model. |
+| `group` | `nets` | Negotiate two or more signals together, including multi-terminal trees. No length matching. |
 | `bus` | `nets`, `max_skew_mm` | Negotiate at least two two-terminal nets; try adding length to short members. |
 | `pair` | `nets`, `gap_mm`, `max_skew_mm` | Search two tips together on the common trunk with simultaneous layer changes. Route branches separately. `gap_mm` is a target, **not** a constant-spacing guarantee. |
 
@@ -69,7 +107,7 @@ See [the plan regression checks](benchmarks/README.md#verified-plans) for pinned
 ./target/release/pcbmaxxin preview board.kicad_pcb --stream < plans.jsonl
 ```
 
-`preview` never exports a board. It reports `verified: false` even when the local checks pass. It checks explicit named groups against a geometric copper model, not the complete KiCad rule set. It does not refill pours, verify reference coverage, repair planes or move parts. The unlisted remainder uses the normal grid checks. Preview can accept a layout that fails KiCad or differs from a later verified retry. Use `plan` for the final board.
+A plain preview or `apply` never exports a board. It reports `verified: false` even when the local checks pass. It checks explicit named groups against a geometric copper model, not the complete KiCad rule set. It does not refill pours, verify reference coverage, repair planes or move parts. The unlisted remainder uses the normal grid checks. Preview can accept a layout that fails KiCad or differs from a later verified retry. Use `plan` for the final board.
 
 A stream keeps the initial board snapshot. Restart after changing input files. Changed project or custom rule files invalidate the session. A rejected request leaves the previous successful preview intact. `reused_groups` counts unchanged leading tasks with the same initial obstacles and guide. Changing which nets are retained invalidates the whole prefix in `keep` mode. In `route` mode the unlisted remainder is always solved again. No cached preview is used by `plan`.
 

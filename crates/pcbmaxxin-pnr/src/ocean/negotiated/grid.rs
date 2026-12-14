@@ -682,6 +682,39 @@ impl Grid {
     /// wire crossing between samples, allow for half a diagonal step along
     /// the moving segment. Through drills see obstacles on every layer.
     pub(super) fn freeze(&mut self, board: &Board, rules: &Rules, allowed: &[String]) {
+        self.restrict_layers(allowed);
+        self.freeze_copper(rules, &board.segments, &board.vias, |_| 0);
+        for grid in &mut self.wider {
+            grid.freeze(board, rules, allowed);
+        }
+    }
+
+    // A straight grid step costs 10. Bias rather than block nonpreferred
+    // layers and seed congestion history outside the requested rectangle.
+    pub(super) fn prefer(&mut self, preferred: &[String], corridor: Option<[f64; 4]>) {
+        if !preferred.is_empty() {
+            for (layer, cost) in self.layers.iter().zip(&mut self.plane_cost) {
+                if !preferred.contains(layer) {
+                    *cost += 5;
+                }
+            }
+        }
+        if let Some([left, top, right, bottom]) = corridor {
+            for xy in 0..self.area {
+                let (x, y) = self.xy(xy);
+                if x < left || x > right || y < top || y > bottom {
+                    for l in 0..self.layers.len() {
+                        self.cells[l * self.area + xy].history = 5;
+                    }
+                }
+            }
+        }
+        for grid in &mut self.wider {
+            grid.prefer(preferred, corridor);
+        }
+    }
+
+    fn restrict_layers(&mut self, allowed: &[String]) {
         for (i, layer) in self.layers.iter().enumerate() {
             if !allowed.is_empty() && !allowed.contains(layer) {
                 for c in &mut self.cells[i * self.area..(i + 1) * self.area] {
@@ -689,9 +722,19 @@ impl Grid {
                 }
             }
         }
-        self.freeze_copper(rules, &board.segments, &board.vias, |_| 0);
+    }
+
+    // A diagnostic search may pay to cross retained copper. Static obstacles
+    // and layer constraints stay hard. Never use this grid to emit a route.
+    pub(super) fn probe_copper(&mut self, board: &Board, rules: &Rules, allowed: &[String]) {
+        self.restrict_layers(allowed);
+        let mut cells = std::mem::take(&mut self.cells);
+        self.copper_cells(rules, &board.segments, &board.vias, |id, _| {
+            cells[id].demand = 1
+        });
+        self.cells = cells;
         for grid in &mut self.wider {
-            grid.freeze(board, rules, allowed);
+            grid.probe_copper(board, rules, allowed);
         }
     }
 
@@ -712,6 +755,19 @@ impl Grid {
         owner: fn(u32) -> u32,
     ) {
         let mut cells = std::mem::take(&mut self.cells);
+        self.copper_cells(rules, tracks, vias, |id, net| {
+            cells[id].block(if id >= self.holes { 0 } else { owner(net) });
+        });
+        self.cells = cells;
+    }
+
+    pub(super) fn copper_cells(
+        &self,
+        rules: &Rules,
+        tracks: &[super::TrackSegment],
+        vias: &[super::Via],
+        mut mark: impl FnMut(usize, u32),
+    ) {
         let swept = |radius: f64| radius.hypot(self.pitch * std::f64::consts::FRAC_1_SQRT_2);
         let via =
             (rules.diameter * 0.5 + rules.clearance).max(rules.drill * 0.5 + rules.hole_clearance);
@@ -728,10 +784,10 @@ impl Grid {
                     if d < wire
                         && let Some(l) = layer
                     {
-                        cells[l * self.area + i].block(owner(s.net_id));
+                        mark(l * self.area + i, s.net_id);
                     }
                     if d < hole {
-                        cells[self.holes + i].block(0);
+                        mark(self.holes + i, s.net_id);
                     }
                 },
             );
@@ -747,15 +803,14 @@ impl Grid {
                 let d = (x - v.x).hypot(y - v.y);
                 if d < wire {
                     for l in 0..self.layers.len() {
-                        cells[l * self.area + i].block(owner(v.net_id));
+                        mark(l * self.area + i, v.net_id);
                     }
                 }
                 if d < hole {
-                    cells[self.holes + i].block(0);
+                    mark(self.holes + i, v.net_id);
                 }
             });
         }
-        self.cells = cells;
     }
 
     /// Check a continuous edit against the same static stencil as the maze.
