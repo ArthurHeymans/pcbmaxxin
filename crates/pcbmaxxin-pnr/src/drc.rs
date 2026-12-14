@@ -171,10 +171,11 @@ impl Checked {
                     .get(net)
                     .is_some_and(|prior| pairs.len() <= prior.len())
             })
-            && self
-                .violations
-                .iter()
-                .all(|(item, n)| before.violations.get(item).is_some_and(|prior| n <= prior))
+            && self.no_new_findings(before)
+    }
+
+    pub(crate) fn no_new_findings(&self, before: &Self) -> bool {
+        self.violations.iter().all(|(item, n)| before.violations.get(item).is_some_and(|prior| n <= prior))
     }
 }
 

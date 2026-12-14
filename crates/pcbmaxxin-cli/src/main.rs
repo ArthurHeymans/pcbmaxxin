@@ -395,6 +395,7 @@ fn staged_file(path: &std::path::Path) -> std::io::Result<tempfile::NamedTempFil
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
     Apply { plan: serde_json::Value },
+    Repair(pcbmaxxin_pnr::ocean::negotiated::plan::Repair),
     Score,
     Diff,
     Explain { net: String, #[serde(default)] layers: Vec<String> },
@@ -415,6 +416,7 @@ fn request(
     }
     let mut report = match serde_json::from_str(line)? {
         Request::Apply { plan } => session.preview(&plan.to_string())?,
+        Request::Repair(request) => session.repair(request)?,
         Request::Score => session.score()?,
         Request::Diff => session.diff()?,
         Request::Explain { net, layers } => session.explain(&net, &layers)?,
@@ -1039,6 +1041,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     let mut report = request(&mut session, &board, commit_output.as_deref(), &line?).unwrap_or_else(|e| {
                         let error = e.to_string();
                         let mut report = serde_json::json!({"verified": false, "error": error, "revision":session.revision()});
+                        if let Some(failure) = e.downcast_ref::<pcbmaxxin_pnr::ocean::negotiated::plan::RepairFailure>() {
+                            report["repair"] = serde_json::json!(failure);
+                        }
                         if let Some(blocked) = e.downcast_ref::<pcbmaxxin_pnr::ocean::negotiated::plan::Blocked>() {
                             report["blocked"] = serde_json::json!(blocked);
                             report["suggested_request"] = serde_json::json!({"op":"explain","net":blocked.net,"layers":blocked.layers});

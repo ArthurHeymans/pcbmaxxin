@@ -134,6 +134,7 @@ fn pin_pressure(grid: &Grid, net: u32, pin: Pin) -> u32 {
 }
 
 pub(super) struct Search {
+    pub(super) deadline: Option<std::time::Instant>,
     cost: Vec<u32>,
     parent: Vec<u32>,
     touched: Vec<u32>,
@@ -154,6 +155,7 @@ pub(super) struct Search {
 impl Search {
     pub fn new(grid: &Grid) -> Self {
         Self {
+            deadline: None,
             cost: vec![u32::MAX; grid.holes],
             parent: vec![u32::MAX; grid.holes],
             touched: vec![],
@@ -265,6 +267,13 @@ impl Search {
             }
             if self.cost[id] != g {
                 continue;
+            }
+            if expanded % 1024 == 0
+                && self
+                    .deadline
+                    .is_some_and(|end| std::time::Instant::now() >= end)
+            {
+                return None;
             }
             expanded += 1;
             if expanded > rules.expansions {

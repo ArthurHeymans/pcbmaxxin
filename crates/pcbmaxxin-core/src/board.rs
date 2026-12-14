@@ -758,6 +758,81 @@ impl Board {
         fills
     }
 
+    /// Refresh the fill marker and polygons from KiCad's checked copy of this
+    /// exact export. Keep the source version, tracks, rule areas and outlines.
+    pub fn with_checked_fills(&self, checked: &Board) -> Result<Vec<u8>, CoreError> {
+        fn zones(board: &Board) -> Result<HashMap<&str, &Node>, CoreError> {
+            let mut zones = HashMap::new();
+            let Some(Node::List {items, ..}) = board.doc.cst().nodes.first() else {
+                return Err(CoreError::Board("missing board".into()));
+            };
+            if children(items, "footprint").flat_map(|fp| children(fp, "zone"))
+                .any(|zone| children(zone, "keepout").next().is_none()) {
+                return Err(CoreError::Board("regional export cannot refresh footprint copper zones".into()));
+            }
+            for zone in items.iter().filter(|n| list_head(n) == Some("zone")) {
+                let Node::List {items, ..} = zone else {unreachable!()};
+                if children(items, "keepout").next().is_some() {continue;}
+                let id = children(items, "uuid").chain(children(items, "tstamp"))
+                    .find_map(|args| args.get(1).and_then(atom_str))
+                    .ok_or_else(|| CoreError::Board("missing zone identity".into()))?;
+                if zones.insert(id, zone).is_some() {
+                    return Err(CoreError::Board("duplicate zone identity".into()));
+                }
+            }
+            Ok(zones)
+        }
+        fn polygons(zone: &Node) -> impl Iterator<Item=Span> {
+            let Node::List {items, ..} = zone else {unreachable!()};
+            items.iter().filter(|n| list_head(n) == Some("filled_polygon")).map(node_span)
+        }
+        let source = self.doc.cst().to_lossless_string();
+        let filled = checked.doc.cst().to_lossless_string();
+        let mut refreshed = zones(checked)?;
+        let mut edits = Vec::new();
+        for (id, zone) in zones(self)? {
+            let replacement = refreshed.remove(id).ok_or_else(|| CoreError::Board("unmatched refilled zone".into()))?;
+            for span in polygons(zone) { edits.push((span.start, span.end, String::new())); }
+            let mut insert = String::new();
+            // KiCad stores IsFilled separately from the cached polygons.
+            // Keep the original thermal, hatch and island settings intact.
+            let Node::List {items: fresh, ..} = replacement else {unreachable!()};
+            let Node::List {items: original, ..} = zone else {unreachable!()};
+            let filled_now = children(fresh, "fill").next().and_then(|f| f.get(1)).and_then(atom_str) == Some("yes");
+            if let Some(fields) = children(original, "fill").next() {
+                let marker = fields.get(1).filter(|n| matches!(atom_str(n), Some("yes" | "no")));
+                if filled_now != (marker.and_then(atom_str) == Some("yes")) {
+                    if let Some(node) = marker {
+                        let span = node_span(node);
+                        edits.push((span.start, span.end, if filled_now { "yes".to_owned() } else { String::new() }));
+                    } else {
+                        let at = node_span(&fields[0]).end;
+                        edits.push((at, at, " yes".to_owned()));
+                    }
+                }
+            } else if filled_now {
+                insert.push_str("\n\t\t(fill yes)");
+            }
+            for span in polygons(replacement) {
+                insert.push_str("\n\t\t");
+                insert.push_str(&filled[span.start..span.end]);
+            }
+            let at = node_span(zone).end-1;
+            edits.push((at, at, insert));
+        }
+        if !refreshed.is_empty() {return Err(CoreError::Board("unexpected refilled zone".into()));}
+        edits.sort_by_key(|e|e.0);
+        let mut out=Vec::new();
+        let mut from=0;
+        for (start,end,replace) in edits {
+            out.extend_from_slice(&source.as_bytes()[from..start]);
+            out.extend_from_slice(replace.as_bytes());
+            from=end;
+        }
+        out.extend_from_slice(&source.as_bytes()[from..]);
+        Ok(out)
+    }
+
     /// Mark existing `(segment ...)` and `(via ...)` nodes for removal on save.
     pub fn strip_routes(&mut self) {
         self.segments.clear();
@@ -770,6 +845,26 @@ impl Board {
     /// Remove only selected nets from a freshly loaded board. Preserve original
     /// records for all other tracks and vias, including IDs and lock flags.
     pub fn strip_nets(&mut self, ids: &std::collections::HashSet<u32>) -> Result<(), CoreError> {
+        self.select_copper(|_, s| ids.contains(&s.net_id), ids)
+    }
+
+    /// Locks are not part of TrackSegment. Use the same CST check as removal.
+    pub fn locked_segments(&self) -> std::collections::HashSet<usize> {
+        let Some(Node::List {items,..}) = self.doc.cst().nodes.first() else { return Default::default() };
+        children(items, "segment").enumerate()
+            .filter_map(|(i, fields)| copper_locked(fields).then_some(i)).collect()
+    }
+
+    /// Remove only these original straight tracks. All other records, including
+    /// arcs and vias on the same net, retain their original CST spans.
+    pub fn strip_segments(&mut self, indices: &std::collections::HashSet<usize>) -> Result<(), CoreError> {
+        if indices.iter().any(|&i| i >= self.segments.len()) {
+            return Err(CoreError::Board("bad segment selection".into()));
+        }
+        self.select_copper(|i, _| indices.contains(&i), &Default::default())
+    }
+
+    fn select_copper(&mut self, select: impl Fn(usize, &TrackSegment) -> bool, ids: &std::collections::HashSet<u32>) -> Result<(), CoreError> {
         if !matches!(self.copper_edit, CopperEdit::Keep)
             || !self.appended_segments.is_empty() || !self.appended_vias.is_empty()
         {
@@ -778,7 +873,7 @@ impl Board {
         let Some(Node::List { items, .. }) = self.doc.cst().nodes.first() else {
             return Err(CoreError::Board("missing board".into()));
         };
-        let mut segments = self.segments.iter();
+        let mut segments = self.segments.iter().enumerate();
         let mut vias = self.vias.iter();
         let mut removed = std::collections::HashSet::new();
         let mut arc_obstacles = Vec::new();
@@ -786,8 +881,16 @@ impl Board {
         let mismatch = || CoreError::Board("cannot map original copper records".into());
         for node in items {
             let id = match list_head(node) {
-                Some("segment") => segments.next().ok_or_else(mismatch)?.net_id,
-                Some("via") => vias.next().ok_or_else(mismatch)?.net_id,
+                Some("segment") => {
+                    let (i,s) = segments.next().ok_or_else(mismatch)?;
+                    if !select(i, s) { continue; }
+                    s.net_id
+                }
+                Some("via") => {
+                    let id = vias.next().ok_or_else(mismatch)?.net_id;
+                    if !ids.contains(&id) { continue; }
+                    id
+                },
                 Some("arc") => {
                     let Node::List { items, .. } = node else { return Err(mismatch()); };
                     let child = |key| items.iter().find(|c| list_head(c) == Some(key));
@@ -811,18 +914,15 @@ impl Board {
                         arc_obstacles.extend(chords.into_iter().map(|(x0,y0,x1,y1)| TrackSegment {
                             x0,y0,x1,y1,width: width + 0.002,layer: layer.into(),net_id: id,
                         }));
+                        continue;
                     }
                     id
                 }
                 Some("zone") if is_teardrop_zone(node) => return Err(CoreError::Board("remove teardrops before incremental routing".into())),
                 _ => continue,
             };
-            if !ids.contains(&id) {
-                continue;
-            }
             if let Node::List { items, .. } = node
-                && (items.iter().any(|n| atom_str(n) == Some("locked"))
-                    || children(items, "locked").any(|c| c.get(1).and_then(atom_str) != Some("no")))
+                && copper_locked(items)
             {
                 return Err(CoreError::Board(format!("locked copper on net {id}")));
             }
@@ -832,7 +932,12 @@ impl Board {
             return Err(mismatch());
         }
         self.copper_edit = CopperEdit::Selected(removed);
-        self.segments.retain(|s| !ids.contains(&s.net_id));
+        let mut index = 0;
+        self.segments.retain(|s| {
+            let keep = !select(index, s);
+            index += 1;
+            keep
+        });
         self.segments.extend(arc_obstacles);
         self.vias.retain(|v| !ids.contains(&v.net_id));
         Ok(())
@@ -987,6 +1092,11 @@ fn format_mm(v: f64) -> String {
     } else {
         format!("{rounded}")
     }
+}
+
+fn copper_locked(items: &[Node]) -> bool {
+    items.iter().any(|n| atom_str(n) == Some("locked"))
+        || children(items, "locked").any(|c| c.get(1).and_then(atom_str) != Some("no"))
 }
 
 fn node_span(node: &Node) -> Span {

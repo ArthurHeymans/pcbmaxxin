@@ -1558,6 +1558,7 @@ impl<'a> Solver<'a> {
         // rounds. Give the competing nets one cheaper pass to move before
         // ramping the price above the first phase's ceiling.
         for round in first..rounds {
+            if self.search.deadline.is_some_and(|end| Instant::now() >= end) { break; }
             if round == RESTART && matches!(phase, Phase::Initial) {
                 self.restart(nets, &saved);
                 order.sort_unstable();

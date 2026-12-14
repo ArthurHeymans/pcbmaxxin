@@ -237,6 +237,137 @@ impl Checkpoint {
 }
 
 impl State {
+    // A cut may separate several retained stubs, including stubs with no
+    // pads. Group contacts by their original component, then join the new
+    // components with a minimum-distance tree inside the editable area.
+    pub(super) fn reconnect(
+        &self,
+        before: &Self,
+        movable: &std::collections::HashSet<u32>,
+        inside: impl Fn(Point) -> bool,
+        deadline: std::time::Instant,
+    ) -> Option<Vec<Pin2Pin>> {
+        let mut original = HashMap::new();
+        for (&root, sites) in &before.sites {
+            for &site in sites.iter().filter(|t| movable.contains(&t.net)) {
+                original.insert(site, root);
+            }
+        }
+        let mut groups = BTreeMap::<usize, BTreeMap<usize, Vec<Terminal>>>::new();
+        for (&root, sites) in &self.sites {
+            for &site in sites.iter().filter(|t| movable.contains(&t.net)) {
+                let old = *original.get(&site)?;
+                let points = groups.entry(old).or_default().entry(root).or_default();
+                if inside(site.xy()) {
+                    points.push(site);
+                }
+            }
+        }
+        let mut links = Vec::new();
+        for group in groups.into_values().filter(|g| g.len() > 1) {
+            links.extend(Self::tree(group.into_values().collect(), deadline)?);
+        }
+        Some(links)
+    }
+
+    // Only the target net's pad goals are registered in a regional circuit.
+    // Any two disconnected pad components with contacts in the box can join,
+    // even if the global spanning tree linked them through a third component.
+    pub(super) fn target_gaps(&self) -> usize {
+        self.roots
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+            .saturating_sub(1)
+    }
+
+    pub(super) fn region_links(
+        &self,
+        inside: impl Fn(Point) -> bool,
+        deadline: std::time::Instant,
+    ) -> Option<Vec<Pin2Pin>> {
+        let components = self
+            .roots
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .map(|root| {
+                self.sites[root]
+                    .iter()
+                    .copied()
+                    .filter(|t| inside(t.xy()))
+                    .collect::<Vec<_>>()
+            })
+            .filter(|sites| !sites.is_empty())
+            .collect();
+        Self::tree(components, deadline)
+    }
+
+    fn tree(components: Vec<Vec<Terminal>>, deadline: std::time::Instant) -> Option<Vec<Pin2Pin>> {
+        if components.len() > 64 || components.iter().any(Vec::is_empty) {
+            return None;
+        }
+        let mut links = Vec::new();
+        let mut used = vec![false; components.len()];
+        let mut best = vec![None::<Pin2Pin>; components.len()];
+        let mut src = 0;
+        for _ in 1..components.len() {
+            used[src] = true;
+            for (i, points) in components.iter().enumerate().filter(|(i, _)| !used[*i]) {
+                for &a in &components[src] {
+                    if std::time::Instant::now() >= deadline {
+                        return None;
+                    }
+                    for &b in points {
+                        let (p, q) = (a.xy(), b.xy());
+                        let distance = (p.0 - q.0).hypot(p.1 - q.1);
+                        if best[i].as_ref().is_none_or(|edge| distance < edge.hpwl) {
+                            best[i] = Some(Pin2Pin {
+                                net_id: a.net,
+                                net_name: String::new(),
+                                src_xy: p,
+                                dst_xy: q,
+                                src_layers: a.layers,
+                                dst_layers: b.layers,
+                                hpwl: distance,
+                            });
+                        }
+                    }
+                }
+            }
+            src = (0..best.len()).filter(|&i| !used[i]).min_by(|&i, &j| {
+                best[i]
+                    .as_ref()
+                    .unwrap()
+                    .hpwl
+                    .total_cmp(&best[j].as_ref().unwrap().hpwl)
+            })?;
+            links.push(best[src].take()?);
+        }
+        Some(links)
+    }
+
+    // A disconnected retained stub can escape a pad-to-pad connectivity
+    // check. Every retained site in an old component must still share a root.
+    pub(super) fn preserves_retained(&self, before: &Self, retained: &Self) -> bool {
+        let roots = |state: &Self| {
+            state
+                .sites
+                .iter()
+                .flat_map(|(&root, sites)| sites.iter().map(move |&site| (site, root)))
+                .collect::<HashMap<_, _>>()
+        };
+        let old = roots(before);
+        let new = roots(self);
+        let mut mapping = HashMap::new();
+        retained.sites.values().flatten().all(|site| {
+            let (Some(&a), Some(&b)) = (old.get(site), new.get(site)) else {
+                return false;
+            };
+            *mapping.entry(a).or_insert(b) == b
+        })
+    }
+
     pub(super) fn conflicting_nets(&self) -> std::collections::BTreeSet<u32> {
         self.conflicts.keys().flat_map(|&(a, b)| [a, b]).collect()
     }
@@ -546,7 +677,10 @@ impl<'a> Circuit<'a> {
 
     pub(super) fn explicit_connections(&self, tracks: &[TrackSegment], vias: &[Via]) -> Vec<bool> {
         let state = self.measure(tracks, vias);
-        self.goals.iter().map(|&(a, b)| state.roots[a] == state.roots[b]).collect()
+        self.goals
+            .iter()
+            .map(|&(a, b)| state.roots[a] == state.roots[b])
+            .collect()
     }
 
     pub(super) fn measure(&self, tracks: &[TrackSegment], vias: &[Via]) -> State {
