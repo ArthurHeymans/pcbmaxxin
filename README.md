@@ -49,6 +49,22 @@ Every stream response has `ok`, `verified` and `revision`. A failed request incl
 
 `{"op":"rollback"}` restores the preceding successful preview, or the original if there is no earlier preview in memory. Only one previous preview is retained. Rollback advances the revision. `verify` and `commit` require the current revision and recheck the exact preview against KiCad and plan constraints, without rerouting or moving parts. A failed verification leaves the candidate available for inspection or rollback. Only `commit` can write a board, and only to a new path authorized with `--commit-output` at startup. No output file path is accepted from the stream. Restart the stream after editing the board or project files. A commit holds an exclusive `.pmx-commit.lock` file beside its destination; if a process crashes, remove that file only after confirming no writer is active.
 
+### Repair one signal inside a rectangle
+
+Unlike `apply`, `repair` starts from the **current revision**. Use `explain` to choose a region containing a contact on each side of an explicit gap. First omit `movable_nets` to keep all existing copper. If blocked, try a short list of neighbors:
+
+```jsonl
+{"op":"repair","net":"/A15","region_mm":[120,90,160,112],"movable_nets":["/A14","/A13","/SWCLK"],"preserve_outside":true,"budget_ms":2000}
+```
+
+This is a search request, not a known solution to `/A15`. `region_mm` is `[left, top, right, bottom]` in board coordinates. `preserve_outside` must be true. The cooperative budget is 1 to 60000 ms and includes preview construction, not a later KiCad check. A non-interruptible step such as parsing can delay the response. A late candidate is discarded.
+
+Ocean tries a bridge with fixed copper, then releases only the segments crossed by a provisional guide, then tries all eligible segments. It stops at the first locally accepted repair. It can remove only unlocked, straight segments on the named neighbors that fit entirely inside the rectangle, match the inferred routing width and lie on a routing layer. Even the trace edges must fit. A track crossing the boundary stays fixed in its entirety. Existing target tracks, arcs, vias, pads and zone definitions are fixed. New tracks and through vias must fit inside the rectangle. Participating nets with routed arcs are unsupported. Commit copies KiCad's checked zone fill polygons by zone identity, so derived fills can change outside the rectangle. Ambiguous zone identities prevent publication.
+
+The preview checks explicit connectivity, not pour connectivity. Use signal nets with through vias only, not plane connections. The target needs contacts on two disconnected pad-bearing components inside the window, such as pad centers or track endpoints. `missing_before` and `missing_after` count how many joins the target still needs across the board, not the number of KiCad findings. Up to 32 neighboring nets are allowed. The solver uses inferred dimensions and the stream's round limit. Existing task constraints still apply. Boards with generated teardrop zones are unsupported.
+
+On success, compare `diff` in the reply with the **previous** revision. The separate `diff` operation still compares against the original input. `attempts` lists the strategies tried, branch counts and any blocked nets. A rejected request leaves the revision unchanged. Roll back or restart before `apply` to avoid discarding a repair. Further `repair` operations can work on the new revision. `verify` and `commit` require zero opens on the **whole board**, no new KiCad findings versus the input, and all inherited plan constraints. A local preview is never a manufacturing sign-off.
+
 ## Verified routing plans
 
 Use `plan` to reroute named nets without discarding the rest of the board. This opt-in solver needs `kicad-cli` and a **new output filename**. It compares refilled input and output in a scratch project. It refuses to publish a candidate with any opens, new errors, new dangling tracks or vias, or an unmet plan constraint. An existing board error can remain. Review the JSON report and the board before manufacturing.

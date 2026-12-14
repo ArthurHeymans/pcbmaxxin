@@ -8,6 +8,7 @@ from pathlib import Path
 
 from check import HERE, drc, stage
 from check_plan import require
+from check_repair import check_repair
 
 
 def main():
@@ -117,6 +118,7 @@ def main():
     inventory = cli('score', solved)['nets']
     require(r'P4\P1' in inventory and 'P4P1' not in inventory, 'copper lost literal backslash')
     print('ECC83:', diff['delta'], 'preview seconds:', r[1]['preview_seconds'], flush=True)
+    check_repair(args.binary, solved)
     if args.neo:
         probe = cli('explain', args.neo, '--net', '/A15')
         require(not probe['verified'] and any(not b.get('connected_by_tracks', True) for b in probe['branches']),

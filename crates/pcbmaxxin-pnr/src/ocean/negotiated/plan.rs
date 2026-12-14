@@ -13,6 +13,8 @@ mod score;
 pub use score::{diff, score};
 mod pair;
 mod reference;
+mod repair;
+pub use repair::{Repair, RepairFailure};
 mod ribbon;
 mod session;
 pub use session::PreviewSession;

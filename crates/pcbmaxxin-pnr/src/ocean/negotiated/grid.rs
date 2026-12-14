@@ -177,6 +177,7 @@ fn polygon_boxes(board: &Board, pitch: f64) -> std::collections::BTreeMap<(usize
     boxes
 }
 
+#[derive(Clone)]
 pub(super) struct Grid {
     pub gap: f64,
     wider: Vec<Grid>,
@@ -202,7 +203,18 @@ pub(super) struct Grid {
 
 impl Grid {
     pub fn routing(board: &Board, rules: &Rules) -> Option<Self> {
-        let wide = Self::new(board, rules)?;
+        Self::routing_until(board, rules, None)
+    }
+
+    pub(super) fn routing_until(
+        board: &Board,
+        rules: &Rules,
+        deadline: Option<std::time::Instant>,
+    ) -> Option<Self> {
+        let layers = Self::routing_layers(board)
+            .map(|i| board.copper_layers[i].name.clone())
+            .collect();
+        let wide = Self::build(board, rules, None, layers, deadline)?;
         let Some(classes) = rules.classes.as_ref().filter(|_| wide.holes <= 8_000_000) else {
             return Some(wide);
         };
@@ -215,10 +227,21 @@ impl Grid {
         // Bound total cell count. If a level does not fit, round its nets
         // up to the strictest bank, never down to the default.
         gaps.truncate(16_000_000 / wide.holes - 2);
-        let mut grid = Self::build(board, rules, Some(classes.normal), wide.layers.clone())?;
+        let mut grid = Self::build(
+            board,
+            rules,
+            Some(classes.normal),
+            wide.layers.clone(),
+            deadline,
+        )?;
         for gap in gaps {
-            grid.wider
-                .push(Self::build(board, rules, Some(gap), wide.layers.clone())?);
+            grid.wider.push(Self::build(
+                board,
+                rules,
+                Some(gap),
+                wide.layers.clone(),
+                deadline,
+            )?);
         }
         grid.wider.push(wide);
         for (id, gap) in classes.assigned() {
@@ -259,14 +282,14 @@ impl Grid {
         let layers = Self::routing_layers(board)
             .map(|i| board.copper_layers[i].name.clone())
             .collect();
-        Self::build(board, rules, None, layers)
+        Self::build(board, rules, None, layers, None)
     }
 
     pub fn refill(board: &Board, rules: &Rules) -> Option<Self> {
         // Flood existing fills across *all* layers. Mark dedicated inner
         // planes unavailable for new wire, not absent from connectivity.
         let layers = board.copper_layers.iter().map(|l| l.name.clone()).collect();
-        let mut grid = Self::build(board, rules, None, layers)?;
+        let mut grid = Self::build(board, rules, None, layers, None)?;
         for (i, layer) in board.copper_layers.iter().enumerate() {
             if layer.kind == "power" && i > 0 && i + 1 < grid.layers.len() {
                 for cell in &mut grid.cells[i * grid.area..(i + 1) * grid.area] {
@@ -292,7 +315,17 @@ impl Grid {
         })
     }
 
-    fn build(board: &Board, rules: &Rules, gap: Option<f64>, layers: Vec<String>) -> Option<Self> {
+    fn build(
+        board: &Board,
+        rules: &Rules,
+        gap: Option<f64>,
+        layers: Vec<String>,
+        deadline: Option<std::time::Instant>,
+    ) -> Option<Self> {
+        let expired = || deadline.is_some_and(|end| std::time::Instant::now() >= end);
+        if expired() {
+            return None;
+        }
         if !(2..=8).contains(&layers.len()) || layers.first()? != "F.Cu" || layers.last()? != "B.Cu"
         {
             return None;
@@ -360,6 +393,9 @@ impl Grid {
         let bit_all = (1 << grid.layers.len()) - 1;
         let boxes = polygon_boxes(board, pitch);
         for (fi, fp) in board.footprints.iter().enumerate() {
+            if expired() {
+                return None;
+            }
             for (pi, pad) in fp.pads.iter().enumerate() {
                 let (x, y) = fp.pad_world_pos(pad);
                 let (sin, cos) = pad.rot_deg.to_radians().sin_cos();
@@ -584,6 +620,9 @@ impl Grid {
         }
         let closed = ends.is_empty() && !board.edge_cuts.is_empty();
         for row in 0..ny {
+            if expired() {
+                return None;
+            }
             let y = grid.xy(row * nx).1;
             let mut cuts: Vec<_> = board
                 .edge_cuts
@@ -736,6 +775,39 @@ impl Grid {
         for grid in &mut self.wider {
             grid.probe_copper(board, rules, allowed);
         }
+    }
+
+    pub(super) fn freeze_region(
+        &mut self,
+        board: &Board,
+        rules: &Rules,
+        rect: Rect,
+        deadline: std::time::Instant,
+    ) -> bool {
+        for chunk in board.segments.chunks(128) {
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            self.freeze_copper(rules, chunk, &[], std::convert::identity);
+        }
+        self.freeze_copper(rules, &[], &board.vias, std::convert::identity);
+        for xy in 0..self.area {
+            let (x, y) = self.xy(xy);
+            let margin = (x - rect.x0)
+                .min(rect.x1 - x)
+                .min(y - rect.y0)
+                .min(rect.y1 - y);
+            if margin < rules.width / 2. {
+                self.solid[xy] = true;
+            }
+            if margin < rules.diameter / 2. {
+                self.cells[self.holes + xy].block(0);
+            }
+        }
+        self.wider
+            .iter_mut()
+            .all(|grid| grid.freeze_region(board, rules, rect, deadline))
+            && std::time::Instant::now() < deadline
     }
 
     pub(super) fn freeze_repairs(&mut self, rules: &Rules, repairs: &super::islands::Bridge) {

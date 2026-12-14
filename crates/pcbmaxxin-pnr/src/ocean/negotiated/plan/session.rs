@@ -20,9 +20,26 @@ pub(super) type Prefix = Vec<Arc<Delta>>;
 
 struct Accepted {
     export: tempfile::NamedTempFile,
-    plan: Plan,
-    selected: HashSet<u32>,
-    groups: Prefix,
+    origin: Origin,
+}
+
+// A repair inherits constraints, never the pre-edit group's seed copper.
+enum Origin {
+    Planned {
+        plan: Arc<Plan>,
+        selected: HashSet<u32>,
+        groups: Prefix,
+    },
+    Repaired(Option<Arc<Plan>>),
+}
+
+impl Origin {
+    fn plan(&self) -> Option<&Arc<Plan>> {
+        match self {
+            Self::Planned { plan, .. } => Some(plan),
+            Self::Repaired(plan) => plan.as_ref(),
+        }
+    }
 }
 
 pub struct PreviewSession {
@@ -61,6 +78,12 @@ impl PreviewSession {
     }
     pub fn preview(&mut self, spec: &str) -> Result<serde_json::Value> {
         let start = Instant::now();
+        if matches!(
+            self.last.as_ref().map(|old| &old.origin),
+            Some(Origin::Repaired(_))
+        ) {
+            return Err("apply starts over from the original board; roll back the repair or start a new session first".into());
+        }
         let plan = Plan::parse(spec.as_bytes())?;
         if rules(&self.input)? != self.rules {
             return Err("project rules changed; restart the preview session".into());
@@ -70,18 +93,22 @@ impl PreviewSession {
         // In keep mode, even a later task can change the initial obstacle
         // set. Full plans strip everything before routing the first task.
         if let Some(old) = &self.last
-            && old.plan.guide == plan.guide
-            && old.plan.remaining == plan.remaining
-            && (plan.remaining == super::Remaining::Route || old.selected == prepared.selected)
+            && let Origin::Planned {
+                plan: prior,
+                selected,
+                groups,
+            } = &old.origin
+            && prior.guide == plan.guide
+            && prior.remaining == plan.remaining
+            && (plan.remaining == super::Remaining::Route || *selected == prepared.selected)
         {
-            let common = old
-                .plan
+            let common = prior
                 .tasks
                 .iter()
                 .zip(&plan.tasks)
                 .take_while(|(a, b)| a == b)
                 .count();
-            prefix.extend_from_slice(&old.groups[..common]);
+            prefix.extend_from_slice(&groups[..common]);
         }
         let mut report = local(&mut prepared, &plan, self.rounds, Some(&mut prefix), start)?;
         // Retained arcs have synthetic chord obstacles in the working grid.
@@ -91,12 +118,51 @@ impl PreviewSession {
         report["preview_seconds"] = start.elapsed().as_secs_f64().into();
         self.previous = self.last.replace(Accepted {
             export,
-            selected: prepared.selected,
-            plan,
-            groups: prefix,
+            origin: Origin::Planned {
+                selected: prepared.selected,
+                groups: prefix,
+                plan: Arc::new(plan),
+            },
         });
         self.revision += 1;
         report["revision"] = self.revision.into();
+        Ok(report)
+    }
+
+    pub fn repair(&mut self, request: super::Repair) -> Result<serde_json::Value> {
+        let start = Instant::now();
+        let deadline = request.deadline(start)?;
+        if rules(&self.input)? != self.rules
+            || fs::read(&self.input)? != self.source.doc.cst().to_lossless_string().as_bytes()
+        {
+            return Err("board or rules changed; restart the preview session".into());
+        }
+        let current = self.current()?;
+        let super::repair::Candidate {
+            board: actual,
+            export,
+            mut report,
+        } = request.run(&current, &self.input, self.rounds, deadline)?;
+        let plan = self
+            .last
+            .as_ref()
+            .and_then(|old| old.origin.plan())
+            .cloned();
+        if let Some(active) = &plan {
+            for task in &active.tasks {
+                task.geometry(&actual)?;
+            }
+        }
+        report["diff"] = super::diff(&current, &actual);
+        if Instant::now() >= deadline {
+            return Err("repair budget exhausted".into());
+        }
+        self.previous = self.last.replace(Accepted {
+            export,
+            origin: Origin::Repaired(plan),
+        });
+        self.revision += 1;
+        report["preview_seconds"] = start.elapsed().as_secs_f64().into();
         Ok(report)
     }
 
@@ -137,7 +203,7 @@ impl PreviewSession {
 
     pub fn verify(&self, revision: u64) -> Result<Verified<'_>> {
         let start = Instant::now();
-        let candidate = self.last.as_ref().ok_or("apply a plan first")?;
+        let candidate = self.last.as_ref().ok_or("apply a plan or repair first")?;
         if revision != self.revision {
             return Err("stale preview revision".into());
         }
@@ -162,11 +228,20 @@ impl PreviewSession {
         fs::write(&scratch, &copper)?;
         let checked = crate::drc::refill_copy(&scratch)?;
         checked.validate_against(&before)?;
+        if matches!(candidate.origin, Origin::Repaired(_)) && !checked.no_new_findings(&before) {
+            return Err("regional repair introduced a new KiCad finding".into());
+        }
         let refilled = Board::load(&scratch)?;
+        let copper = if matches!(candidate.origin, Origin::Repaired(_)) {
+            Board::load(candidate.export.path())?.with_checked_fills(&refilled)?
+        } else {
+            copper
+        };
         let tasks = candidate
-            .plan
-            .tasks
-            .iter()
+            .origin
+            .plan()
+            .into_iter()
+            .flat_map(|plan| &plan.tasks)
             .map(|t| t.measure(&refilled))
             .collect::<Result<Vec<_>>>()?;
         unchanged()?;
