@@ -6,6 +6,7 @@ use pcbmaxxin_core::board::Pour;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, VecDeque};
 
+#[derive(Clone)]
 pub(in crate::ocean) struct Bridge {
     pub tracks: Vec<TrackSegment>,
     pub vias: Vec<Via>,

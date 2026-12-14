@@ -40,6 +40,7 @@ struct DrcItem {
     pos: Option<Position>,
 }
 
+#[derive(Clone)]
 pub(crate) enum Endpoint {
     Contact(f64, f64),
     Zone,
@@ -68,6 +69,7 @@ struct Position {
     y: f64,
 }
 
+#[derive(Clone)]
 pub(crate) struct Thermal {
     pub isolated: bool,
     pub layer: String,
@@ -77,7 +79,16 @@ pub(crate) struct Thermal {
 
 type Findings = BTreeMap<(String, Vec<String>), usize>;
 
+#[derive(Clone)]
+pub(crate) struct Island {
+    pub net: String,
+    pub layer: String,
+    pub anchor: (f64, f64),
+}
+
+#[derive(Clone)]
 pub(crate) struct Checked {
+    islands: BTreeMap<Vec<String>, Island>,
     pub report: DrcReport,
     pub open_items: BTreeMap<String, Vec<[Endpoint; 2]>>,
     pub thermals: Vec<Thermal>,
@@ -86,6 +97,18 @@ pub(crate) struct Checked {
 }
 
 impl Checked {
+    pub(crate) fn repair_layers(&mut self) -> impl Iterator<Item = &mut String> {
+        self.thermals.iter_mut().map(|t| &mut t.layer)
+            .chain(self.islands.values_mut().map(|i| &mut i.layer))
+    }
+
+    pub(crate) fn new_islands(&self, before: &Self) -> impl Iterator<Item = &Island> {
+        self.islands.iter().filter_map(|(objects, island)| {
+            let key = ("isolated_copper".to_owned(), objects.clone());
+            (self.violations.get(&key) > before.violations.get(&key)).then_some(island)
+        })
+    }
+
     pub(crate) fn validate_against(&self, before: &Self) -> Result<(), PnrError> {
         if self.report.unconnected_count != 0 {
             return Err(PnrError::Drc(format!("{} open connections after refill: {:?}",
@@ -173,6 +196,7 @@ pub(crate) fn parse_report(text: &str) -> Result<Checked, PnrError> {
     let mut violations = BTreeMap::new();
     let mut blocking = BTreeMap::new();
     let mut thermals = Vec::new();
+    let mut islands = BTreeMap::new();
     for item in &raw.violations {
         if item.kind == "starved_thermal"
             && let Some((_, tail)) = item.description.split_once("(layer ")
@@ -199,6 +223,17 @@ pub(crate) fn parse_report(text: &str) -> Result<Checked, PnrError> {
             })
             .collect();
         objects.sort();
+        if item.kind == "isolated_copper"
+            && let Some(zone) = item.items.iter().find(|i| i.description.starts_with("Zone "))
+            && let Some(pos) = &zone.pos
+            && let Some(net) = zone.net().filter(|name| !name.is_empty())
+            && let Some((_, tail)) = zone.description.rsplit_once("] on ")
+            && let Some(layer) = tail.split(',').next()
+        {
+            islands.insert(objects.clone(), Island {
+                net: net.to_owned(), layer: layer.to_owned(), anchor: (pos.x, pos.y),
+            });
+        }
         if item.severity != "warning" || matches!(item.kind.as_str(), "track_dangling" | "via_dangling") {
             *blocking.entry((item.kind.clone(), objects.clone())).or_insert(0) += 1;
         }
@@ -229,6 +264,7 @@ pub(crate) fn parse_report(text: &str) -> Result<Checked, PnrError> {
         open_items.entry(net.to_owned()).or_default().push(pair);
     }
     Ok(Checked {
+        islands,
         report,
         thermals,
         open_items,

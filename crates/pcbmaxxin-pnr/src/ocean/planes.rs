@@ -9,19 +9,20 @@ use crate::drc::Checked;
 use pcbmaxxin_core::Side;
 use std::path::{Path, PathBuf};
 
-// Thermal descriptions use KiCad's display name, but saved polygons and
+// DRC descriptions can use KiCad's display name, but saved polygons and
 // emitted tracks use the canonical layer name. Never rewrite DRC findings.
 fn refill_copy(copy: &Path, board: &Board) -> Result<Checked, crate::PnrError> {
     let mut checked = crate::drc::refill_copy(copy)?;
-    for t in &mut checked.thermals {
+    for layer in checked.repair_layers() {
         let mut matches = board.doc.ast().layers.iter().filter(|l| {
-            l.user_name.as_deref() == Some(&t.layer) || l.name.as_deref() == Some(&t.layer)
+            l.user_name.as_deref() == Some(layer.as_str())
+                || l.name.as_deref() == Some(layer.as_str())
         });
         if let Some(name) = matches.next().and_then(|l| l.name.as_ref())
             && name.ends_with(".Cu")
             && matches.next().is_none()
         {
-            t.layer.clone_from(name);
+            layer.clone_from(name);
         }
     }
     Ok(checked)
@@ -48,6 +49,7 @@ pub fn repair_planes(
 
 // The scratch document may hold a rejected trial. Keep the report and
 // polygons of the last accepted board together, not just its file name.
+#[derive(Clone)]
 pub(super) struct CheckedPlanes {
     pub checked: Checked,
     pub fills: Vec<(String, pcbmaxxin_core::board::Pour)>,
@@ -88,6 +90,123 @@ pub(super) fn verify_local(
         checked,
         fills: Board::load(&copy)?.saved_fills(),
     })
+}
+
+// KiCad reports the outline vertex, not a point inside the surviving fill.
+// Sample a small neighborhood and require the endpoint to land in real copper.
+pub(super) fn reconnect_islands(
+    board: &Board,
+    state: &CheckedPlanes,
+    before: &Checked,
+    clearance: f64,
+) -> Vec<TrackSegment> {
+    let layers: Vec<_> = board.copper_layers.iter().map(|l| l.name.clone()).collect();
+    if layers.is_empty() || layers.len() > 31 {
+        return vec![];
+    }
+    let mut guard = Circuit::new(board, &layers, &[], &Default::default(), &[], &[]);
+    guard.lock(&board.segments, &board.vias);
+    guard.set_clearance(clearance);
+    let mut bridges = Vec::new();
+    for island in state.checked.new_islands(before).take(4) {
+        let (x, y) = island.anchor;
+        let Some(net) = board
+            .nets
+            .iter()
+            .find(|n| n.id != 0 && n.name == island.net)
+        else {
+            continue;
+        };
+        let mut best = None;
+        let mut distance = 1.5;
+        let pours: Vec<_> = state
+            .fills
+            .iter()
+            .filter(|(name, _)| name == &island.net)
+            .map(|(_, p)| p.clone())
+            .collect();
+        let (anchored, _) = guard.anchored(board, net.id, &pours);
+        for (fill, connected) in pours.iter().zip(anchored) {
+            if connected || fill.layer != island.layer {
+                continue;
+            }
+            let mut pixels = vec![false; 101 * 101];
+            fill.rasterize((x - 1., y - 1.), 0.02, 101, &mut pixels);
+            if !pixels.iter().any(|&v| v) {
+                continue;
+            }
+            for s in &board.segments {
+                if s.net_id != net.id || s.layer != island.layer {
+                    continue;
+                }
+                let (dx, dy) = (s.x1 - s.x0, s.y1 - s.y0);
+                let len = dx.hypot(dy);
+                if len == 0. || super::pt_seg_dist((x, y), (s.x0, s.y0), (s.x1, s.y1)) > 1.5 {
+                    continue;
+                }
+                // Limit sampling even for a long track crossing the search disk.
+                let steps = (dx.abs().max(dy.abs()) / 0.04).ceil();
+                let center = ((x - s.x0) * dx + (y - s.y0) * dy) / (len * len);
+                let first = ((center - 1.5 / len) * steps).floor() as usize;
+                let last = ((center + 1.5 / len) * steps).ceil().min(steps) as usize;
+                for i in first..=last {
+                    let t = i as f64 / steps;
+                    let (u, v) = (s.x0 + t * dx, s.y0 + t * dy);
+                    if (u - x).hypot(v - y) > 1.5 {
+                        continue;
+                    }
+                    for (a, b) in [
+                        (0., 1.),
+                        (0., -1.),
+                        (1., 0.),
+                        (-1., 0.),
+                        (1., 1.),
+                        (-1., 1.),
+                        (1., -1.),
+                        (-1., -1.),
+                    ] {
+                        for j in 1..=35 {
+                            let d = j as f64 * 0.04;
+                            let (p, q) = (u + d * a, v + d * b);
+                            let len = (p - u).hypot(q - v);
+                            if len >= distance {
+                                break;
+                            }
+                            if len <= s.width / 2. {
+                                continue;
+                            }
+                            let col = ((p - x + 1.) / 0.02).round();
+                            let row = ((q - y + 1.) / 0.02).round();
+                            if !(0.0..=100.0).contains(&col)
+                                || !(0.0..=100.0).contains(&row)
+                                || !pixels[row as usize * 101 + col as usize]
+                                || !fill.contains_disk(p, q, 0.02)
+                            {
+                                continue;
+                            }
+                            let wire = TrackSegment {
+                                x0: u,
+                                y0: v,
+                                x1: p,
+                                y1: q,
+                                ..s.clone()
+                            };
+                            if !guard.clashes(&wire, &[]) {
+                                best = Some(wire);
+                                distance = len;
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(wire) = best {
+            guard.lock(std::slice::from_ref(&wire), &[]);
+            bridges.push(wire);
+        }
+    }
+    bridges
 }
 
 pub(super) fn repair_checked(

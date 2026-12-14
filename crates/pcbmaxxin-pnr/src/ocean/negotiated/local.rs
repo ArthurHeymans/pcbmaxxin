@@ -3,6 +3,7 @@
 use super::*;
 use crate::ocean::planes::{CheckedPlanes, verify_local};
 
+#[derive(Clone)]
 pub(super) struct Candidate {
     pub board: Board,
     pub summary: OceanSummary,
@@ -30,7 +31,10 @@ enum Start {
 #[derive(Clone, Copy, Debug)]
 enum Pass {
     Rectangle,
+    Independent,
     Corridor,
+    // Release the old spans, then pull legal routes back toward the original copper.
+    RebuildCorridor,
 }
 
 struct Gap {
@@ -46,6 +50,7 @@ enum Region {
     Corridor {
         route: Vec<usize>,
         conflicts: Vec<usize>,
+        shoulder: usize,
     },
 }
 
@@ -63,12 +68,16 @@ impl Region {
                         || y > b.max(d) + margin;
                 }
             }
-            Self::Corridor { route, conflicts } => {
-                // A one-cell shoulder links the wider areas where the
+            Self::Corridor {
+                route,
+                conflicts,
+                shoulder,
+            } => {
+                // The shoulder links the wider areas where the
                 // provisional route actually encounters occupied copper.
                 let mut allowed = vec![false; grid.area];
                 let radius = (margin / grid.pitch).ceil() as usize;
-                for (points, r) in [(route, 1), (conflicts, radius)] {
+                for (points, r) in [(route, *shoulder), (conflicts, radius)] {
                     for &xy in points {
                         let (x, y) = (xy % grid.nx, xy / grid.nx);
                         for row in y.saturating_sub(r)..=(y + r).min(grid.ny - 1) {
@@ -109,9 +118,57 @@ impl Candidate {
         if rules.classes.is_some() || self.state.checked.report.unconnected_count == 0 {
             return Ok(());
         }
-        self.pass(rules, project, rounds, routing_ms, Pass::Rectangle)?;
-        if self.state.checked.report.unconnected_count != 0 {
+        let mut alternate = self.clone();
+        let reused = self.pass(rules, project, rounds, routing_ms, Pass::Rectangle)?;
+        if self.state.checked.report.unconnected_count > 0 {
             self.pass(rules, project, rounds, routing_ms, Pass::Corridor)?;
+        }
+        let opens = self.state.checked.report.unconnected_count;
+        if opens == 0 {
+            return Ok(());
+        }
+        // A cheap attachment to a fixed barrel can block a later branch.
+        // Try independent escapes, but keep the incumbent as the DRC baseline.
+        if reused {
+            alternate.pass(rules, project, rounds, routing_ms, Pass::Independent)?;
+            if alternate.state.checked.report.unconnected_count > 0 {
+                alternate.pass(rules, project, rounds, routing_ms, Pass::Corridor)?;
+            }
+        }
+        if !reused || alternate.state.checked.report.unconnected_count > opens {
+            self.pass(rules, project, rounds, routing_ms, Pass::RebuildCorridor)?;
+            return Ok(());
+        }
+        if alternate.state.checked.report.unconnected_count > 0 {
+            alternate.pass(rules, project, rounds, routing_ms, Pass::RebuildCorridor)?;
+        }
+        if alternate.state.checked.report.unconnected_count >= opens {
+            return Ok(());
+        }
+        if !alternate.state.checked.improves(&self.state.checked) {
+            let start = Instant::now();
+            let tracks = crate::ocean::planes::reconnect_islands(
+                &alternate.board,
+                &alternate.state,
+                &self.state.checked,
+                rules.clearance,
+            );
+            *routing_ms += start.elapsed().as_secs_f64() * 1000.;
+            if tracks.is_empty() {
+                return Ok(());
+            }
+            alternate.board.append_routes(tracks.clone(), vec![]);
+            alternate.repairs.tracks.extend(tracks);
+            alternate.state = verify_local(&alternate.board, project)?;
+        }
+        if alternate.state.checked.report.unconnected_count < opens
+            && alternate.state.checked.improves(&self.state.checked)
+        {
+            eprintln!(
+                "[local] verified alternate: {opens} -> {} opens",
+                alternate.state.checked.report.unconnected_count
+            );
+            *self = alternate;
         }
         Ok(())
     }
@@ -123,11 +180,13 @@ impl Candidate {
         rounds: usize,
         routing_ms: &mut f64,
         pass: Pass,
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<bool, Box<dyn std::error::Error>> {
+        let mut reused = false;
         // Limit search and expensive refills separately across all open nets.
         let (mut budget, mut checks, max_span) = match pass {
-            Pass::Rectangle => (64, 6, 18.),
+            Pass::Rectangle | Pass::Independent => (64, 6, 18.),
             Pass::Corridor => (24, 3, 40.),
+            Pass::RebuildCorridor => (12, 3, 40.),
         };
         let mut start = Instant::now();
         let mut seen = HashSet::new();
@@ -170,8 +229,11 @@ impl Candidate {
             });
             let (mode, margins): (Start, &[f64]) = match pass {
                 Pass::Corridor => (Start::Retain, &[1.5, 3., 4.]),
-                Pass::Rectangle if split => (Start::Rebuild, &[1.5, 3., 5.]),
-                Pass::Rectangle => (Start::Retain, &[1.5, 2., 2.5, 3., 3.5, 4., 5.]),
+                Pass::RebuildCorridor => (Start::Rebuild, &[5.]),
+                Pass::Rectangle | Pass::Independent if split => (Start::Rebuild, &[1.5, 3., 5.]),
+                Pass::Rectangle | Pass::Independent => {
+                    (Start::Retain, &[1.5, 2., 2.5, 3., 3.5, 4., 5.])
+                }
             };
             let mut gaps = Vec::new();
             // Every guide for this missing branch sees the same fixed
@@ -186,8 +248,8 @@ impl Candidate {
                     continue;
                 }
                 let region = match pass {
-                    Pass::Rectangle => Region::Rectangle,
-                    Pass::Corridor => {
+                    Pass::Rectangle | Pass::Independent => Region::Rectangle,
+                    Pass::Corridor | Pass::RebuildCorridor => {
                         // Each guide consumes one search. Reserve a window
                         // for every viable guide before trying another one.
                         if budget < gaps.len() + 2 {
@@ -198,7 +260,12 @@ impl Candidate {
                             guide = self.guide_solver(rules, net);
                         }
                         let Some(solver) = guide.as_mut() else { break };
-                        let Some(region) = Self::corridor(solver, net, a, b) else {
+                        let shoulder = if matches!(pass, Pass::RebuildCorridor) {
+                            6
+                        } else {
+                            1
+                        };
+                        let Some(region) = Self::corridor(solver, net, a, b, shoulder) else {
                             continue;
                         };
                         region
@@ -219,22 +286,44 @@ impl Candidate {
                         break 'expand;
                     }
                     budget -= 1;
-                    let Some((board, summary, nets)) =
-                        self.window(rules, gap, margin, rounds.min(160), mode)
+                    let Some((mut board, summary, nets, shared_barrel)) =
+                        self.window(rules, gap, margin, rounds.min(160), mode, pass)
                     else {
                         continue;
                     };
                     *routing_ms += start.elapsed().as_secs_f64() * 1000.;
                     checks -= 1;
-                    let state = verify_local(&board, project)?;
+                    let mut state = verify_local(&board, project)?;
                     start = Instant::now();
                     let before = self.state.checked.report.unconnected_count;
+                    let mut links = Vec::new();
+                    if matches!(pass, Pass::RebuildCorridor)
+                        && checks > 0
+                        && state.checked.report.unconnected_count < before
+                        && !state.checked.improves(&self.state.checked)
+                    {
+                        links = crate::ocean::planes::reconnect_islands(
+                            &board,
+                            &state,
+                            &self.state.checked,
+                            rules.clearance,
+                        );
+                        if !links.is_empty() {
+                            board.append_routes(links.clone(), vec![]);
+                            *routing_ms += start.elapsed().as_secs_f64() * 1000.;
+                            checks -= 1;
+                            state = verify_local(&board, project)?;
+                            start = Instant::now();
+                        }
+                    }
                     let after = state.checked.report.unconnected_count;
                     if after < before && state.checked.improves(&self.state.checked) {
+                        self.repairs.tracks.extend(links);
                         eprintln!(
                             "[local] {pass:?} {} margin {margin} mm: {before} -> {after} opens",
                             self.board.net_name_by_id[&net]
                         );
+                        reused |= shared_barrel;
                         self.board = board;
                         self.summary = summary;
                         self.nets = nets;
@@ -245,7 +334,7 @@ impl Candidate {
             }
         }
         *routing_ms += start.elapsed().as_secs_f64() * 1000.;
-        Ok(())
+        Ok(reused)
     }
 
     // A guide can cross existing tracks at a price. It only selects the
@@ -267,7 +356,13 @@ impl Candidate {
         Some(solver)
     }
 
-    fn corridor(solver: &mut Solver<'_>, net: u32, start: Pin, end: Pin) -> Option<Region> {
+    fn corridor(
+        solver: &mut Solver<'_>,
+        net: u32,
+        start: Pin,
+        end: Pin,
+        shoulder: usize,
+    ) -> Option<Region> {
         let grid = &solver.grid;
         let job = Job {
             net,
@@ -289,7 +384,11 @@ impl Candidate {
             .map(|id| id % grid.area)
             .collect();
         let route = path.nodes.into_iter().map(|id| id % grid.area).collect();
-        Some(Region::Corridor { route, conflicts })
+        Some(Region::Corridor {
+            route,
+            conflicts,
+            shoulder,
+        })
     }
 
     fn window(
@@ -299,7 +398,8 @@ impl Candidate {
         margin: f64,
         rounds: usize,
         mode: Start,
-    ) -> Option<(Board, OceanSummary, Vec<Net>)> {
+        pass: Pass,
+    ) -> Option<(Board, OceanSummary, Vec<Net>, bool)> {
         let start = Instant::now();
         let mut solver = Solver::new(&self.board, rules)?;
         let grid = &mut solver.grid;
@@ -311,7 +411,9 @@ impl Candidate {
             let mut tasks = Vec::new();
             let mut cuts = Vec::new();
             if n.id == gap.net {
-                solver.search.set_fixed_centers(grid, n);
+                if !matches!(pass, Pass::Independent) {
+                    solver.search.set_fixed_centers(grid, n);
+                }
                 tasks.push(Job {
                     net: gap.net,
                     start: gap.start,
@@ -470,11 +572,63 @@ impl Candidate {
         }) {
             return None;
         }
+        if matches!(pass, Pass::RebuildCorridor) {
+            // A legal detour can expose an isolated sliver of a formerly
+            // covered zone. Prefer the old centerlines only after solving
+            // congestion, so this bias cannot prevent the bridge itself.
+            let mut field = vec![10; solver.grid.cells.len()];
+            for _ in 0..3 {
+                let mut changed = false;
+                for (n, (idx, cuts)) in work.iter_mut().zip(&mapping) {
+                    if cuts.is_empty() {
+                        continue;
+                    }
+                    let old = &self.nets[*idx].route;
+                    for id in old.used() {
+                        field[id] = 0;
+                    }
+                    let displaced = |r: &NetRoute| r.used().filter(|&id| field[id] != 0).count();
+                    n.route.occupy(&mut solver.grid, false);
+                    for reverse in [false, true] {
+                        let route = solver.propose(
+                            n,
+                            Mode::Follow {
+                                field: &field,
+                                weight: 60,
+                            },
+                            reverse,
+                        );
+                        if route.paths.len() == n.tasks.len()
+                            && displaced(&route) < displaced(&n.route)
+                        {
+                            n.route = route;
+                            changed = true;
+                        }
+                    }
+                    n.route.occupy(&mut solver.grid, true);
+                    for id in old.used() {
+                        field[id] = 10;
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+        }
+        let mut shared_barrel = false;
         let mut nets = self.nets.clone();
         for (n, (idx, cuts)) in work.into_iter().zip(mapping) {
             let paths = &mut nets[idx].route.paths;
             for mut replacement in n.route.paths {
                 if n.id == gap.net {
+                    // New drill records cover only fresh layer transitions.
+                    let area = solver.grid.area;
+                    shared_barrel = replacement.nodes.windows(2).any(|p| {
+                        p[0] / area != p[1] / area
+                            && !replacement
+                                .drills
+                                .contains(&(solver.grid.holes + p[0] % area))
+                    });
                     replacement.task = gap.task;
                     paths.push(replacement);
                     continue;
@@ -500,7 +654,7 @@ impl Candidate {
         // Plane repair only appends copper. Keep those already-verified
         // spokes and bridges, including ones outside the search rectangle.
         trial.append_routes(self.repairs.tracks.clone(), self.repairs.vias.clone());
-        Some((trial, stats, nets))
+        Some((trial, stats, nets, shared_barrel))
     }
 }
 
