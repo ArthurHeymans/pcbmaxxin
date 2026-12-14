@@ -53,6 +53,14 @@ python3 benchmarks/check.py --boards "$EXTERNAL" --solver negotiated --timeout 1
 
 Keep these four development cases separate from the other six reserved projects. The second command normalizes legacy modules on staged copies. Compare the same normalization on both sides. A timeout counts as a failure. The ESP32-S3 case tests drill clearance near pads with local copper clearance overrides. Check `ocean.new_errors.hole_clearance` independently of opens and thermal issues. Use a longer timeout to diagnose geometry, not to replace a missed deadline.
 
+## Checkpoint regression
+
+```sh
+python3 -B benchmarks/check_checkpoint.py --demo-root "$DEMOS" --boards "$EXTERNAL"
+```
+
+The pinned ECC83 demo checks byte-identical replay, corrupt data, changed pitch, rounds, project rules, a through-hole move and overwrite protection. Omit `--boards` to run just those cases. The optional Olimex ESP32-S3 case moves R2 by 0.6 mm, requires an incremental result with only one old copper record displaced, runs an independent KiCad refill, and reopens the updated checkpoint. Use the same binary for every step. Report checkpoint reuse separately from cold route times.
+
 ## Cross-section comparison
 
 Use `python3 -B benchmarks/check_section.py --demo-root "$DEMOS" --atlc /path/to/atlc` with a release binary. This optional reference check runs the independent atlc executable on four bitmaps generated from the pinned CM5 board's stackup. The pair uses a grounded symmetry wall halfway between the traces. The test compares twice that half-domain impedance with the differential estimate. The bitmap uses 400 pixels/mm and grounded boundaries eight substrate heights away. The in-process solver uses a boundary-conforming mesh with distant insulating boundaries. The test fails at 3% difference or above for any case. Agreement is not manufacturing validation.

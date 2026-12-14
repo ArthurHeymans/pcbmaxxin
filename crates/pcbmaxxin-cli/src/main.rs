@@ -173,6 +173,12 @@ enum Cmd {
         /// Use KiCad refills to replan split supplies in memory, then repair thermals.
         #[arg(long, conflicts_with_all = ["plane_feedback", "plane_snapshot", "gpu_wave", "escape_shift_mm"])]
         auto_feedback: bool,
+        /// Save freshly checked Ocean copper to a new .pmx file. Implies --auto-feedback.
+        #[arg(long, conflicts_with_all = ["plane_feedback", "plane_snapshot", "gpu_wave", "escape_shift_mm", "pair_gap"])]
+        checkpoint: Option<PathBuf>,
+        /// Recheck a local .pmx checkpoint, routing from scratch on a miss.
+        #[arg(long, conflicts_with_all = ["plane_feedback", "plane_snapshot", "gpu_wave", "escape_shift_mm", "pair_gap"])]
+        resume: Option<PathBuf>,
         /// Try to bring complementary traces together at this edge gap in mm.
         #[arg(long, conflicts_with = "gpu_wave")]
         pair_gap: Option<f64>,
@@ -336,7 +342,7 @@ fn single_class_knobs(
     Ok(knobs)
 }
 
-fn stage_rules(input: &std::path::Path, output: &std::path::Path) -> std::io::Result<()> {
+fn missing_rules(input: &std::path::Path, output: &std::path::Path) -> std::io::Result<Vec<(PathBuf, PathBuf)>> {
     // KiCad resolves rules by board stem. Validate both files before copying
     // either: an extra destination rule is a conflict even for standalone inputs.
     let mut missing = Vec::new();
@@ -357,11 +363,19 @@ fn stage_rules(input: &std::path::Path, output: &std::path::Path) -> std::io::Re
             missing.push((src, dst));
         }
     }
-    for (src, dst) in missing {
+    Ok(missing)
+}
+
+fn stage_rules(input: &std::path::Path, output: &std::path::Path) -> std::io::Result<()> {
+    for (src, dst) in missing_rules(input, output)? {
         let mut file = std::fs::File::create_new(dst)?;
         std::io::copy(&mut std::fs::File::open(src)?, &mut file)?;
     }
     Ok(())
+}
+
+fn staged_file(path: &std::path::Path) -> std::io::Result<tempfile::NamedTempFile> {
+    tempfile::NamedTempFile::new_in(path.parent().unwrap_or(std::path::Path::new(".")))
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -778,6 +792,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             rounds,
             plane_feedback,
             auto_feedback,
+            checkpoint,
+            resume,
             pair_gap,
             plane_snapshot,
             escape_shift_mm,
@@ -789,6 +805,24 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             if knobs_path.is_none() {
                 knobs.infer_from_board(&board, &board_path);
             }
+            let caching = checkpoint.is_some() || resume.is_some();
+            if caching {
+                if place_seeds != 0 || output.extension().is_none_or(|s| s != "kicad_pcb") || output.try_exists()? {
+                    return Err("checkpoint routing needs fixed placement and a new .kicad_pcb output".into());
+                }
+                missing_rules(&board_path, &output)?;
+                if checkpoint.iter().chain(&resume).any(|p| p.extension().is_none_or(|s| s != "pmx")) {
+                    return Err("checkpoint paths must end in .pmx".into());
+                }
+                if let Some(path) = &checkpoint && path.try_exists()? {
+                    return Err("--checkpoint needs a new file; the old checkpoint is never overwritten".into());
+                }
+                if let Some(path) = &render && (path.try_exists()? || path.extension().is_none_or(|s| s != "png")) {
+                    return Err("checkpoint routing needs a new .png render path".into());
+                }
+            }
+            let auto_feedback = auto_feedback || caching;
+            let mut cached = None;
             if !plane_feedback.is_empty() && (place_seeds > 0 || escape_shift_mm.is_some()) {
                 return Err("--plane-feedback needs the same placement as the reported board".into());
             }
@@ -828,7 +862,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 if let Some(distance) = escape_shift_mm {
                     pcbmaxxin_pnr::ocean::negotiated::shift_passives(&mut board, &rules, &knobs, distance)?;
                 }
-                if auto_feedback {
+                if caching {
+                    use pcbmaxxin_pnr::ocean::negotiated::checkpoint::{Options, route};
+                    let options = Options {
+                        rounds, pitch, explicit_knobs: knobs_path.is_some(), resume: resume.as_deref(),
+                    };
+                    let run = route(&mut board, &rules, &board_path, &knobs, options)?;
+                    eprintln!("[checkpoint] {}", serde_json::to_string(&run.mode)?);
+                    let summary = run.summary().clone();
+                    cached = Some(run);
+                    summary
+                } else if auto_feedback {
                     pcbmaxxin_pnr::ocean::negotiated::route_automatic(
                         &mut board, &rules, rounds, &board_path, &knobs,
                     )?
@@ -848,15 +892,30 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 if escape_shift_mm.is_some() {return Err("--escape-shift-mm requires negotiated routing".into());}
                 run_ocean_routing(&mut board, &knobs, universes, pitch, shove_iters, gpu_wave)
             };
-            stage_rules(&board_path, &output)?;
-            board.save(&output)?;
             let (metrics, _) = evaluate_board(&board, &knobs);
-            if let Some(png_path) = render {
-                render_board_png(&board, &knobs, None, &png_path, 1600)?;
-            }
-            let report = drc.then(|| run_kicad_drc(&output)).transpose()?;
+            let report = if let Some(run) = &cached {
+                let export = staged_file(&output)?;
+                board.save(export.path())?;
+                let image = render.as_deref().map(staged_file).transpose()?;
+                if let Some(file) = &image {
+                    render_board_png(&board, &knobs, None, file.path(), 1600)?;
+                }
+                stage_rules(&board_path, &output)?;
+                export.persist_noclobber(&output)?;
+                let report = if drc { run_kicad_drc(&output)? } else { run.report.clone() };
+                if let (Some(file), Some(path)) = (image, render) { file.persist_noclobber(path)?; }
+                if let Some(path) = checkpoint { run.save(&path)?; }
+                Some(report)
+            } else {
+                stage_rules(&board_path, &output)?;
+                board.save(&output)?;
+                if let Some(path) = render { render_board_png(&board, &knobs, None, &path, 1600)?; }
+                drc.then(|| run_kicad_drc(&output)).transpose()?
+            };
             if cli.json {
-                println!("{}", serde_json::json!({"summary": summary, "metrics": metrics, "drc": report}));
+                let mut data = serde_json::json!({"summary": summary, "metrics": metrics, "drc": report});
+                if let Some(run) = cached { data["checkpoint"] = serde_json::to_value(run.mode)?; }
+                println!("{data}");
                 return Ok(());
             }
             println!(

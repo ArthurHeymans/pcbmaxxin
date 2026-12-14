@@ -1,6 +1,13 @@
 # pcbmaxxin
 
-GPU-accelerated, knob-steerable PCB place-and-route engine for KiCad (`.kicad_pcb`), built for tight AI/human iteration loops.
+Experimental PCB placement and routing for KiCad (`.kicad_pcb`). The negotiated router runs on the CPU. CUDA accelerates placement and parts of the classic router. Always refill zones and review KiCad DRC before using a routed board.
+
+## TODO
+
+- Close `/A15` and resolve the four remaining thermal findings on the Neo6502 benchmark.
+- Extend incremental routing beyond a single translated resistor or capacitor.
+- Add a time budget for routing and report the best verified result available at the deadline.
+- Benchmark GPU acceleration of detailed search against the CPU router at equal routing quality.
 
 ## Architecture
 
@@ -121,6 +128,25 @@ This example runs on the CM5 demo. The numbers are test constraints, not interfa
 ```
 
 `microstrip` checks a nominal cross section on each used layer, using the routed width and the specified pair gap. It requires a uniform width on each layer, positive anchored reference coverage on every used layer of each member (`min_layer_reference_percent`), and for pairs a positive ribbon coverage constraint. Net-wide `min_percent` is a separate check. It does not apply the nominal impedance to uncoupled sections or replace the supplied timing model. `anchored` counts only refilled islands that reach a reference pad in the copper graph. Arc-only and edge-only connections can be missed. `max_unbacked_segment_mm` applies to the longest sampled interruption on one straight segment. `max_unbacked_region_mm` joins adjacent interruptions across bends at coincident same-layer endpoints, including all arms at a branch. It does not join across vias. `max_return_via_mm` implies anchored coverage. At each signal via it requires a nearby reference through via contacting all reference islands seen at the launches. A transition that stays on the same reference island reports zero distance. The same distance bounds the walk out of the antipad. Ambiguous branches or missing contacts fail the check. These checks are conservative geometry tests, not a field solution for the actual return current.
+
+## Ocean checkpoints
+
+Use a new `.pmx` file for each saved result. Both options imply negotiated `--auto-feedback`. Use the same binary, round limit, pitch, knobs and project rules when resuming.
+
+```sh
+pcbmaxxin ocean board.kicad_pcb --rounds 400 --checkpoint first.pmx -o first.kicad_pcb
+# Edit the original input, not the routed export.
+pcbmaxxin ocean board.kicad_pcb --rounds 400 --resume first.pmx \
+  --checkpoint second.pmx -o second.kicad_pcb
+```
+
+A checkpoint stores the router's tracks, through vias, footprint origins, summary and compatibility fingerprints, not an editable project or a paused search. Treat it as a private local cache. The checksum detects corruption, not forgery. Keep the original `.kicad_pcb`, `.kicad_pro` and `.kicad_dru` files. KiCad must be available even on a cache hit.
+
+- **Exact reuse:** Ocean installs the copper on the current input and checks a fresh refill against the saved findings. This can reproduce a partial route, including its opens. It does not improve the route. Inspect `drc` before using the output.
+- **Translation:** On a fully connected route, Ocean can move the two free track ends of one unlocked, unanchored two-pad SMD resistor or capacitor. Move at most 1 mm along an axis or diagonal, without rotating. Each pad needs a single unambiguous attachment on its own layer. Ocean rechecks both the prior and edited boards and requires zero opens and no new findings. Existing library and reference text warnings may move with the part.
+- **Cold fallback:** An incompatible or corrupt cache, changed rules or netlist, unsupported edit or failed reuse check triggers ordinary routing. This includes unrelated formatting or UUID changes on a KiCad resave. Cold routing may itself leave opens or errors. `--json` reports `checkpoint` as `"cold"`, `"exact"`, `{"translated":"R2"}` or `{"fallback":"reason"}` and includes the fresh DRC counts.
+
+Checkpoint runs require a new `.kicad_pcb` output. Do not combine them with automatic placement, escape shifting, pair refinement, classic routing or external plane feedback. A new build invalidates the cache.
 
 ## Ocean routing
 

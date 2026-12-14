@@ -1,6 +1,7 @@
 //! Board-wide negotiated routing. Each net owns its paths and the exact set
 //! of lattice resources they reserve. A round revisits only competing nets.
 //! Temporary overlap is allowed during search, never during legalization.
+pub mod checkpoint;
 mod escape;
 mod grid;
 pub(super) mod islands;

@@ -97,6 +97,45 @@ pub(crate) struct Checked {
 }
 
 impl Checked {
+    // Compare fresh refills, not just totals. A translated reference and its
+    // library warning move with the part; only translate those two anchors.
+    pub(crate) fn validate_translation(&self, before: &Self, reference: &str, dx: f64, dy: f64) -> Result<(), PnrError> {
+        self.validate_against(before)?;
+        let mut allowed = before.violations.clone();
+        for ((kind, objects), n) in &self.violations {
+            let prefix = match kind.as_str() {
+                "lib_footprint_issues" => Some(format!("Footprint {reference} at ")),
+                "text_height" => Some(format!("Reference field of {reference} at ")),
+                _ => None,
+            };
+            let mut key = objects.clone();
+            if let Some(prefix) = prefix {
+                for item in &mut key {
+                    if let Some((x,y)) = item.strip_prefix(&prefix).and_then(|s| s.split_once(','))
+                        && let (Ok(x),Ok(y)) = (x.parse::<f64>(),y.parse::<f64>()) {
+                        let nm = |v: f64| (v * 1e6).round() / 1e6;
+                        *item = format!("{prefix}{},{}",nm(x-dx),nm(y-dy));
+                    }
+                }
+                key.sort();
+            }
+            let count = allowed.entry((kind.clone(),key)).or_default();
+            *count = count.checked_sub(*n).ok_or_else(|| PnrError::Drc(format!("new {kind}: {}", objects.join(", "))))?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn checkpoint_digest(&self) -> String {
+        let mut h = blake3::Hasher::new();
+        for entries in [&self.violations, &self.blocking] {
+            h.update(&serde_json::to_vec(&entries.iter().collect::<Vec<_>>()).expect("serializable findings"));
+        }
+        for (net, pairs) in &self.open_items {
+            h.update(&serde_json::to_vec(&(net,pairs.len())).expect("serializable opens"));
+        }
+        h.finalize().to_hex().to_string()
+    }
+
     pub(crate) fn repair_layers(&mut self) -> impl Iterator<Item = &mut String> {
         self.thermals.iter_mut().map(|t| &mut t.layer)
             .chain(self.islands.values_mut().map(|i| &mut i.layer))

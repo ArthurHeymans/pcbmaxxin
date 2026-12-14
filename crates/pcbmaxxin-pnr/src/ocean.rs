@@ -26,7 +26,7 @@ use copper::{Circuit, Terminal};
 use crate::fanout::run_template_fanout;
 use crate::octilinear::{OctiChain, all_octilinear};
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct OceanSummary {
     pub universes: usize,
     pub best_universe: usize,

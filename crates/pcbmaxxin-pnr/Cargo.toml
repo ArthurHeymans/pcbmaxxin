@@ -15,7 +15,9 @@ pcbmaxxin-gpu = { path = "../pcbmaxxin-gpu" }
 rayon.workspace = true
 rstar.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+blake3 = "1.8"
+tempfile = "3"
 spade.workspace = true
 thiserror.workspace = true
 viahop.workspace = true

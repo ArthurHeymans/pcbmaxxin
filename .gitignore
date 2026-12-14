@@ -2,5 +2,7 @@
 /benchmarks/boards
 **/*.rs.bk
 *.png
+*.pmx
+*.kicad_prl
 *.json
 !**/fixtures/**/*.json

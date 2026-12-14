@@ -19,6 +19,7 @@ pcbmaxxin-gpu = { path = "../pcbmaxxin-gpu" }
 pcbmaxxin-pnr = { path = "../pcbmaxxin-pnr" }
 serde.workspace = true
 serde_json.workspace = true
+tempfile = "3"
 
 [lints]
 workspace = true
