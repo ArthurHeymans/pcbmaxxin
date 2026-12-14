@@ -159,9 +159,7 @@ fn candidates(
                                 }
                                 let next = at - xy + y * grid.nx + x;
                                 if !grid.free_for_wire(next, n.id)
-                                    || (u != 0
-                                        && v != 0
-                                        && !grid.permits_diagonal(at, next, u, v, n.id))
+                                    || !grid.permits_step(at, next, u, v, n.id)
                                     || (next != p.nodes[end]
                                         && (grid.cells[next].owner != 0
                                             || (seen.contains(&next) && !window.contains(&next))))

@@ -612,7 +612,7 @@ impl Path {
                 for _ in 0..len {
                     let next = id.wrapping_add_signed(x + y * grid.nx as isize);
                     if !grid.free_for_wire(next, net)
-                        || (x != 0 && y != 0 && !grid.permits_diagonal(id, next, x, y, net))
+                        || !grid.permits_step(id, next, x, y, net)
                     {
                         parts.reverse();
                         continue 'elbow;
@@ -1619,39 +1619,68 @@ impl<'a> Solver<'a> {
     }
 
     fn legalize_best(&mut self, nets: &mut [Net], saved: &[NetRoute]) {
-        if nets
-            .iter()
-            .all(|n| n.contested == 0 && n.route.paths.len() == n.tasks.len())
-        {
+        let complete = |nets: &[Net], grid: &Grid| {
+            nets.iter().all(|n| {
+                n.route.paths.len() == n.routable.len() && n.conflicts(grid).next().is_none()
+            })
+        };
+        if complete(nets, &self.grid) {
             return;
         }
         self.restore(nets, saved);
-        let mut order: Vec<_> = (0..nets.len()).collect();
-        let competing = order
+        let forward: Vec<_> = (0..nets.len()).collect();
+        let competing = forward
             .iter()
             .filter(|&&i| nets[i].conflicts(&self.grid).next().is_some())
             .count();
-        self.legalize(nets, &order);
+        let mut orders = vec![forward];
         if competing > 1 {
             // Greedy legalization depends on which competing net moves first.
-            // Compare against a second pass that prioritizes the most contested
-            // resources per branch. Never publish the provisional state.
-            let first: Vec<_> = nets.iter().map(|n| n.route.clone()).collect();
-            self.restore(nets, saved);
-            order.sort_by_cached_key(|&i| {
+            // Try contested-first and reversed orders, running rescue on each
+            // before comparing, and stop at the first complete legal candidate.
+            let mut contested: Vec<_> = (0..nets.len()).collect();
+            contested.sort_by_cached_key(|&i| {
                 let net = &nets[i];
                 let excess = net.conflicts(&self.grid).count();
                 std::cmp::Reverse(excess * 100 / net.tasks.len())
             });
-            self.legalize(nets, &order);
-            let connected =
-                |routes: &[NetRoute]| routes.iter().map(|r| r.paths.len()).sum::<usize>();
-            let second = nets.iter().map(|n| n.route.paths.len()).sum::<usize>();
-            if connected(&first) >= second {
-                self.restore(nets, &first);
+            let reversed: Vec<_> = (0..nets.len()).rev().collect();
+            for candidate in [contested, reversed] {
+                if !orders.contains(&candidate) {
+                    orders.push(candidate);
+                }
             }
         }
-        self.rescue(nets);
+        let connected =
+            |routes: &[NetRoute]| routes.iter().map(|r| r.paths.len()).sum::<usize>();
+        let mut best: Option<(usize, Vec<NetRoute>)> = None;
+        for (pass, order) in orders.iter().enumerate() {
+            if self
+                .search
+                .deadline
+                .is_some_and(|d| std::time::Instant::now() >= d)
+            {
+                break;
+            }
+            if pass > 0 {
+                self.restore(nets, saved);
+            }
+            self.legalize(nets, order);
+            self.rescue(nets);
+            if complete(nets, &self.grid) {
+                return;
+            }
+            let routes: Vec<_> = nets.iter().map(|n| n.route.clone()).collect();
+            let count = connected(&routes);
+            if best.as_ref().is_none_or(|(b, _)| count > *b) {
+                best = Some((count, routes));
+            }
+        }
+        if let Some((_, routes)) = best {
+            self.restore(nets, &routes);
+        } else {
+            self.restore(nets, saved);
+        }
     }
 
     // Legalization can strand a pin behind a single movable wire. Try an

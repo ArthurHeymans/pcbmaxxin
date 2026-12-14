@@ -4,7 +4,9 @@ pub mod knobs;
 pub mod metrics;
 pub mod render;
 
-pub use board::{Board, CopperLayer, Footprint, Net, Pad, Rect, Side, TrackSegment, Via};
+pub use board::{
+    Board, CopperLayer, CopperSelection, Footprint, Net, Pad, Rect, Side, TrackSegment, Via,
+};
 pub use knobs::{
     Anchor, BoardEdge, Cluster, Keepout, Knobs, PinBinding, PlaceKnobs, Repulsion, RouteKnobs,
 };

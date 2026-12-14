@@ -342,7 +342,7 @@ impl Fronts {
             };
             for (other, dx, dy) in neighbors(grid, id) {
                 let diag = dx != 0 && dy != 0;
-                if !diag || grid.permits_diagonal(id, other, dx, dy, net) {
+                if grid.permits_step(id, other, dx, dy, net) {
                     visit(other, if diag { 14 } else { 10 });
                 }
             }

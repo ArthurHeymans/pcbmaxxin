@@ -1,7 +1,7 @@
 //! A track center and a drill center are different resources. One through
 //! drill reserves clearance on every copper layer, even on a plane layer.
 use super::{Point, Rules};
-use crate::ocean::pt_seg_dist;
+use crate::ocean::{pt_seg_dist, seg_seg_dist};
 use pcbmaxxin_core::{Board, Rect, Side};
 
 pub(super) const WALL: u32 = u32::MAX;
@@ -13,13 +13,26 @@ pub(super) struct Cell {
     pub history: u16,
 }
 
+#[derive(Clone, Copy)]
+enum Stencil {
+    Exact,
+    Swept,
+}
+
+const STEP_DIRS: [(f64, f64); 4] = [(1., 0.), (0., 1.), (1., -1.), (1., 1.)];
+
+#[inline]
+fn block_owner(slot: &mut u32, net: u32) {
+    *slot = if net != 0 && (*slot == 0 || *slot == net) {
+        net
+    } else {
+        WALL
+    };
+}
+
 impl Cell {
     pub(super) fn block(&mut self, net: u32) {
-        self.owner = if net != 0 && (self.owner == 0 || self.owner == net) {
-            net
-        } else {
-            WALL
-        };
+        block_owner(&mut self.owner, net);
     }
 }
 
@@ -192,9 +205,10 @@ pub(super) struct Grid {
     pub cells: Vec<Cell>,
     pub plane_cost: Vec<u32>,
     pub solid: Vec<bool>,
-    // Ownership of the two diagonals leaving a cell to its right. Both
-    // endpoints may clear a rounded corner while the swept wire clips it.
-    diagonal: Vec<[u32; 2]>,
+    // Ownership of the four canonical undirected steps leaving a cell:
+    // (+x, 0), (0, +y), (+x, -y), (+x, +y). Both endpoints may clear an
+    // obstacle while the swept segment between them clips it.
+    steps: Vec<[u32; 4]>,
     // Offsets relative to the center of a straight track and a through hole.
     wire: Vec<(isize, isize, bool)>,
     fringe: [Vec<(isize, isize, bool)>; 9],
@@ -367,7 +381,7 @@ impl Grid {
             .collect();
         let mut cells = vec![Cell::default(); holes + area];
         let mut solid = vec![false; area];
-        let mut diagonal = vec![[0u32; 2]; holes];
+        let mut steps = vec![[0u32; 4]; holes];
         let mut grid = Self {
             gap: gap.unwrap_or(rules.clearance),
             wider: Vec::new(),
@@ -382,7 +396,7 @@ impl Grid {
             origin: (origin(board.outline.x0, 0), origin(board.outline.y0, 1)),
             cells: vec![],
             solid: vec![],
-            diagonal: vec![],
+            steps: vec![],
             wire: vec![],
             fringe: Default::default(),
             drill: vec![],
@@ -472,10 +486,11 @@ impl Grid {
                         if dist >= radius + gap - 1e-7 && dist < radius + gap + 1.415 * pitch {
                             let start = (cos * dx - sin * dy, sin * dx + cos * dy);
                             let (hx, hy) = (half_x - r, half_y - r);
-                            for (k, y_step) in [-pitch, pitch].into_iter().enumerate() {
+                            for (k, (ux, uy)) in STEP_DIRS.into_iter().enumerate() {
+                                let (x_step, y_step) = (ux * pitch, uy * pitch);
                                 let end = (
-                                    start.0 + cos * pitch - sin * y_step,
-                                    start.1 + sin * pitch + cos * y_step,
+                                    start.0 + cos * x_step - sin * y_step,
+                                    start.1 + sin * x_step + cos * y_step,
                                 );
                                 if crate::ocean::seg_box_dist(start, end, -hx, -hy, hx, hy)
                                     < radius + gap + r - 1e-7
@@ -484,14 +499,7 @@ impl Grid {
                                         if layers & (1 << layer) == 0 {
                                             continue;
                                         }
-                                        let owner = &mut diagonal[id + layer * area][k];
-                                        *owner = if pad.net_id != 0
-                                            && (*owner == 0 || *owner == pad.net_id)
-                                        {
-                                            pad.net_id
-                                        } else {
-                                            WALL
-                                        };
+                                        block_owner(&mut steps[id + layer * area][k], pad.net_id);
                                     }
                                 }
                             }
@@ -714,12 +722,13 @@ impl Grid {
         }
         grid.cells = cells;
         grid.solid = solid;
-        grid.diagonal = diagonal;
+        grid.steps = steps;
         Some(grid)
     }
-    /// Existing copper is continuous, not snapped to the new lattice. For a
-    /// wire crossing between samples, allow for half a diagonal step along
-    /// the moving segment. Through drills see obstacles on every layer.
+    /// Existing copper is continuous, not snapped to the new lattice. Stamp
+    /// exact cell clearance so minimum-pitch parallel lanes stay open, and
+    /// block any axial or 45-degree step whose centerline clips frozen copper.
+    /// Through drills see obstacles on every layer.
     pub(super) fn freeze(&mut self, board: &Board, rules: &Rules, allowed: &[String]) {
         self.restrict_layers(allowed);
         self.freeze_copper(rules, &board.segments, &board.vias, |_| 0);
@@ -827,10 +836,65 @@ impl Grid {
         owner: fn(u32) -> u32,
     ) {
         let mut cells = std::mem::take(&mut self.cells);
-        self.copper_cells(rules, tracks, vias, |id, net| {
+        self.copper_cells_mode(rules, tracks, vias, Stencil::Exact, |id, net| {
             cells[id].block(if id >= self.holes { 0 } else { owner(net) });
         });
         self.cells = cells;
+        // Exact cell clearance preserves parallel minimum-pitch lanes; block
+        // any axial or 45-degree step whose centerline clips a frozen track or via.
+        let pitch = self.pitch;
+        let area = self.area;
+        let clr = self.gap;
+        let mut steps = std::mem::take(&mut self.steps);
+        for s in tracks {
+            let Some(l) = self.layers.iter().position(|name| *name == s.layer) else {
+                continue;
+            };
+            let wire = (rules.width + s.width) * 0.5 + clr;
+            let r = wire + 1.415 * pitch;
+            let net = owner(s.net_id);
+            self.visit(
+                ((s.x0 + s.x1) * 0.5, (s.y0 + s.y1) * 0.5),
+                ((s.x1 - s.x0).abs() * 0.5 + r, (s.y1 - s.y0).abs() * 0.5 + r),
+                |i, (x, y)| {
+                    let d = pt_seg_dist((x, y), (s.x0, s.y0), (s.x1, s.y1));
+                    if d >= wire - 1e-7 && d < r {
+                        for (k, (ux, uy)) in STEP_DIRS.into_iter().enumerate() {
+                            if seg_seg_dist(
+                                (x, y),
+                                (x + ux * pitch, y + uy * pitch),
+                                (s.x0, s.y0),
+                                (s.x1, s.y1),
+                            ) < wire - 1e-7
+                            {
+                                block_owner(&mut steps[l * area + i][k], net);
+                            }
+                        }
+                    }
+                },
+            );
+        }
+        for v in vias {
+            let land = (v.size * 0.5 + clr).max(v.drill * 0.5 + rules.hole_clearance);
+            let wire = rules.width * 0.5 + land;
+            let r = wire + 1.415 * pitch;
+            let net = owner(v.net_id);
+            self.visit((v.x, v.y), (r, r), |i, (x, y)| {
+                let d = (x - v.x).hypot(y - v.y);
+                if d >= wire - 1e-7 && d < r {
+                    for (k, (ux, uy)) in STEP_DIRS.into_iter().enumerate() {
+                        if pt_seg_dist((v.x, v.y), (x, y), (x + ux * pitch, y + uy * pitch))
+                            < wire - 1e-7
+                        {
+                            for l in 0..self.layers.len() {
+                                block_owner(&mut steps[l * area + i][k], net);
+                            }
+                        }
+                    }
+                }
+            });
+        }
+        self.steps = steps;
     }
 
     pub(super) fn copper_cells(
@@ -838,14 +902,30 @@ impl Grid {
         rules: &Rules,
         tracks: &[super::TrackSegment],
         vias: &[super::Via],
+        mark: impl FnMut(usize, u32),
+    ) {
+        // Diagnostic callers (explain, blockers) keep conservative swept cells
+        // so they never report a path clear that the hard edge stencil rejects.
+        self.copper_cells_mode(rules, tracks, vias, Stencil::Swept, mark);
+    }
+
+    fn copper_cells_mode(
+        &self,
+        rules: &Rules,
+        tracks: &[super::TrackSegment],
+        vias: &[super::Via],
+        stencil: Stencil,
         mut mark: impl FnMut(usize, u32),
     ) {
-        let swept = |radius: f64| radius.hypot(self.pitch * std::f64::consts::FRAC_1_SQRT_2);
-        let via =
-            (rules.diameter * 0.5 + rules.clearance).max(rules.drill * 0.5 + rules.hole_clearance);
+        let inflate = |radius: f64| match stencil {
+            Stencil::Swept => radius.hypot(self.pitch * std::f64::consts::FRAC_1_SQRT_2),
+            Stencil::Exact => radius,
+        };
+        let clr = self.gap;
+        let via = (rules.diameter * 0.5 + clr).max(rules.drill * 0.5 + rules.hole_clearance);
         for s in tracks {
             let layer = self.layers.iter().position(|l| *l == s.layer);
-            let wire = swept((rules.width + s.width) * 0.5 + rules.clearance);
+            let wire = inflate((rules.width + s.width) * 0.5 + clr);
             let hole = via + s.width * 0.5;
             let r = wire.max(hole);
             self.visit(
@@ -853,32 +933,32 @@ impl Grid {
                 ((s.x1 - s.x0).abs() * 0.5 + r, (s.y1 - s.y0).abs() * 0.5 + r),
                 |i, (x, y)| {
                     let d = pt_seg_dist((x, y), (s.x0, s.y0), (s.x1, s.y1));
-                    if d < wire
+                    if d < wire - 1e-7
                         && let Some(l) = layer
                     {
                         mark(l * self.area + i, s.net_id);
                     }
-                    if d < hole {
+                    if d < hole - 1e-7 {
                         mark(self.holes + i, s.net_id);
                     }
                 },
             );
         }
         for v in vias {
-            let land = (v.size * 0.5 + rules.clearance).max(v.drill * 0.5 + rules.hole_clearance);
-            let wire = swept(rules.width * 0.5 + land);
+            let land = (v.size * 0.5 + clr).max(v.drill * 0.5 + rules.hole_clearance);
+            let wire = inflate(rules.width * 0.5 + land);
             let hole = (via + v.size * 0.5)
                 .max(rules.diameter * 0.5 + land)
                 .max((rules.drill + v.drill) * 0.5 + rules.drill_spacing);
             let r = wire.max(hole);
             self.visit((v.x, v.y), (r, r), |i, (x, y)| {
                 let d = (x - v.x).hypot(y - v.y);
-                if d < wire {
+                if d < wire - 1e-7 {
                     for l in 0..self.layers.len() {
                         mark(l * self.area + i, v.net_id);
                     }
                 }
-                if d < hole {
+                if d < hole - 1e-7 {
                     mark(self.holes + i, v.net_id);
                 }
             });
@@ -919,9 +999,18 @@ impl Grid {
         !self.solid[id % self.area] && c.demand == 0 && (c.owner == 0 || c.owner == net)
     }
     #[inline]
-    pub fn permits_diagonal(&self, id: usize, next: usize, dx: isize, dy: isize, net: u32) -> bool {
-        let from = if dx > 0 { id } else { next };
-        let owner = self.diagonal[from][usize::from(dx == dy)];
+    pub fn permits_step(&self, id: usize, next: usize, dx: isize, dy: isize, net: u32) -> bool {
+        if dx == 0 && dy == 0 {
+            return true;
+        }
+        let (from, dir) = if dy == 0 {
+            (if dx > 0 { id } else { next }, 0)
+        } else if dx == 0 {
+            (if dy > 0 { id } else { next }, 1)
+        } else {
+            (if dx > 0 { id } else { next }, if dx == dy { 3 } else { 2 })
+        };
+        let owner = self.steps[from][dir];
         owner == 0 || owner == net
     }
     pub fn at(&self, p: Point) -> usize {
@@ -987,5 +1076,60 @@ impl Grid {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pcbmaxxin_core::{Knobs, TrackSegment};
+    use std::path::Path;
+
+    #[test]
+    fn frozen_copper_allows_exact_pitch_lane_and_blocks_clipping_axial_step() {
+        let file = Path::new("tests/fixtures/rectangle.kicad_pcb");
+        let board = Board::load(file).unwrap();
+        let mut rules = Rules::for_project(&board, &Knobs::default(), file, 0.08, false).unwrap();
+        rules.width = 0.20;
+        rules.clearance = 0.20;
+        rules.pitch = 0.08;
+        let mut grid = Grid::routing(&board, &rules).unwrap();
+
+        let a = grid.at((grid.origin.0 + 1.6, grid.origin.1 + 1.6));
+        let (ax, ay) = grid.xy(a);
+        let b = a + 1; // (+pitch, 0) horizontal step
+        let parallel = TrackSegment {
+            x0: ax - 0.8,
+            y0: ay + 0.40,
+            x1: ax + 0.8,
+            y1: ay + 0.40,
+            width: 0.20,
+            layer: "F.Cu".into(),
+            net_id: 1,
+        };
+        // Exact minimum pitch (0.40 mm = width + clearance): both cells and step stay open.
+        grid.freeze_copper(&rules, &[parallel], &[], std::convert::identity);
+        assert!(grid.free_for_wire(a, 2));
+        assert!(grid.free_for_wire(b, 2));
+        assert!(grid.permits_step(a, b, 1, 0, 2));
+        assert!(grid.permits_step(b, a, -1, 0, 2));
+
+        // Endpoint 0.399 mm above midpoint (ax + 0.04, ay): 0.401 mm from both a and b,
+        // so both cells clear 0.40 mm while the horizontal step clips it.
+        let stub = TrackSegment {
+            x0: ax + 0.04,
+            y0: ay - 0.399,
+            x1: ax + 0.04,
+            y1: ay - 1.0,
+            width: 0.20,
+            layer: "F.Cu".into(),
+            net_id: 1,
+        };
+        grid.freeze_copper(&rules, &[stub], &[], std::convert::identity);
+        assert!(grid.free_for_wire(a, 2));
+        assert!(grid.free_for_wire(b, 2));
+        assert!(!grid.permits_step(a, b, 1, 0, 2));
+        assert!(!grid.permits_step(b, a, -1, 0, 2));
+        assert!(grid.permits_step(a, b, 1, 0, 1));
     }
 }
