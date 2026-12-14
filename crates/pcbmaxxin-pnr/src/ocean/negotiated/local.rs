@@ -18,6 +18,14 @@ struct Cut {
     last: usize,
 }
 
+#[derive(Clone, Copy)]
+enum Start {
+    // A plane split may need a different ordering of every lane in the cut.
+    Rebuild,
+    // On a missing signal, displace only the paths competing with the bridge.
+    Retain,
+}
+
 struct Gap {
     task: usize,
     net: u32,
@@ -49,7 +57,7 @@ impl Candidate {
             return Ok(());
         }
         // Limit search and expensive refills separately across all open nets.
-        let mut budget = 32;
+        let mut budget = 64;
         let mut checks = 6;
         let mut start = Instant::now();
         let mut seen = HashSet::new();
@@ -74,18 +82,27 @@ impl Candidate {
                 break;
             };
             seen.insert((net, task));
-            let mut options = vec![];
-            if self.board.pours.contains_key(&net)
-                && let Some(grid) = Grid::new(&self.board, rules)
-            {
+            let mut options = vec![(job.start, end)];
+            if let Some(grid) = Grid::new(&self.board, rules) {
                 for [a, b] in
                     islands::crossings(&grid, &self.board, net, &self.state.fills, job.start, end)
                 {
                     options.push((pin(&grid, a), pin(&grid, b)));
                 }
             }
-            options.push((job.start, end));
-            'expand: for margin in [1.5, 3., 5.] {
+            let opens = &self.state.checked.open_items[&self.board.net_name_by_id[&net]];
+            let split = opens.iter().any(|pair| {
+                matches!(
+                    pair,
+                    [crate::drc::Endpoint::Zone, crate::drc::Endpoint::Zone]
+                )
+            });
+            let (mode, margins): (Start, &[f64]) = if split {
+                (Start::Rebuild, &[1.5, 3., 5.])
+            } else {
+                (Start::Retain, &[1.5, 2., 2.5, 3., 3.5, 4., 5.])
+            };
+            'expand: for &margin in margins {
                 for &(a, b) in &options {
                     if budget == 0 || checks == 0 {
                         break 'expand;
@@ -93,7 +110,7 @@ impl Candidate {
                     if (a.center.0 - b.center.0)
                         .abs()
                         .max((a.center.1 - b.center.1).abs())
-                        > 16.
+                        > 18.
                     {
                         continue;
                     }
@@ -105,7 +122,7 @@ impl Candidate {
                     };
                     budget -= 1;
                     let Some((board, summary, nets)) =
-                        self.window(rules, &gap, margin, rounds.min(80))
+                        self.window(rules, &gap, margin, rounds.min(160), mode)
                     else {
                         continue;
                     };
@@ -141,6 +158,7 @@ impl Candidate {
         gap: &Gap,
         margin: f64,
         rounds: usize,
+        mode: Start,
     ) -> Option<(Board, OceanSummary, Vec<Net>)> {
         let start = Instant::now();
         let (a, b) = gap.start.center;
@@ -214,6 +232,38 @@ impl Candidate {
         }
         if work.len() > 48 {
             return None;
+        }
+        // Each old span reserves its own clearance. With these seeds only
+        // the new bridge starts without a path on the first round.
+        if matches!(mode, Start::Retain) {
+            for (n, (idx, cuts)) in work.iter_mut().zip(&mapping) {
+                if cuts.is_empty() {
+                    continue;
+                }
+                let paths = cuts
+                    .iter()
+                    .enumerate()
+                    .map(|(task, cut)| {
+                        let p = &self.nets[*idx].route.paths[cut.path];
+                        let nodes = p.nodes[cut.first..=cut.last].to_vec();
+                        let drills = p
+                            .drills
+                            .iter()
+                            .copied()
+                            .filter(|v| {
+                                moves_via(&p.nodes, cut.first, cut.last, *v, solver.grid.area)
+                            })
+                            .collect();
+                        Path {
+                            task,
+                            nodes,
+                            drills,
+                        }
+                    })
+                    .collect();
+                n.route = solver.stamp_paths(n.id, paths);
+                n.route.occupy(&mut solver.grid, true);
+            }
         }
         let saved = solver.compete(&mut work, rounds, Phase::Initial);
         solver.legalize_best(&mut work, &saved);
