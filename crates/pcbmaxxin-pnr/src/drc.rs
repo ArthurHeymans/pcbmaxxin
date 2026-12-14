@@ -178,6 +178,48 @@ impl Checked {
     }
 }
 
+// KiCad can create .kicad_prl next to the file it checks. Keep analysis
+// commands read-only and preserve the board stem for project resolution.
+fn isolated_check(path: &Path) -> Result<Checked, PnrError> {
+    let io = |e: std::io::Error| PnrError::Drc(e.to_string());
+    let dir = tempfile::tempdir().map_err(io)?;
+    let copy = dir.path().join(path.file_name().ok_or_else(|| PnrError::Drc("missing board name".into()))?);
+    std::fs::copy(path, &copy).map_err(io)?;
+    for ext in ["kicad_pro", "kicad_dru"] {
+        let rules = path.with_extension(ext);
+        if rules.try_exists().map_err(io)? {
+            std::fs::copy(rules, copy.with_extension(ext)).map_err(io)?;
+        }
+    }
+    check(&copy, false)
+}
+
+pub fn score_report(board: &Path) -> Result<serde_json::Value, PnrError> {
+    let checked = isolated_check(board)?;
+    let mut report = serde_json::to_value(&checked.report).map_err(|e| PnrError::Drc(e.to_string()))?;
+    report["opens_by_net"] = serde_json::json!(checked.open_items.iter()
+        .map(|(name, pairs)| (name, pairs.len())).collect::<BTreeMap<_,_>>());
+    Ok(report)
+}
+
+/// Report individual regressions even when other findings of the same kind disappeared.
+pub fn compare(before: &Path, after: &Path) -> Result<serde_json::Value, PnrError> {
+    use serde_json::json;
+    fn extra(a: &Findings, b: &Findings) -> Vec<serde_json::Value> {
+        a.iter().filter_map(|(key, n)| {
+            let count = n.saturating_sub(b.get(key).copied().unwrap_or_default());
+            (count > 0).then(|| json!({"kind":key.0,"items":key.1,"count":count}))
+        }).collect()
+    }
+    let a = isolated_check(before)?;
+    let b = isolated_check(after)?;
+    let opens = |report: &Checked| report.open_items.iter()
+        .map(|(name, pairs)| (name.clone(), pairs.len())).collect::<BTreeMap<_,_>>();
+    Ok(json!({"before":a.report,"after":b.report,"opens_before":opens(&a),"opens_after":opens(&b),
+        "added":extra(&b.violations,&a.violations),"removed":extra(&a.violations,&b.violations),
+        "new_blocking":extra(&b.blocking,&a.blocking)}))
+}
+
 /// Run `kicad-cli pcb drc --format json` and parse violation counts.
 pub fn run_kicad_drc(board_path: &Path) -> Result<DrcReport, PnrError> {
     Ok(check(board_path, false)?.report)

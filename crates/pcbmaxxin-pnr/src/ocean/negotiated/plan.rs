@@ -6,7 +6,11 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{collections::HashSet, fs, path::Path, time::Instant};
 
+mod explain;
+pub use explain::explain;
 pub(super) mod guide;
+mod score;
+pub use score::{diff, score};
 mod pair;
 mod reference;
 mod ribbon;
@@ -46,6 +50,20 @@ struct Task {
     microstrip: Option<Impedance>,
     timing: Option<timing::Timing>,
     max_vias: Option<usize>,
+    #[serde(default)]
+    priority: i32,
+    #[serde(default)]
+    prefer_layers: Vec<String>,
+    via_cost: Option<u32>,
+    corridor_mm: Option<[f64; 4]>,
+}
+
+impl Plan {
+    fn parse(bytes: &[u8]) -> Result<Self> {
+        let mut plan: Self = serde_json::from_slice(bytes)?;
+        plan.tasks.sort_by_key(|t| std::cmp::Reverse(t.priority));
+        Ok(plan)
+    }
 }
 
 #[derive(Deserialize, PartialEq)]
@@ -74,6 +92,9 @@ enum Route {
     Signal {
         net: String,
     },
+    Group {
+        nets: Vec<String>,
+    },
     Pair {
         nets: [String; 2],
         gap_mm: f64,
@@ -98,7 +119,7 @@ impl Route {
         match self {
             Self::Signal { net } | Self::Power { net } => std::slice::from_ref(net),
             Self::Pair { nets, .. } => nets,
-            Self::Bus { nets, .. } => nets,
+            Self::Bus { nets, .. } | Self::Group { nets } => nets,
         }
     }
 }
@@ -122,7 +143,14 @@ impl Task {
         r.trace_width_mm = self.width_mm.unwrap_or(base.width);
         r.clearance_mm = base.clearance;
         [r.via_diameter_mm, r.via_drill_mm] = self.via.unwrap_or([base.diameter, base.drill]);
-        Rules::for_project(board, &knobs, project, base.pitch, true)
+        let mut rules = Rules::for_project(board, &knobs, project, base.pitch, true)?;
+        if let Some(cost) = self.via_cost {
+            if !(1..=10_000).contains(&cost) {
+                return Err("via_cost must be 1..10000".into());
+            }
+            rules.via_steps = cost;
+        }
+        Ok(rules)
     }
 
     fn geometry(&self, board: &Board) -> Result<Value> {
@@ -292,6 +320,57 @@ impl Task {
     }
 }
 
+#[derive(Debug, thiserror::Error, serde::Serialize)]
+#[error("no complete, legal route for {net}")]
+pub struct Blocked {
+    pub net: String,
+    pub missing_branches: Vec<usize>,
+    pub conflicting_cells: usize,
+    pub layers: Vec<String>,
+    pub width_mm: f64,
+    pub via: [f64; 2],
+    pub probe: Option<Value>,
+}
+
+impl Blocked {
+    fn new(n: &Net, group: &[Net], solver: Solver<'_>, task: Option<&Task>) -> Self {
+        let board = solver.board;
+        let rules = solver.rules;
+        let mut failure = Self {
+            net: solver.board.net_name_by_id[&n.id].clone(),
+            missing_branches: (0..n.tasks.len())
+                .filter(|&i| !n.route.paths.iter().any(|p| p.task == i))
+                .collect(),
+            conflicting_cells: n.conflicts(&solver.grid).collect::<HashSet<_>>().len(),
+            layers: task.map_or_else(Vec::new, |t| t.layers.clone()),
+            width_mm: rules.width,
+            via: [rules.diameter, rules.drill],
+            probe: None,
+        };
+        if !failure.missing_branches.is_empty() {
+            // Include the other members' last legal paths, even though none
+            // of this group's copper will survive the failed transaction.
+            let mut context = board.clone();
+            for other in group.iter().filter(|other| other.id != n.id) {
+                let mut edges = super::Edges::new(&other.route.paths);
+                for path in &other.route.paths {
+                    path.emit(
+                        other.id,
+                        &solver.grid,
+                        rules,
+                        &mut context.segments,
+                        &mut context.vias,
+                        &mut edges,
+                    );
+                }
+            }
+            drop(solver);
+            failure.probe = explain::failure(&context, rules, task, n);
+        }
+        failure
+    }
+}
+
 #[derive(Default, serde::Serialize)]
 struct Stages {
     build: f64,
@@ -330,6 +409,25 @@ fn group(
     pass.stages.build += build.elapsed().as_secs_f64();
     let freeze = Instant::now();
     solver.grid.freeze(board, rules, layers);
+    if let Some(t) = task {
+        for name in &t.prefer_layers {
+            if !solver.grid.layers.contains(name) || (!layers.is_empty() && !layers.contains(name))
+            {
+                return Err(format!("unavailable preferred layer {name}").into());
+            }
+        }
+        if let Some([x0, y0, x1, y1]) = t.corridor_mm {
+            if x0 >= x1 || y0 >= y1 {
+                return Err(
+                    "corridor_mm needs [left, top, right, bottom] with positive area".into(),
+                );
+            }
+            if matches!(t.route, Route::Pair { .. }) || plan.guide != guide::Guide::Direct {
+                return Err("corridor_mm needs direct guidance and a non-pair task".into());
+            }
+        }
+        solver.grid.prefer(&t.prefer_layers, t.corridor_mm);
+    }
     pass.stages.freeze += freeze.elapsed().as_secs_f64();
     let search = Instant::now();
     let mut nets = selected_requests(&solver.grid, board, rules, |id| {
@@ -337,7 +435,13 @@ fn group(
     });
     if let Some(t) = task {
         if nets.len() != ids.len() {
-            return Err(format!("{:?}: no routable terminal pair", t.route.names()).into());
+            let missing: Vec<_> = t
+                .route
+                .names()
+                .iter()
+                .filter(|name| !nets.iter().any(|n| &board.net_name_by_id[&n.id] == *name))
+                .collect();
+            return Err(format!("{missing:?}: no routable terminal pair").into());
         }
         for n in &nets {
             if !matches!(t.route, Route::Power { .. })
@@ -385,11 +489,7 @@ fn group(
         && let Route::Pair { max_skew_mm, .. } | Route::Bus { max_skew_mm, .. } = &t.route
     {
         if let Some(n) = nets.iter().find(|n| n.route.paths.len() != n.tasks.len()) {
-            return Err(format!(
-                "no complete, legal route for {}",
-                board.net_name_by_id[&n.id]
-            )
-            .into());
+            return Err(Blocked::new(n, &nets, solver, task).into());
         }
         let metric = t.timing.as_ref().map_or(
             tune::SkewMetric::Length(*max_skew_mm),
@@ -421,11 +521,7 @@ fn group(
     let mut vias = Vec::new();
     for n in &nets {
         if n.conflicts(&solver.grid).next().is_some() || n.route.paths.len() != n.tasks.len() {
-            return Err(format!(
-                "no complete, legal route for {}",
-                board.net_name_by_id[&n.id]
-            )
-            .into());
+            return Err(Blocked::new(n, &nets, solver, task).into());
         }
         let mut edges = super::Edges::new(&n.route.paths);
         for path in &n.route.paths {
@@ -557,6 +653,9 @@ fn prepare<'a>(
                 "ribbon tolerance must be between 1 nm and gap_mm, min_percent in [0,100]".into(),
             );
         }
+        if matches!(&t.route, Route::Group { nets } if nets.len() < 2) {
+            return Err("a group requires at least two signal nets".into());
+        }
         if matches!(&t.route, Route::Bus { nets, .. } if nets.len() < 2) {
             return Err("a bus requires at least two members".into());
         }
@@ -686,7 +785,7 @@ impl Prepared<'_> {
 /// No output board or verified state can escape a local preview.
 pub fn preview(input: &Path, spec: &Path, rounds: usize) -> Result<Value> {
     let start = Instant::now();
-    let plan: Plan = serde_json::from_slice(&fs::read(spec)?)?;
+    let plan = Plan::parse(&fs::read(spec)?)?;
     let mut prepared = prepare(input, Board::load(input)?, &plan, rounds)?;
     local(&mut prepared, &plan, rounds, None, start)
 }
@@ -722,7 +821,7 @@ fn local(
 /// The caller supplies a private sibling project for refill, never the input.
 pub fn run(input: &Path, spec: &Path, scratch: &Path, rounds: usize) -> Result<(Board, Value)> {
     let start = Instant::now();
-    let plan: Plan = serde_json::from_slice(&fs::read(spec)?)?;
+    let plan = Plan::parse(&fs::read(spec)?)?;
     let mut prepared = prepare(input, Board::load(input)?, &plan, rounds)?;
     let mut stages = Stages::default();
     let original = prepared

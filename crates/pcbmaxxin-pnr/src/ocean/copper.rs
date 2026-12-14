@@ -544,6 +544,11 @@ impl<'a> Circuit<'a> {
         }
     }
 
+    pub(super) fn explicit_connections(&self, tracks: &[TrackSegment], vias: &[Via]) -> Vec<bool> {
+        let state = self.measure(tracks, vias);
+        self.goals.iter().map(|&(a, b)| state.roots[a] == state.roots[b]).collect()
+    }
+
     pub(super) fn measure(&self, tracks: &[TrackSegment], vias: &[Via]) -> State {
         self.measure_filled(tracks, vias, &[])
     }

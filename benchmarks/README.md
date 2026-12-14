@@ -53,6 +53,14 @@ python3 benchmarks/check.py --boards "$EXTERNAL" --solver negotiated --timeout 1
 
 Keep these four development cases separate from the other six reserved projects. The second command normalizes legacy modules on staged copies. Compare the same normalization on both sides. A timeout counts as a failure. The ESP32-S3 case tests drill clearance near pads with local copper clearance overrides. Check `ocean.new_errors.hole_clearance` independently of opens and thermal issues. Use a longer timeout to diagnose geometry, not to replace a missed deadline.
 
+## Agent routing loop
+
+```sh
+python3 -B benchmarks/check_agent.py --demo-root "$DEMOS"
+```
+
+The ECC83 task asks for fewer bends on `Net-(P4-P1)` without adding vias or changing any other net. The test tries an invalid preference, rolls back a priority change, checks stale revisions and overwrite protection, and independently refills the committed board. It also checks a joint signal group. Add `--neo path/to/routed.kicad_pcb` to probe the 340/341 Neo6502 result and check that a rejected `/A15` attempt returns machine-readable diagnostics. This is not a test of complete Neo6502 routing.
+
 ## Checkpoint regression
 
 ```sh

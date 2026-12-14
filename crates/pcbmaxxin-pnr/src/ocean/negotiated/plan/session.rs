@@ -1,5 +1,5 @@
-//! A session is an immutable board snapshot and one accepted preview.
-//! No preview is used to export a board or to skip a verification step.
+//! Keep two successful candidates for one-step undo. Only a fresh refill of
+//! the exact current candidate can authorize exporting its unnormalized CST.
 use super::{Board, Plan, Result, local, prepare};
 use pcbmaxxin_core::{TrackSegment, Via};
 use std::{
@@ -19,6 +19,7 @@ pub(super) struct Delta {
 pub(super) type Prefix = Vec<Arc<Delta>>;
 
 struct Accepted {
+    export: tempfile::NamedTempFile,
     plan: Plan,
     selected: HashSet<u32>,
     groups: Prefix,
@@ -30,6 +31,8 @@ pub struct PreviewSession {
     rules: [Option<Vec<u8>>; 2],
     rounds: usize,
     last: Option<Accepted>,
+    previous: Option<Accepted>,
+    revision: u64,
 }
 
 fn rules(input: &Path) -> std::io::Result<[Option<Vec<u8>>; 2]> {
@@ -52,11 +55,13 @@ impl PreviewSession {
             rules: rules(input)?,
             rounds,
             last: None,
+            previous: None,
+            revision: 0,
         })
     }
     pub fn preview(&mut self, spec: &str) -> Result<serde_json::Value> {
         let start = Instant::now();
-        let plan: Plan = serde_json::from_str(spec)?;
+        let plan = Plan::parse(spec.as_bytes())?;
         if rules(&self.input)? != self.rules {
             return Err("project rules changed; restart the preview session".into());
         }
@@ -78,13 +83,153 @@ impl PreviewSession {
                 .count();
             prefix.extend_from_slice(&old.groups[..common]);
         }
-        let report = local(&mut prepared, &plan, self.rounds, Some(&mut prefix), start)?;
-        let selected = prepared.selected;
-        self.last = Some(Accepted {
+        let mut report = local(&mut prepared, &plan, self.rounds, Some(&mut prefix), start)?;
+        // Retained arcs have synthetic chord obstacles in the working grid.
+        // Inspect and verify the actual export, never those obstacle records.
+        let export = tempfile::Builder::new().suffix(".kicad_pcb").tempfile()?;
+        prepared.board.save(export.path())?;
+        report["preview_seconds"] = start.elapsed().as_secs_f64().into();
+        self.previous = self.last.replace(Accepted {
+            export,
+            selected: prepared.selected,
             plan,
-            selected,
             groups: prefix,
         });
+        self.revision += 1;
+        report["revision"] = self.revision.into();
         Ok(report)
+    }
+
+    fn current(&self) -> Result<Board> {
+        match &self.last {
+            Some(candidate) => Ok(Board::load(candidate.export.path())?),
+            None => Ok(self.source.clone()),
+        }
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn rollback(&mut self) -> Result<()> {
+        if self.last.is_none() {
+            return Err("no preview to roll back".into());
+        }
+        self.last = self.previous.take();
+        self.revision += 1;
+        Ok(())
+    }
+
+    pub fn score(&self) -> Result<serde_json::Value> {
+        Ok(super::score(&self.current()?))
+    }
+
+    pub fn diff(&self) -> Result<serde_json::Value> {
+        Ok(super::diff(&self.source, &self.current()?))
+    }
+
+    pub fn explain(&self, net: &str, layers: &[String]) -> Result<serde_json::Value> {
+        if rules(&self.input)? != self.rules {
+            return Err("project rules changed; restart the preview session".into());
+        }
+        super::explain::probe(&self.input, self.current()?, net, layers)
+    }
+
+    pub fn verify(&self, revision: u64) -> Result<Verified<'_>> {
+        let start = Instant::now();
+        let candidate = self.last.as_ref().ok_or("apply a plan first")?;
+        if revision != self.revision {
+            return Err("stale preview revision".into());
+        }
+        let source = self.source.doc.cst().to_lossless_string();
+        let unchanged = || -> Result<()> {
+            if rules(&self.input)? != self.rules || fs::read(&self.input)? != source.as_bytes() {
+                return Err("board or rules changed; restart the preview session".into());
+            }
+            Ok(())
+        };
+        unchanged()?;
+        let dir = tempfile::tempdir()?;
+        let scratch = dir.path().join("candidate.kicad_pcb");
+        for (ext, bytes) in ["kicad_pro", "kicad_dru"].into_iter().zip(&self.rules) {
+            if let Some(data) = bytes {
+                fs::write(scratch.with_extension(ext), data)?;
+            }
+        }
+        fs::write(&scratch, source.as_bytes())?;
+        let before = crate::drc::check(&scratch, false)?;
+        let copper = fs::read(candidate.export.path())?;
+        fs::write(&scratch, &copper)?;
+        let checked = crate::drc::refill_copy(&scratch)?;
+        checked.validate_against(&before)?;
+        let refilled = Board::load(&scratch)?;
+        let tasks = candidate
+            .plan
+            .tasks
+            .iter()
+            .map(|t| t.measure(&refilled))
+            .collect::<Result<Vec<_>>>()?;
+        unchanged()?;
+        Ok(Verified {
+            copper,
+            rules: &self.rules,
+            report: serde_json::json!({"verified":true,"revision":revision,"tasks":tasks,"drc":checked.report,"verified_seconds":start.elapsed().as_secs_f64()}),
+        })
+    }
+}
+
+pub struct Verified<'a> {
+    copper: Vec<u8>,
+    rules: &'a [Option<Vec<u8>>; 2],
+    pub report: serde_json::Value,
+}
+
+impl Verified<'_> {
+    pub fn publish(self, dest: &Path) -> Result<serde_json::Value> {
+        use std::io::Write;
+        if dest.extension().is_none_or(|s| s != "kicad_pcb") || dest.try_exists()? {
+            return Err("commit requires a new .kicad_pcb output".into());
+        }
+        // Own the destination stem until both sidecars and the board have
+        // been installed. Otherwise a losing publisher could remove rules
+        // that a concurrent winner just reused. Creation is exclusive.
+        let lock = dest.with_extension("pmx-commit.lock");
+        let _owner = tempfile::Builder::new()
+            .prefix(lock.file_name().ok_or("invalid commit destination")?)
+            .rand_bytes(0)
+            .tempfile_in(dest.parent().unwrap_or(Path::new(".")))?;
+        if dest.try_exists()? {
+            return Err("commit destination already exists".into());
+        }
+        let mut files = Vec::new();
+        for (ext, bytes) in ["kicad_pro", "kicad_dru"].into_iter().zip(self.rules) {
+            let path = dest.with_extension(ext);
+            if path.try_exists()? {
+                if bytes.as_deref() != Some(fs::read(&path)?.as_slice()) {
+                    return Err(format!("conflicting project rules: {}", path.display()).into());
+                }
+            } else if let Some(data) = bytes {
+                files.push((path, data.as_slice()));
+            }
+        }
+        files.push((dest.to_owned(), self.copper.as_slice()));
+        let mut created = Vec::new();
+        for (path, data) in files {
+            let result = (|| -> Result<()> {
+                let mut file =
+                    tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
+                file.write_all(data)?;
+                file.persist_noclobber(&path)?;
+                Ok(())
+            })();
+            if let Err(e) = result {
+                for published in created {
+                    let _ = fs::remove_file(published);
+                }
+                return Err(e);
+            }
+            created.push(path);
+        }
+        Ok(self.report)
     }
 }

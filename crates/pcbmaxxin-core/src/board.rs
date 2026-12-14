@@ -914,7 +914,9 @@ impl Board {
                 if kicad10_string_nets
                     && let Some(name) = self.net_name_by_id.get(&net_id)
                 {
-                    format!("(net \"{}\")", name.replace('"', "\\\""))
+                    // A single backslash would escape the following character
+                    // on reload, separating emitted copper from its pad net.
+                    format!("(net \"{}\")", name.replace('\\', "\\\\").replace('"', "\\\""))
                 } else {
                     format!("(net {net_id})")
                 }

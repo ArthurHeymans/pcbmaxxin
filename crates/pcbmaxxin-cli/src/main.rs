@@ -204,7 +204,17 @@ enum Cmd {
         #[arg(long)]
         gap_mm: Option<f64>,
     },
-    /// Estimate a plan locally. No board output, zone refill or KiCad verification.
+    /// Measure routed segments and vias per net, optionally with a KiCad refill.
+    Score { board: PathBuf, #[arg(long)] drc: bool },
+    /// Compare copper by net and geometry, independent of UUIDs.
+    Diff { before: PathBuf, after: PathBuf, #[arg(long)] drc: bool },
+    /// Probe a net and report retained copper crossed by relaxed routes.
+    Explain {
+        board: PathBuf,
+        #[arg(long)] net: String,
+        #[arg(long, value_delimiter = ',')] layers: Vec<String>,
+    },
+    /// Estimate a plan locally or run a transactional JSONL preview stream.
     Preview {
         board: PathBuf,
         #[arg(long, required_unless_present = "stream")]
@@ -212,6 +222,9 @@ enum Cmd {
         /// Read one JSON plan per line from stdin against one board snapshot.
         #[arg(long, conflicts_with = "spec")]
         stream: bool,
+        /// Permit a verified stream commit only to this new board path.
+        #[arg(long, requires = "stream")]
+        commit_output: Option<PathBuf>,
         #[arg(long, default_value_t = 160)]
         rounds: usize,
     },
@@ -376,6 +389,53 @@ fn stage_rules(input: &std::path::Path, output: &std::path::Path) -> std::io::Re
 
 fn staged_file(path: &std::path::Path) -> std::io::Result<tempfile::NamedTempFile> {
     tempfile::NamedTempFile::new_in(path.parent().unwrap_or(std::path::Path::new(".")))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+enum Request {
+    Apply { plan: serde_json::Value },
+    Score,
+    Diff,
+    Explain { net: String, #[serde(default)] layers: Vec<String> },
+    Rollback,
+    Verify { revision: u64 },
+    Commit { revision: u64 },
+}
+
+fn request(
+    session: &mut pcbmaxxin_pnr::ocean::negotiated::plan::PreviewSession,
+    input: &std::path::Path,
+    output: Option<&std::path::Path>,
+    line: &str,
+) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    use serde_json::json;
+    if serde_json::from_str::<serde_json::Value>(line)?.get("op").is_none() {
+        return session.preview(line);
+    }
+    let mut report = match serde_json::from_str(line)? {
+        Request::Apply { plan } => session.preview(&plan.to_string())?,
+        Request::Score => session.score()?,
+        Request::Diff => session.diff()?,
+        Request::Explain { net, layers } => session.explain(&net, &layers)?,
+        Request::Rollback => {
+            session.rollback()?;
+            json!({"verified":false,"rolled_back":true})
+        }
+        Request::Verify { revision } => session.verify(revision)?.report,
+        Request::Commit { revision } => {
+            let dest = output.ok_or("start the stream with --commit-output to enable commit")?;
+            if dest.extension().is_none_or(|s| s != "kicad_pcb") || dest.try_exists()? {
+                return Err("commit requires a new .kicad_pcb output".into());
+            }
+            missing_rules(input, dest)?;
+            let mut report = session.verify(revision)?.publish(dest)?;
+            report["committed"] = json!(dest);
+            report
+        }
+    };
+    report["revision"] = session.revision().into();
+    Ok(report)
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -952,7 +1012,22 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let estimate=stack.estimate(width_mm,gap_mm)?;
             println!("{}",serde_json::to_string_pretty(&serde_json::json!({"stack":stack,"estimate":estimate,"width_mm":width_mm,"gap_mm":gap_mm,"assumption":"uniform bare microstrip over an ideal plane"}))?);
         }
-        Cmd::Preview { board, spec, rounds, .. } => {
+        Cmd::Score { board, drc } => {
+            let mut report = pcbmaxxin_pnr::ocean::negotiated::plan::score(&Board::load(&board)?);
+            report["drc_checked"] = drc.into();
+            if drc { report["drc"] = pcbmaxxin_pnr::drc::score_report(&board)?; }
+            println!("{report}");
+        }
+        Cmd::Diff { before, after, drc } => {
+            let mut report = pcbmaxxin_pnr::ocean::negotiated::plan::diff(&Board::load(&before)?, &Board::load(&after)?);
+            report["drc_checked"] = drc.into();
+            if drc { report["drc"] = pcbmaxxin_pnr::drc::compare(&before,&after)?; }
+            println!("{report}");
+        }
+        Cmd::Explain { board, net, layers } => {
+            println!("{}", pcbmaxxin_pnr::ocean::negotiated::plan::explain(&board, &net, &layers)?);
+        }
+        Cmd::Preview { board, spec, rounds, commit_output, .. } => {
             use pcbmaxxin_pnr::ocean::negotiated::plan::{PreviewSession, preview};
             if let Some(spec) = spec {
                 println!("{}", serde_json::to_string_pretty(&preview(&board, &spec, rounds)?)?);
@@ -961,9 +1036,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let mut session = PreviewSession::new(&board, rounds)?;
                 let mut out = std::io::stdout().lock();
                 for line in std::io::stdin().lines() {
-                    let report = session.preview(&line?).unwrap_or_else(|e| {
-                        serde_json::json!({"verified": false, "error": e.to_string()})
+                    let mut report = request(&mut session, &board, commit_output.as_deref(), &line?).unwrap_or_else(|e| {
+                        let error = e.to_string();
+                        let mut report = serde_json::json!({"verified": false, "error": error, "revision":session.revision()});
+                        if let Some(blocked) = e.downcast_ref::<pcbmaxxin_pnr::ocean::negotiated::plan::Blocked>() {
+                            report["blocked"] = serde_json::json!(blocked);
+                            report["suggested_request"] = serde_json::json!({"op":"explain","net":blocked.net,"layers":blocked.layers});
+                            report["suggested_scope"] = "current_board_inferred_rules".into();
+                        }
+                        report
                     });
+                    report["ok"] = report.get("error").is_none().into();
                     writeln!(out, "{report}")?;
                     out.flush()?;
                 }
