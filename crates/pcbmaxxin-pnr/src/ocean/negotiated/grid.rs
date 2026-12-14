@@ -247,14 +247,17 @@ impl Grid {
             .chain(self.wider.iter_mut().map(|g| g.cells.as_mut_slice()))
     }
 
+    // A routing layer index can differ from its physical stack index.
+    // Outer copper is needed for pad access even when marked as power.
+    pub(super) fn routing_layers(board: &Board) -> impl Iterator<Item = usize> + '_ {
+        board.copper_layers.iter().enumerate().filter_map(|(i, l)| {
+            (l.kind != "power" || matches!(l.name.as_str(), "F.Cu" | "B.Cu")).then_some(i)
+        })
+    }
+
     pub fn new(board: &Board, rules: &Rules) -> Option<Self> {
-        let layers = board
-            .copper_layers
-            .iter()
-            // Outer copper is needed for component access even if the
-            // KiCad layer type is power. Keep dedicated inner planes out.
-            .filter(|l| l.kind != "power" || matches!(l.name.as_str(), "F.Cu" | "B.Cu"))
-            .map(|l| l.name.clone())
+        let layers = Self::routing_layers(board)
+            .map(|i| board.copper_layers[i].name.clone())
             .collect();
         Self::build(board, rules, None, layers)
     }
@@ -679,18 +682,40 @@ impl Grid {
     /// wire crossing between samples, allow for half a diagonal step along
     /// the moving segment. Through drills see obstacles on every layer.
     pub(super) fn freeze(&mut self, board: &Board, rules: &Rules, allowed: &[String]) {
-        let mut cells = std::mem::take(&mut self.cells);
-        let swept = |radius: f64| radius.hypot(self.pitch * std::f64::consts::FRAC_1_SQRT_2);
         for (i, layer) in self.layers.iter().enumerate() {
             if !allowed.is_empty() && !allowed.contains(layer) {
-                for c in &mut cells[i * self.area..(i + 1) * self.area] {
+                for c in &mut self.cells[i * self.area..(i + 1) * self.area] {
                     c.block(0);
                 }
             }
         }
+        self.freeze_copper(rules, &board.segments, &board.vias, |_| 0);
+        for grid in &mut self.wider {
+            grid.freeze(board, rules, allowed);
+        }
+    }
+
+    pub(super) fn freeze_repairs(&mut self, rules: &Rules, repairs: &super::islands::Bridge) {
+        self.freeze_copper(
+            rules,
+            &repairs.tracks,
+            &repairs.vias,
+            std::convert::identity,
+        );
+    }
+
+    fn freeze_copper(
+        &mut self,
+        rules: &Rules,
+        tracks: &[super::TrackSegment],
+        vias: &[super::Via],
+        owner: fn(u32) -> u32,
+    ) {
+        let mut cells = std::mem::take(&mut self.cells);
+        let swept = |radius: f64| radius.hypot(self.pitch * std::f64::consts::FRAC_1_SQRT_2);
         let via =
             (rules.diameter * 0.5 + rules.clearance).max(rules.drill * 0.5 + rules.hole_clearance);
-        for s in &board.segments {
+        for s in tracks {
             let layer = self.layers.iter().position(|l| *l == s.layer);
             let wire = swept((rules.width + s.width) * 0.5 + rules.clearance);
             let hole = via + s.width * 0.5;
@@ -703,7 +728,7 @@ impl Grid {
                     if d < wire
                         && let Some(l) = layer
                     {
-                        cells[l * self.area + i].block(0);
+                        cells[l * self.area + i].block(owner(s.net_id));
                     }
                     if d < hole {
                         cells[self.holes + i].block(0);
@@ -711,7 +736,7 @@ impl Grid {
                 },
             );
         }
-        for v in &board.vias {
+        for v in vias {
             let land = (v.size * 0.5 + rules.clearance).max(v.drill * 0.5 + rules.hole_clearance);
             let wire = swept(rules.width * 0.5 + land);
             let hole = (via + v.size * 0.5)
@@ -722,7 +747,7 @@ impl Grid {
                 let d = (x - v.x).hypot(y - v.y);
                 if d < wire {
                     for l in 0..self.layers.len() {
-                        cells[l * self.area + i].block(0);
+                        cells[l * self.area + i].block(owner(v.net_id));
                     }
                 }
                 if d < hole {
@@ -731,9 +756,6 @@ impl Grid {
             });
         }
         self.cells = cells;
-        for grid in &mut self.wider {
-            grid.freeze(board, rules, allowed);
-        }
     }
 
     /// Check a continuous edit against the same static stencil as the maze.

@@ -1947,6 +1947,7 @@ pub fn route_automatic(
             break;
         };
         routing_ms += summary.total_ms;
+        let original = (trial.segments.len(), trial.vias.len());
         let state = repair_checked(&mut trial, project, knobs)?;
         let opens = state.checked.report.unconnected_count;
         eprintln!(
@@ -1976,7 +1977,12 @@ pub fn route_automatic(
                 feedback.locate_fills(&trial, rules, &state.fills);
             }
         }
+        let repairs = islands::Bridge {
+            tracks: trial.segments[original.0..].to_vec(),
+            vias: trial.vias[original.1..].to_vec(),
+        };
         best = Some(local::Candidate {
+            repairs,
             board: trial,
             summary,
             state,

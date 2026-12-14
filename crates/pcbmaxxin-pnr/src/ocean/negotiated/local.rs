@@ -8,6 +8,7 @@ pub(super) struct Candidate {
     pub summary: OceanSummary,
     pub state: CheckedPlanes,
     pub nets: Vec<Net>,
+    pub repairs: islands::Bridge,
 }
 
 // A path can run in either direction. Keep the original indices until all
@@ -62,7 +63,7 @@ impl Candidate {
         let mut start = Instant::now();
         let mut seen = HashSet::new();
         while budget > 0 && checks > 0 && seen.len() < 32 {
-            let Some((net, task, job, end)) = self.nets.iter().find_map(|n| {
+            let Some((n, task, job, end)) = self.nets.iter().find_map(|n| {
                 if !self
                     .state
                     .checked
@@ -76,16 +77,17 @@ impl Candidate {
                         return None;
                     };
                     (!n.route.paths.iter().any(|p| p.task == i) && !seen.contains(&(n.id, i)))
-                        .then_some((n.id, i, job, end))
+                        .then_some((n, i, job, end))
                 })
             }) else {
                 break;
             };
+            let net = n.id;
             seen.insert((net, task));
             let mut options = vec![(job.start, end)];
-            if let Some(grid) = Grid::new(&self.board, rules) {
+            if let Some(grid) = Grid::refill(&self.board, rules) {
                 for [a, b] in
-                    islands::crossings(&grid, &self.board, net, &self.state.fills, job.start, end)
+                    islands::crossings(&grid, &self.board, n, &self.state.fills, job.start, end)
                 {
                     options.push((pin(&grid, a), pin(&grid, b)));
                 }
@@ -137,12 +139,10 @@ impl Candidate {
                             "[local] {} margin {margin} mm: {before} -> {after} opens",
                             self.board.net_name_by_id[&net]
                         );
-                        *self = Self {
-                            board,
-                            summary,
-                            nets,
-                            state,
-                        };
+                        self.board = board;
+                        self.summary = summary;
+                        self.nets = nets;
+                        self.state = state;
                         break 'expand;
                     }
                 }
@@ -161,10 +161,11 @@ impl Candidate {
         mode: Start,
     ) -> Option<(Board, OceanSummary, Vec<Net>)> {
         let start = Instant::now();
-        let (a, b) = gap.start.center;
-        let (c, d) = gap.end.center;
         let mut solver = Solver::new(&self.board, rules)?;
         let grid = &mut solver.grid;
+        let (a, b) = grid.xy(gap.start.cell);
+        let (c, d) = grid.xy(gap.end.cell);
+        grid.freeze_repairs(rules, &self.repairs);
         for id in 0..grid.area {
             let (x, y) = grid.xy(id);
             grid.solid[id] |= x < a.min(c) - margin
@@ -185,21 +186,85 @@ impl Candidate {
                     crossover: None,
                 });
             }
+            // Off-grid repairs can touch the middle of a step. Keep the
+            // host span fixed, not every unrelated branch of a large pour.
+            let tracks: Vec<_> = self
+                .repairs
+                .tracks
+                .iter()
+                .filter(|s| s.net_id == n.id)
+                .collect();
+            let vias: Vec<_> = self
+                .repairs
+                .vias
+                .iter()
+                .filter(|v| v.net_id == n.id)
+                .collect();
+            let attached = |grid: &Grid, &id: &usize| {
+                if tracks.is_empty() && vias.is_empty() {
+                    return false;
+                }
+                let point = grid.xy(id);
+                let radius = rules.width.max(rules.diameter) / 2.
+                    + grid.pitch * std::f64::consts::FRAC_1_SQRT_2;
+                tracks.iter().any(|s| {
+                    crate::ocean::pt_seg_dist(point, (s.x0, s.y0), (s.x1, s.y1))
+                        <= radius + s.width / 2.
+                }) || vias
+                    .iter()
+                    .any(|v| (v.x - point.0).hypot(v.y - point.1) <= radius + v.size / 2.)
+            };
+            let mut endpoints = HashSet::new();
+            let mut shared = HashSet::new();
+            let mut transitions = HashSet::new();
+            for path in &n.route.paths {
+                endpoints.extend(
+                    path.nodes
+                        .first()
+                        .into_iter()
+                        .chain(path.nodes.last())
+                        .copied(),
+                );
+                for pair in path.nodes.windows(2) {
+                    if pair[0] / grid.area != pair[1] / grid.area
+                        && !transitions.insert(pair[0] % grid.area)
+                    {
+                        shared.insert(pair[0] % grid.area);
+                    }
+                }
+            }
+            // A plane drop may finish on an earlier branch's barrel without
+            // owning its drill or containing a layer transition of its own.
+            shared.extend(
+                endpoints
+                    .iter()
+                    .map(|id| id % grid.area)
+                    .filter(|xy| transitions.contains(xy)),
+            );
             for (path, p) in n.route.paths.iter().enumerate() {
                 let nodes = &p.nodes;
-                let inside = |&id: &usize| !grid.solid[id % grid.area];
-                let span = nodes
-                    .iter()
-                    .position(inside)
-                    .zip(nodes.iter().rposition(inside));
-                // Leave re-entering paths, plane drops and the two anchor
-                // components intact. A cut never changes layers at its ends.
-                let Some((first, last)) = span.filter(|&(lo, hi)| {
-                    hi > lo + 1
-                        && n.id != gap.net
-                        && matches!(n.tasks[p.task].goal, Goal::Pin(_))
-                        && nodes[lo..=hi].iter().all(inside)
-                }) else {
+                // A fixed junction separates two possible edits. Choose one
+                // contiguous span per path so splice indices remain stable.
+                let mut span = None;
+                let mut from = 0;
+                if n.id != gap.net && matches!(n.tasks[p.task].goal, Goal::Pin(_)) {
+                    for (i, &id) in nodes.iter().enumerate() {
+                        if grid.solid[id % grid.area]
+                            || shared.contains(&(id % grid.area))
+                            || attached(grid, &id)
+                        {
+                            from = i + 1;
+                            continue;
+                        }
+                        if i > from + 1 && span.is_none_or(|(lo, hi)| i - from > hi - lo) {
+                            span = Some((from, i));
+                        }
+                        if endpoints.contains(&id) {
+                            from = i;
+                        }
+                    }
+                }
+                let Some((first, last)) = span else {
                     islands::reserve(grid, n.id, p.used());
                     continue;
                 };
@@ -301,10 +366,7 @@ impl Candidate {
         let stats = emit_routes(&mut trial, &solver.grid, rules, &nets, start);
         // Plane repair only appends copper. Keep those already-verified
         // spokes and bridges, including ones outside the search rectangle.
-        trial.append_routes(
-            self.board.segments[self.summary.total_segments..].to_vec(),
-            self.board.vias[self.summary.signal_vias + self.summary.power_vias..].to_vec(),
-        );
+        trial.append_routes(self.repairs.tracks.clone(), self.repairs.vias.clone());
         Some((trial, stats, nets))
     }
 }

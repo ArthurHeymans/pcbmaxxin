@@ -192,36 +192,47 @@ impl Copper {
 pub(super) fn crossings(
     grid: &Grid,
     board: &Board,
-    net: u32,
+    routed: &super::Net,
     fills: &[(String, Pour)],
     a: super::Pin,
     b: super::Pin,
 ) -> Vec<[usize; 2]> {
-    let copper = Copper::new(grid, board, net, fills);
-    let fronts = copper.label(grid, net);
-    let region =
-        |p: super::Pin| fronts.region[p.cell + p.mask.trailing_zeros() as usize * grid.area];
+    // Flood all physical layers, but return only routing-grid ids. Dedicated
+    // power layers can connect two vias without admitting a signal trace.
+    let layers: Vec<_> = Grid::routing_layers(board).collect();
+    let copper = Copper::new(grid, board, routed.id, fills);
+    let fronts = copper.label(grid, routed.id);
+    let label = |id: usize| fronts.region[id % grid.area + layers[id / grid.area] * grid.area];
+    let region = |p: super::Pin| label(p.cell + p.mask.trailing_zeros() as usize * grid.area);
     let (a, b) = (region(a), region(b));
     if a == 0 || b == 0 || a == b {
         return vec![];
     }
     let mut left = Vec::new();
     let mut right = Vec::new();
-    let mut anchors = copper.contacts;
-    for s in board.segments.iter().filter(|s| s.net_id == net) {
-        anchors.extend(samples(grid, s));
+    // Never round an off-grid repair onto a new terminal. Only paths and
+    // pins in the original solve can supply splice points.
+    let mut anchors = Vec::new();
+    for path in &routed.route.paths {
+        anchors.extend_from_slice(&path.nodes);
+        for via in &path.drills {
+            anchors.extend((0..layers.len()).map(|l| l * grid.area + via % grid.area));
+        }
     }
-    for v in board.vias.iter().filter(|v| v.net_id == net) {
-        for l in 0..grid.layers.len() {
-            anchors.push(l * grid.area + grid.at((v.x, v.y)));
+    for job in &routed.tasks {
+        let mut add =
+            |p: super::Pin| anchors.push(p.cell + p.mask.trailing_zeros() as usize * grid.area);
+        add(job.start);
+        if let super::Goal::Pin(p) = job.goal {
+            add(p);
         }
     }
     anchors.sort_unstable();
     anchors.dedup();
     for id in anchors {
-        if fronts.region[id] == a {
+        if label(id) == a {
             left.push(id);
-        } else if fronts.region[id] == b {
+        } else if label(id) == b {
             right.push(id);
         }
     }
@@ -237,7 +248,7 @@ pub(super) fn crossings(
         (x - u).hypot(y - v)
     };
     for &i in left.iter().step_by(left.len().div_ceil(128).max(1)) {
-        for layer in 0..grid.layers.len() {
+        for layer in 0..layers.len() {
             if let Some((cost, j)) = right
                 .iter()
                 .copied()
