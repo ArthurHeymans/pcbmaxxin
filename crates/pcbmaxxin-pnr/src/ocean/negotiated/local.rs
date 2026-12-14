@@ -174,6 +174,9 @@ impl Candidate {
                 Pass::Rectangle => (Start::Retain, &[1.5, 2., 2.5, 3., 3.5, 4., 5.]),
             };
             let mut gaps = Vec::new();
+            // Every guide for this missing branch sees the same fixed
+            // copper and demand. Reuse that grid until verification.
+            let mut guide = None;
             for (a, b) in options {
                 if (a.center.0 - b.center.0)
                     .abs()
@@ -191,7 +194,11 @@ impl Candidate {
                             break;
                         }
                         budget -= 1;
-                        let Some(region) = self.corridor(rules, net, a, b) else {
+                        if guide.is_none() {
+                            guide = self.guide_solver(rules, net);
+                        }
+                        let Some(solver) = guide.as_mut() else { break };
+                        let Some(region) = Self::corridor(solver, net, a, b) else {
                             continue;
                         };
                         region
@@ -205,6 +212,7 @@ impl Candidate {
                     region,
                 });
             }
+            drop(guide);
             'expand: for &margin in margins {
                 for gap in &gaps {
                     if budget == 0 || checks == 0 {
@@ -242,28 +250,39 @@ impl Candidate {
 
     // A guide can cross existing tracks at a price. It only selects the
     // editable cells; the real solve starts over against fixed obstacles.
-    fn corridor(&self, rules: &Rules, net: u32, start: Pin, end: Pin) -> Option<Region> {
+    fn guide_solver<'a>(&'a self, rules: &'a Rules, net: u32) -> Option<Solver<'a>> {
         let mut solver = Solver::new(&self.board, rules)?;
         let grid = &mut solver.grid;
         grid.freeze_repairs(rules, &self.repairs);
         for n in &self.nets {
             if n.id == net {
                 islands::reserve(grid, n.id, n.route.used());
+                solver.search.set_fixed_centers(grid, n);
             } else {
                 for id in Solver::stamp(grid, &mut solver.stamp, &n.route.paths) {
                     grid.cells[id as usize].demand += 1;
                 }
             }
         }
+        Some(solver)
+    }
+
+    fn corridor(solver: &mut Solver<'_>, net: u32, start: Pin, end: Pin) -> Option<Region> {
+        let grid = &solver.grid;
         let job = Job {
             net,
             start,
             goal: Goal::Pin(end),
             crossover: None,
         };
-        let path = solver
-            .search
-            .route(grid, &self.board, rules, &job, Mode::Rescue(100), false)?;
+        let path = solver.search.route(
+            grid,
+            solver.board,
+            solver.rules,
+            &job,
+            Mode::Rescue(100),
+            false,
+        )?;
         let conflicts = path
             .used()
             .filter(|&id| grid.cells[id].demand != 0)
@@ -292,6 +311,7 @@ impl Candidate {
             let mut tasks = Vec::new();
             let mut cuts = Vec::new();
             if n.id == gap.net {
+                solver.search.set_fixed_centers(grid, n);
                 tasks.push(Job {
                     net: gap.net,
                     start: gap.start,
@@ -482,6 +502,35 @@ impl Candidate {
         trial.append_routes(self.repairs.tracks.clone(), self.repairs.vias.clone());
         Some((trial, stats, nets))
     }
+}
+
+#[test]
+fn a_local_branch_can_cross_a_fixed_barrel_without_redrilling() {
+    let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/ulx3s-plane.kicad_pcb");
+    let mut board = Board::load(&file).unwrap();
+    // Route the fixture's opposite-face pads directly rather than dropping
+    // both to the plane. Then freeze the first path and revisit the span.
+    board.pours.clear();
+    let rules = Rules::for_project(&board, &Knobs::default(), &file, 0.1, false).unwrap();
+    let mut solver = Solver::new(&board, &rules).unwrap();
+    let mut net = requests(&solver.grid, &board, &rules).pop().unwrap();
+    net.route = solver.propose(&net, Mode::Legal, false);
+    assert_eq!(net.route.paths[0].drills.len(), 1);
+    islands::reserve(&mut solver.grid, net.id, net.route.used());
+    let without_reuse = solver.propose(&net, Mode::Legal, true);
+    assert_eq!(without_reuse.paths[0].drills.len(), 1);
+    solver.search.set_fixed_centers(&solver.grid, &net);
+    let span = solver.propose(&net, Mode::Legal, true);
+    assert!(span.paths[0].drills.is_empty());
+    let area = solver.grid.area;
+    assert!(moves_via(
+        &span.paths[0].nodes,
+        0,
+        span.paths[0].nodes.len() - 1,
+        net.route.paths[0].drills[0],
+        area
+    ));
 }
 
 fn moves_via(nodes: &[usize], first: usize, last: usize, via: usize, area: usize) -> bool {

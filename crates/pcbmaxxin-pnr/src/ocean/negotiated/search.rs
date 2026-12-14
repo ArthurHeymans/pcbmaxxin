@@ -126,6 +126,9 @@ pub(super) struct Search {
     // but no new hole may touch the drill clearance of a previous branch.
     own_holes: Vec<u16>,
     own_centers: Vec<bool>,
+    // Fixed barrels are already reserved on the grid. Unlike temporary
+    // branch reservations they survive the entire local negotiation.
+    fixed_centers: Option<(u32, Vec<usize>)>,
     // The outline and zone priorities are immutable during negotiation.
     // Remember one net per XY, not one full grid per supply. Drill and
     // clearance prices still come from the current round.
@@ -141,9 +144,21 @@ impl Search {
             heap: Frontier::default(),
             own_holes: vec![0; grid.area],
             own_centers: vec![false; grid.area],
+            fixed_centers: None,
             plane_at: vec![None; grid.area],
         }
     }
+    pub(super) fn set_fixed_centers(&mut self, grid: &Grid, net: &super::Net) {
+        let centers = net
+            .route
+            .paths
+            .iter()
+            .flat_map(|p| &p.drills)
+            .map(|&id| id - grid.holes)
+            .collect();
+        self.fixed_centers = Some((net.id, centers));
+    }
+
     pub fn reserve(&mut self, grid: &Grid, path: &Path, enable: bool) {
         for &id in &path.drills {
             self.own_centers[id - grid.holes] = enable;
@@ -198,6 +213,13 @@ impl Search {
             _ => (job.start, job.goal),
         };
         let net = job.net;
+        // A fixed drill remains closed to new holes on every net. Only its
+        // owner may change layers here, without emitting another drill.
+        if let Some((owner, centers)) = &self.fixed_centers {
+            for &xy in centers {
+                self.own_centers[xy] = *owner == net;
+            }
+        }
         let (nx, area) = (grid.nx, grid.area);
         let target = match goal {
             Goal::Pin(p) => Some((p.cell % nx, p.cell / nx)),
