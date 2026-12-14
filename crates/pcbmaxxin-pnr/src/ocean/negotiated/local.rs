@@ -27,11 +27,63 @@ enum Start {
     Retain,
 }
 
+#[derive(Clone, Copy, Debug)]
+enum Pass {
+    Rectangle,
+    Corridor,
+}
+
 struct Gap {
     task: usize,
     net: u32,
     start: Pin,
     end: Pin,
+    region: Region,
+}
+
+enum Region {
+    Rectangle,
+    Corridor {
+        route: Vec<usize>,
+        conflicts: Vec<usize>,
+    },
+}
+
+impl Region {
+    fn restrict(&self, grid: &mut Grid, gap: &Gap, margin: f64) {
+        match self {
+            Self::Rectangle => {
+                let (a, b) = grid.xy(gap.start.cell);
+                let (c, d) = grid.xy(gap.end.cell);
+                for id in 0..grid.area {
+                    let (x, y) = grid.xy(id);
+                    grid.solid[id] |= x < a.min(c) - margin
+                        || x > a.max(c) + margin
+                        || y < b.min(d) - margin
+                        || y > b.max(d) + margin;
+                }
+            }
+            Self::Corridor { route, conflicts } => {
+                // A one-cell shoulder links the wider areas where the
+                // provisional route actually encounters occupied copper.
+                let mut allowed = vec![false; grid.area];
+                let radius = (margin / grid.pitch).ceil() as usize;
+                for (points, r) in [(route, 1), (conflicts, radius)] {
+                    for &xy in points {
+                        let (x, y) = (xy % grid.nx, xy / grid.nx);
+                        for row in y.saturating_sub(r)..=(y + r).min(grid.ny - 1) {
+                            allowed[row * grid.nx + x.saturating_sub(r)
+                                ..=row * grid.nx + (x + r).min(grid.nx - 1)]
+                                .fill(true);
+                        }
+                    }
+                }
+                for (solid, inside) in grid.solid.iter_mut().zip(allowed) {
+                    *solid |= !inside;
+                }
+            }
+        }
+    }
 }
 
 fn pin(grid: &Grid, id: usize) -> Pin {
@@ -57,9 +109,26 @@ impl Candidate {
         if rules.classes.is_some() || self.state.checked.report.unconnected_count == 0 {
             return Ok(());
         }
+        self.pass(rules, project, rounds, routing_ms, Pass::Rectangle)?;
+        if self.state.checked.report.unconnected_count != 0 {
+            self.pass(rules, project, rounds, routing_ms, Pass::Corridor)?;
+        }
+        Ok(())
+    }
+
+    fn pass(
+        &mut self,
+        rules: &Rules,
+        project: &std::path::Path,
+        rounds: usize,
+        routing_ms: &mut f64,
+        pass: Pass,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         // Limit search and expensive refills separately across all open nets.
-        let mut budget = 64;
-        let mut checks = 6;
+        let (mut budget, mut checks, max_span) = match pass {
+            Pass::Rectangle => (64, 6, 18.),
+            Pass::Corridor => (24, 3, 40.),
+        };
         let mut start = Instant::now();
         let mut seen = HashSet::new();
         while budget > 0 && checks > 0 && seen.len() < 32 {
@@ -99,32 +168,51 @@ impl Candidate {
                     [crate::drc::Endpoint::Zone, crate::drc::Endpoint::Zone]
                 )
             });
-            let (mode, margins): (Start, &[f64]) = if split {
-                (Start::Rebuild, &[1.5, 3., 5.])
-            } else {
-                (Start::Retain, &[1.5, 2., 2.5, 3., 3.5, 4., 5.])
+            let (mode, margins): (Start, &[f64]) = match pass {
+                Pass::Corridor => (Start::Retain, &[1.5, 3., 4.]),
+                Pass::Rectangle if split => (Start::Rebuild, &[1.5, 3., 5.]),
+                Pass::Rectangle => (Start::Retain, &[1.5, 2., 2.5, 3., 3.5, 4., 5.]),
             };
+            let mut gaps = Vec::new();
+            for (a, b) in options {
+                if (a.center.0 - b.center.0)
+                    .abs()
+                    .max((a.center.1 - b.center.1).abs())
+                    > max_span
+                {
+                    continue;
+                }
+                let region = match pass {
+                    Pass::Rectangle => Region::Rectangle,
+                    Pass::Corridor => {
+                        // Each guide consumes one search. Reserve a window
+                        // for every viable guide before trying another one.
+                        if budget < gaps.len() + 2 {
+                            break;
+                        }
+                        budget -= 1;
+                        let Some(region) = self.corridor(rules, net, a, b) else {
+                            continue;
+                        };
+                        region
+                    }
+                };
+                gaps.push(Gap {
+                    task,
+                    net,
+                    start: a,
+                    end: b,
+                    region,
+                });
+            }
             'expand: for &margin in margins {
-                for &(a, b) in &options {
+                for gap in &gaps {
                     if budget == 0 || checks == 0 {
                         break 'expand;
                     }
-                    if (a.center.0 - b.center.0)
-                        .abs()
-                        .max((a.center.1 - b.center.1).abs())
-                        > 18.
-                    {
-                        continue;
-                    }
-                    let gap = Gap {
-                        task,
-                        net,
-                        start: a,
-                        end: b,
-                    };
                     budget -= 1;
                     let Some((board, summary, nets)) =
-                        self.window(rules, &gap, margin, rounds.min(160), mode)
+                        self.window(rules, gap, margin, rounds.min(160), mode)
                     else {
                         continue;
                     };
@@ -136,7 +224,7 @@ impl Candidate {
                     let after = state.checked.report.unconnected_count;
                     if after < before && state.checked.improves(&self.state.checked) {
                         eprintln!(
-                            "[local] {} margin {margin} mm: {before} -> {after} opens",
+                            "[local] {pass:?} {} margin {margin} mm: {before} -> {after} opens",
                             self.board.net_name_by_id[&net]
                         );
                         self.board = board;
@@ -152,6 +240,39 @@ impl Candidate {
         Ok(())
     }
 
+    // A guide can cross existing tracks at a price. It only selects the
+    // editable cells; the real solve starts over against fixed obstacles.
+    fn corridor(&self, rules: &Rules, net: u32, start: Pin, end: Pin) -> Option<Region> {
+        let mut solver = Solver::new(&self.board, rules)?;
+        let grid = &mut solver.grid;
+        grid.freeze_repairs(rules, &self.repairs);
+        for n in &self.nets {
+            if n.id == net {
+                islands::reserve(grid, n.id, n.route.used());
+            } else {
+                for id in Solver::stamp(grid, &mut solver.stamp, &n.route.paths) {
+                    grid.cells[id as usize].demand += 1;
+                }
+            }
+        }
+        let job = Job {
+            net,
+            start,
+            goal: Goal::Pin(end),
+            crossover: None,
+        };
+        let path = solver
+            .search
+            .route(grid, &self.board, rules, &job, Mode::Rescue(100), false)?;
+        let conflicts = path
+            .used()
+            .filter(|&id| grid.cells[id].demand != 0)
+            .map(|id| id % grid.area)
+            .collect();
+        let route = path.nodes.into_iter().map(|id| id % grid.area).collect();
+        Some(Region::Corridor { route, conflicts })
+    }
+
     fn window(
         &self,
         rules: &Rules,
@@ -163,16 +284,8 @@ impl Candidate {
         let start = Instant::now();
         let mut solver = Solver::new(&self.board, rules)?;
         let grid = &mut solver.grid;
-        let (a, b) = grid.xy(gap.start.cell);
-        let (c, d) = grid.xy(gap.end.cell);
         grid.freeze_repairs(rules, &self.repairs);
-        for id in 0..grid.area {
-            let (x, y) = grid.xy(id);
-            grid.solid[id] |= x < a.min(c) - margin
-                || x > a.max(c) + margin
-                || y < b.min(d) - margin
-                || y > b.max(d) + margin;
-        }
+        gap.region.restrict(grid, gap, margin);
         let mut work = Vec::new();
         let mut mapping = Vec::new();
         for (idx, n) in self.nets.iter().enumerate() {
