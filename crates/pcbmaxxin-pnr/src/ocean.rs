@@ -705,7 +705,7 @@ pub fn run_ocean_routing(
     let num_u = universes.max(1);
 
     let mut best_universe: UniverseResult = if use_gpu_wave {
-        // Run `min(num_u, 4)` GPU batched 8-dir octilinear wavefront universes sequentially on RTX 3090
+        // Run at most three batched wavefront universes sequentially
         // (each universe uses full GPU parallelism across 16-24 nets at once!).
         let gpu_u = num_u.min(3);
         let u_via_steps = ((base_via_cost_mm / pitch) * 10.0).round() as u32;
@@ -1754,6 +1754,9 @@ where
 {
     let n2d = nx * ny;
     let total = n2d * nlayers;
+    let mut batches = 0;
+    let mut failed = 0;
+    let mut wave_ms = 0.;
     let fine_grid = pitch <= 0.32;
     // Trace-to-trace clearance halo radius in cells (`1` cell on 0.25mm grid -> 0.50mm pitch).
     let trace_halo_r: isize = if fine_grid { 1 } else { 0 };
@@ -2036,8 +2039,11 @@ where
                 &gpu_conns,
                 max_steps,
             ) else {
+                failed += 1;
                 continue;
             };
+            batches += 1;
+            wave_ms += res.kernel_ms;
 
             for (local_k, &ci) in chunk.iter().enumerate() {
                 let raw = &res.paths[local_k];
@@ -2092,6 +2098,7 @@ where
         .map(|p| p.windows(2).filter(|w| w[0].2 != w[1].2).count())
         .sum();
     let length_steps: usize = paths.iter().map(|p| p.len()).sum();
+    eprintln!("[wave] universe={universe_id} batches={batches} failed={failed} kernel_ms={wave_ms:.3}");
 
     UniverseResult {
         universe_id,

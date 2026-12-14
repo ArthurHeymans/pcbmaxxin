@@ -16,6 +16,16 @@ For timing comparisons, alternate release binaries with `--binary` and use a fre
 
 The default `--solver auto` prefers negotiated routing on all five primary boards. BL616CL has two dedicated power layers. The solver uses their pours for power connections, not as signal routing space. Check `ocean.log` for the actual grid, trace and drill dimensions. Pass `--solver classic` for a control with the same coarse arguments: 0.25 mm pitch, 16 universes and 360 shove iterations for BL616CL, 8 and 300 elsewhere. `--engines original` measures only the inputs. `--engines freeroute` invokes the external Specctra comparison with 12 passes. A rejected DSN or an empty imported session is a failed comparison, not a routing score.
 
+To compare classic CPU routing, CUDA shove and CUDA wavefront routing, build the CPU and GPU binaries separately. Use the same input and a fresh output directory for each run:
+
+```sh
+python3 benchmarks/check.py --binary "$CPU" --solver classic icepico
+python3 benchmarks/check.py --binary "$GPU" --solver classic icepico
+python3 benchmarks/check.py --binary "$GPU" --gpu-wave icepico
+```
+
+`--gpu-wave` selects classic routing. It runs at most three wavefront universes, even if the CPU control uses more. The harness requires a successful batch in each reported universe and rejects failed batches or binaries without wave timing logs. `wave_kernel_seconds` sums the batch timers, not grid preparation or CPU cleanup. `gpu_shove_seconds` is separate. Neither should be added to `verified_seconds`, which already includes both. Compare KiCad opens and new errors, not explicit goal counts: the engines decompose the board differently.
+
 For smoke testing the additional standalone boards, use the following command. The 8-round run is not comparable to the 160-round primary check. `--upgrade-copy` asks KiCad to normalize the isolated copy before measuring either side. KiCad 5 `module` records are not modern `footprint` records and cannot be routed directly. These files lack project rules, so the results use KiCad standalone defaults.
 
 ```sh

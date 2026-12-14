@@ -188,6 +188,9 @@ def run(args, name):
         if engine == 'ocean':
             cmd.insert(1, '--json')
             u, iters = (16, 360) if name == 'bl616cl-devboard' else (8, 300)
+            if args.gpu_wave:
+                cmd.append('--gpu-wave')
+                result['gpu_wave'] = True
             cmd += ['--pitch', '0.25', '--universes', str(u), '--shove-iters', str(iters),
                     '--solver', args.solver, '--rounds', str(args.rounds)]
             if args.auto_feedback:
@@ -224,6 +227,17 @@ def run(args, name):
             goals = summary['routed_connections'] + summary['failed_connections']
             result[engine]['explicit_goals'] = goals
             result[engine]['search_seconds'] = round(summary['stage2_ms'] / 1000, 4)
+            result[engine]['gpu_shove_seconds'] = round(summary['gpu_shove_ms'] / 1000, 4)
+            if args.gpu_wave:
+                waves = [dict(field.split('=', 1) for field in line.split()[1:])
+                         for line in (folder/'ocean.log').read_text().splitlines() if line.startswith('[wave] ')]
+                result[engine]['wave_universes'] = len(waves)
+                result[engine]['wave_batches'] = sum(int(w['batches']) for w in waves)
+                result[engine]['wave_failed'] = sum(int(w['failed']) for w in waves)
+                result[engine]['wave_kernel_seconds'] = round(sum(float(w['kernel_ms']) for w in waves) / 1000, 4)
+                if not waves or any(not int(w['batches']) or int(w['failed']) for w in waves):
+                    result[engine]['failure'] = 'missing or failed GPU wave batches'
+                    continue
             if not goals:
                 result[engine]['failure'] = 'no explicit routing goals'
                 continue
@@ -313,6 +327,7 @@ if __name__ == '__main__':
     p.add_argument('--output', type=Path, default=None)
     p.add_argument('--engines', default='ocean', help='original, ocean, freeroute or comma-separated list')
     p.add_argument('--solver', choices=['auto', 'negotiated', 'classic'], default='auto')
+    p.add_argument('--gpu-wave', action='store_true', help='Measure classic CUDA wavefront routing and require successful batches')
     p.add_argument('--rounds', type=int, default=160)
     p.add_argument('--upgrade-copy', action='store_true', help='Normalize legacy inputs with KiCad on the staged copy')
     p.add_argument('--escape-shift-mm', type=float, help='Opt into a separate placement experiment')
@@ -334,6 +349,11 @@ if __name__ == '__main__':
     engines = args.engines.split(',')
     if len(set(engines)) != len(engines) or not set(engines) <= {'original', 'ocean', 'freeroute'}:
         p.error('supply each engine at most once: original, ocean, freeroute')
+    if args.gpu_wave:
+        if ('ocean' not in engines or args.solver == 'negotiated' or args.escape_shift_mm is not None
+                or args.plane_feedback):
+            p.error('--gpu-wave requires classic Ocean without negotiated feedback or placement shifts')
+        args.solver = 'classic'
     if args.pair_gap is not None and (args.solver == 'classic' or 'ocean' not in args.engines.split(',')):
         p.error('--pair-gap requires negotiated Ocean routing')
     if args.auto_feedback:
