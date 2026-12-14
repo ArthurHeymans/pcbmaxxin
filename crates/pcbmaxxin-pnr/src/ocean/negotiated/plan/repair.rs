@@ -1,7 +1,10 @@
 //! Repair an explicit signal gap on the currently selected board. Keep every
 //! target via, locked record, and record touching the boundary. The result is
 //! still a preview: only session verification can authorize publication.
-use super::super::{Circuit, Edges, Grid, Job, Mode, Phase, Pin, Pin2Pin, Point, Search};
+use super::super::{
+    Circuit, CopperRef, Edges, Grid, Job, Mode, Phase, Pin, Pin2Pin, Point, ProbeCosts,
+    ProbePolicy, Search,
+};
 use super::{
     Board, Goal, Knobs, Net, Path, Result, Rules, Solver, Value, json, resolve, selected_requests,
 };
@@ -9,6 +12,7 @@ use pcbmaxxin_core::{CopperSelection, Rect, TrackSegment};
 use serde::Deserialize;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
+    num::NonZeroU32,
     time::{Duration, Instant},
 };
 
@@ -216,18 +220,19 @@ impl Window<'_> {
         }
         let mut search = Search::new(&grid);
         search.deadline = Some(self.deadline);
-        let target_vias: Vec<_> = board
-            .vias
-            .iter()
-            .filter(|v| v.net_id == self.target)
-            .filter_map(|v| {
-                let cell = grid.at((v.x, v.y));
-                let (gx, gy) = grid.xy(cell);
-                ((gx - v.x).hypot(gy - v.y) + 1e-4 < v.size * 0.5).then_some(cell)
-            })
-            .collect();
-        if !target_vias.is_empty() {
-            search.set_fixed_via_centers(self.target, target_vias);
+        let mut by_net = BTreeMap::<u32, Vec<usize>>::new();
+        for v in &board.vias {
+            if v.net_id != self.target && !self.movable.contains(&v.net_id) {
+                continue;
+            }
+            let cell = grid.at((v.x, v.y));
+            let (gx, gy) = grid.xy(cell);
+            if (gx - v.x).hypot(gy - v.y) + 1e-4 < v.size * 0.5 {
+                by_net.entry(v.net_id).or_default().push(cell);
+            }
+        }
+        for (net, centers) in by_net {
+            search.fixed_centers_mut().set(net, centers);
         }
         Ok(Solver {
             stamp: vec![false; grid.cells.len()],
@@ -415,82 +420,78 @@ impl Window<'_> {
         .into())
     }
 
-    // Price eligible neighbors as demand rather than fixed obstacles for a
-    // guide only. The actual solve below starts from a fresh, hard grid.
+    // Price eligible neighbors in a soft probe overlay rather than as fixed
+    // obstacles for a guide only. The actual solve starts from a fresh grid.
     fn blockers(&self, eligible: &CopperSelection, gaps: &[Pin2Pin]) -> Result<CopperSelection> {
         let mut board = self.original.clone();
         board.strip_copper(eligible)?;
         let mut solver = self.solver(&board)?;
-        let mut demand = vec![false; solver.grid.cells.len()];
         let grid = solver.grid.for_net(self.target);
-        for &idx in &eligible.segments {
+        let mut probe = ProbeCosts::new(grid);
+        let seg_indices: Vec<_> = eligible.segments.iter().copied().collect();
+        let via_indices: Vec<_> = eligible.vias.iter().copied().collect();
+        let segs: Vec<_> = seg_indices
+            .iter()
+            .map(|&i| self.original.segments[i].clone())
+            .collect();
+        let vias: Vec<_> = via_indices
+            .iter()
+            .map(|&i| self.original.vias[i].clone())
+            .collect();
+        const CHUNK: usize = 64;
+        for chunk in segs.chunks(CHUNK) {
             self.time()?;
-            grid.copper_cells(
-                &self.rules,
-                std::slice::from_ref(&self.original.segments[idx]),
-                &[],
-                |i, _| demand[i] = true,
-            );
+            grid.visit_copper(&self.rules, chunk, &[], |res, _| probe.mark(res));
         }
-        for &idx in &eligible.vias {
+        for chunk in vias.chunks(CHUNK) {
             self.time()?;
-            grid.copper_cells(
-                &self.rules,
-                &[],
-                std::slice::from_ref(&self.original.vias[idx]),
-                |i, _| demand[i] = true,
-            );
+            grid.visit_copper(&self.rules, &[], chunk, |res, _| probe.mark(res));
         }
-        for cells in solver.grid.banks_mut() {
-            for (cell, &occupied) in cells.iter_mut().zip(&demand) {
-                cell.demand = u16::from(occupied);
-            }
-        }
-        let grid = solver.grid.for_net(self.target);
+        let mode = Mode::Probe {
+            costs: &probe,
+            policy: ProbePolicy::CrossAt(NonZeroU32::new(10).unwrap()),
+        };
         let mut used = HashSet::new();
         for edge in gaps {
             self.time()?;
             let task = job(grid, &self.pads, edge);
-            if let Some(path) =
-                solver
-                    .search
-                    .route(grid, &board, &self.rules, &task, Mode::Rescue(10), false)
+            if let Some(path) = solver
+                .search
+                .route(grid, &board, &self.rules, &task, mode, false)
             {
-                used.extend(path.used());
+                used.extend(path.resources(grid));
             }
         }
         let mut segments = HashSet::new();
-        for &idx in &eligible.segments {
-            self.time()?;
-            grid.copper_cells(
-                &self.rules,
-                std::slice::from_ref(&self.original.segments[idx]),
-                &[],
-                |i, _| {
-                    if used.contains(&i) {
-                        segments.insert(idx);
+        let mut vias_hit = HashSet::new();
+        if !used.is_empty() {
+            for (offset, chunk) in segs.chunks(CHUNK).enumerate() {
+                self.time()?;
+                let base = offset * CHUNK;
+                grid.visit_copper(&self.rules, chunk, &[], |res, copper| {
+                    if used.contains(&res)
+                        && let CopperRef::Segment(local) = copper
+                    {
+                        segments.insert(seg_indices[base + local]);
                     }
-                },
-            );
-        }
-        let mut vias = HashSet::new();
-        for &idx in &eligible.vias {
-            self.time()?;
-            grid.copper_cells(
-                &self.rules,
-                &[],
-                std::slice::from_ref(&self.original.vias[idx]),
-                |i, _| {
-                    if used.contains(&i) {
-                        vias.insert(idx);
+                });
+            }
+            for (offset, chunk) in vias.chunks(CHUNK).enumerate() {
+                self.time()?;
+                let base = offset * CHUNK;
+                grid.visit_copper(&self.rules, &[], chunk, |res, copper| {
+                    if used.contains(&res)
+                        && let CopperRef::Via(local) = copper
+                    {
+                        vias_hit.insert(via_indices[base + local]);
                     }
-                },
-            );
+                });
+            }
         }
         // Cutting a via without its incident segments leaves same-XY cross-layer
         // stubs whose retained copper blocks the drill site. Expand to incident
         // eligible segments so the transition can relocate cleanly.
-        for &vidx in &vias {
+        for &vidx in &vias_hit {
             let v = &self.original.vias[vidx];
             for &sidx in &eligible.segments {
                 let s = &self.original.segments[sidx];
@@ -502,7 +503,10 @@ impl Window<'_> {
                 }
             }
         }
-        Ok(CopperSelection { segments, vias })
+        Ok(CopperSelection {
+            segments,
+            vias: vias_hit,
+        })
     }
 
     fn negotiate(&self, board: &Board, jobs: &[Pin2Pin]) -> Result<Trial> {

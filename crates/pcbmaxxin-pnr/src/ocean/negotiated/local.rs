@@ -685,6 +685,30 @@ fn a_local_branch_can_cross_a_fixed_barrel_without_redrilling() {
         net.route.paths[0].drills[0],
         area
     ));
+
+    // Registering the real barrel under a different owner must not allow `net`
+    // to reuse it; registering both owners must keep `net` reusing its own
+    // barrel, and removing `net`'s entry must force a new drill again.
+    let barrel_xy = net.route.paths[0].drills[0] - solver.grid.holes;
+    let other_net = net.id + 1;
+    solver.search.fixed_centers_mut().clear();
+    solver
+        .search
+        .fixed_centers_mut()
+        .set(other_net, vec![barrel_xy]);
+    let foreign_only = solver.propose(&net, Mode::Legal, true);
+    assert_eq!(foreign_only.paths[0].drills.len(), 1);
+
+    solver
+        .search
+        .fixed_centers_mut()
+        .set(net.id, vec![barrel_xy]);
+    let both_owners = solver.propose(&net, Mode::Legal, true);
+    assert!(both_owners.paths[0].drills.is_empty());
+
+    solver.search.fixed_centers_mut().set(net.id, vec![]);
+    let after_removal = solver.propose(&net, Mode::Legal, true);
+    assert_eq!(after_removal.paths[0].drills.len(), 1);
 }
 
 fn moves_via(nodes: &[usize], first: usize, last: usize, via: usize, area: usize) -> bool {
