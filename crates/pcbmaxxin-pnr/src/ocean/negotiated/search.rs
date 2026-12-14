@@ -1,8 +1,9 @@
-use super::grid::Cell;
+use super::grid::{Cell, Resource, Step};
 use super::{Goal, Grid, Job, Path, Pin, Rules, SearchOrder};
 use pcbmaxxin_core::Board;
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::{BTreeMap, BinaryHeap};
+use std::num::NonZeroU32;
 
 const DIRS: [(isize, isize, u32); 8] = [
     (1, 0, 10),
@@ -31,6 +32,40 @@ fn promising(cost: &[u32], id: usize, nx: usize, base: u32) -> u8 {
     mask
 }
 
+pub(super) struct ProbeCosts {
+    cells: Vec<bool>,
+    steps: Vec<[bool; 4]>,
+}
+
+impl ProbeCosts {
+    pub(super) fn new(grid: &Grid) -> Self {
+        Self {
+            cells: vec![false; grid.cells.len()],
+            steps: vec![[false; 4]; grid.holes],
+        }
+    }
+
+    pub(super) fn mark(&mut self, resource: Resource) {
+        match resource {
+            Resource::Wire(id) | Resource::Drill(id) => self.cells[id] = true,
+            Resource::Step(s) => self.steps[s.from][s.direction as usize] = true,
+        }
+    }
+
+    pub(super) fn contains(&self, resource: Resource) -> bool {
+        match resource {
+            Resource::Wire(id) | Resource::Drill(id) => self.cells[id],
+            Resource::Step(s) => self.steps[s.from][s.direction as usize],
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum ProbePolicy {
+    Avoid,
+    CrossAt(NonZeroU32),
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum Mode<'a> {
     Negotiate(u32),
@@ -41,10 +76,15 @@ pub(super) enum Mode<'a> {
     // Same hard constraints as Legal, plus a cost for leaving the
     // same-layer corridor of a previously routed complementary net.
     Follow { field: &'a [u8], weight: u8 },
+    // Diagnostic search against a soft copper overlay (cells and steps).
+    Probe {
+        costs: &'a ProbeCosts,
+        policy: ProbePolicy,
+    },
 }
 
 impl Mode<'_> {
-    fn price(self, cell: Cell, net: u32) -> Option<u32> {
+    fn price(self, id: usize, cell: Cell, net: u32) -> Option<u32> {
         if cell.owner != 0 && cell.owner != net {
             return None;
         }
@@ -54,6 +94,28 @@ impl Mode<'_> {
             Self::Negotiate(price) | Self::Rescue(price) => {
                 Some(cell.history as u32 + price * (cell.demand as u32).min(4))
             }
+            Self::Probe { costs, policy } => {
+                if !costs.cells[id] {
+                    Some(0)
+                } else {
+                    match policy {
+                        ProbePolicy::Avoid => None,
+                        ProbePolicy::CrossAt(price) => Some(cell.history as u32 + price.get()),
+                    }
+                }
+            }
+        }
+    }
+
+    fn step_price(self, step: Step) -> Option<u32> {
+        match self {
+            Self::Probe { costs, policy } if costs.steps[step.from][step.direction as usize] => {
+                match policy {
+                    ProbePolicy::Avoid => None,
+                    ProbePolicy::CrossAt(price) => Some(price.get()),
+                }
+            }
+            _ => Some(0),
         }
     }
 }
@@ -133,6 +195,31 @@ fn pin_pressure(grid: &Grid, net: u32, pin: Pin) -> u32 {
     score
 }
 
+#[derive(Default)]
+pub(super) struct FixedCenters(BTreeMap<u32, Vec<usize>>);
+
+impl FixedCenters {
+    pub(super) fn set(&mut self, net: u32, mut centers: Vec<usize>) {
+        centers.sort_unstable();
+        centers.dedup();
+        if centers.is_empty() {
+            self.0.remove(&net);
+        } else {
+            self.0.insert(net, centers);
+        }
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    fn contains(&self, net: u32, xy: usize) -> bool {
+        self.0
+            .get(&net)
+            .is_some_and(|centers| centers.binary_search(&xy).is_ok())
+    }
+}
+
 pub(super) struct Search {
     pub(super) deadline: Option<std::time::Instant>,
     cost: Vec<u32>,
@@ -145,7 +232,7 @@ pub(super) struct Search {
     own_centers: Vec<bool>,
     // Fixed barrels are already reserved on the grid. Unlike temporary
     // branch reservations they survive the entire local negotiation.
-    fixed_centers: Option<(u32, Vec<usize>)>,
+    fixed_centers: FixedCenters,
     // The outline and zone priorities are immutable during negotiation.
     // Remember one net per XY, not one full grid per supply. Drill and
     // clearance prices still come from the current round.
@@ -162,10 +249,15 @@ impl Search {
             heap: Frontier::default(),
             own_holes: vec![0; grid.area],
             own_centers: vec![false; grid.area],
-            fixed_centers: None,
+            fixed_centers: FixedCenters::default(),
             plane_at: vec![None; grid.area],
         }
     }
+
+    pub(super) fn fixed_centers_mut(&mut self) -> &mut FixedCenters {
+        &mut self.fixed_centers
+    }
+
     pub(super) fn set_fixed_centers(&mut self, grid: &Grid, net: &super::Net) {
         let centers = net
             .route
@@ -174,11 +266,8 @@ impl Search {
             .flat_map(|p| &p.drills)
             .map(|&id| id - grid.holes)
             .collect();
-        self.fixed_centers = Some((net.id, centers));
-    }
-
-    pub(super) fn set_fixed_via_centers(&mut self, net: u32, centers: Vec<usize>) {
-        self.fixed_centers = Some((net, centers));
+        self.fixed_centers.clear();
+        self.fixed_centers.set(net.id, centers);
     }
 
     pub fn reserve(&mut self, grid: &Grid, path: &Path, enable: bool) {
@@ -235,13 +324,6 @@ impl Search {
             _ => (job.start, job.goal),
         };
         let net = job.net;
-        // A fixed drill remains closed to new holes on every net. Only its
-        // owner may change layers here, without emitting another drill.
-        if let Some((owner, centers)) = &self.fixed_centers {
-            for &xy in centers {
-                self.own_centers[xy] = *owner == net;
-            }
-        }
         let (nx, area) = (grid.nx, grid.area);
         let target = match goal {
             Goal::Pin(p) => Some((p.cell % nx, p.cell / nx)),
@@ -257,7 +339,7 @@ impl Search {
             let id = start.cell + area * layer;
             if start.mask & (1 << layer) != 0
                 && !grid.solid[start.cell]
-                && mode.price(grid.cells[id], net).is_some()
+                && mode.price(id, grid.cells[id], net).is_some()
             {
                 self.step(u32::MAX as usize, id, 0, 0);
             }
@@ -296,7 +378,7 @@ impl Search {
             let prev = self.parent[id] as usize;
             let base = id - xy;
             let same_layer = prev.wrapping_sub(base) < area;
-            let reuse = self.own_centers[xy];
+            let reuse = self.own_centers[xy] || self.fixed_centers.contains(net, xy);
             // Arrival through a via already relaxed every reachable layer
             // at this XY directly. A second paid transition cannot improve it.
             let via_price = if job.crossover.is_some_and(|c| !c.vias.contains(&xy))
@@ -306,7 +388,8 @@ impl Search {
             } else if reuse {
                 Some(0)
             } else if self.own_holes[xy] == 0 {
-                mode.price(grid.cells[grid.holes + xy], net).map(|p| p * 10)
+                mode.price(grid.holes + xy, grid.cells[grid.holes + xy], net)
+                    .map(|p| p * 10)
             } else {
                 None
             };
@@ -344,7 +427,7 @@ impl Search {
                             let v = other * area + xy;
                             let cost = g + price + via_cost;
                             if cost < self.cost[v]
-                                && let Some(extra) = mode.price(grid.cells[v], net)
+                                && let Some(extra) = mode.price(v, grid.cells[v], net)
                             {
                                 self.step(id, v, cost + extra, estimate(x, y));
                             }
@@ -389,7 +472,18 @@ impl Search {
                 if !grid.permits_step(id, next, dx, dy, net) {
                     continue;
                 }
-                let Some(price) = mode.price(grid.cells[next], net) else {
+                let step_penalty = if matches!(mode, Mode::Probe { .. }) {
+                    match Step::canonical(id, next, dx, dy) {
+                        Some(s) => match mode.step_price(s) {
+                            Some(p) => p,
+                            None => continue,
+                        },
+                        None => 0,
+                    }
+                } else {
+                    0
+                };
+                let Some(price) = mode.price(next, grid.cells[next], net) else {
                     continue;
                 };
                 let separation = match mode {
@@ -399,7 +493,12 @@ impl Search {
                     }
                     _ => 0,
                 };
-                self.step(id, next, cost + price + separation, estimate(u, v));
+                self.step(
+                    id,
+                    next,
+                    cost + price + step_penalty + separation,
+                    estimate(u, v),
+                );
             }
         }
         let (mut id, plane) = end?;
@@ -410,7 +509,9 @@ impl Search {
         while id != u32::MAX as usize {
             path.nodes.push(id);
             let prev = self.parent[id] as usize;
-            if prev != u32::MAX as usize && prev / area != id / area && !self.own_centers[id % area]
+            if prev != u32::MAX as usize
+                && prev / area != id / area
+                && !(self.own_centers[id % area] || self.fixed_centers.contains(net, id % area))
             {
                 let xy = id % area;
                 let p = grid.xy(xy);

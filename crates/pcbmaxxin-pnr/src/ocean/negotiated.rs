@@ -10,12 +10,12 @@ pub mod plan;
 mod search;
 use super::{Board, Circuit, Knobs, OceanSummary, Pin2Pin, TrackSegment, Via};
 pub use escape::shift_passives;
-use grid::Grid;
+use grid::{CopperRef, Grid, Resource, Step};
 use pcbmaxxin_core::{
     Side,
     metrics::{PairMetrics, differential_pairs},
 };
-use search::{Mode, Search};
+use search::{Mode, ProbeCosts, ProbePolicy, Search};
 use std::collections::{BTreeMap, HashSet};
 use std::time::Instant;
 
@@ -584,6 +584,18 @@ struct Path {
 impl Path {
     fn used(&self) -> impl Iterator<Item = usize> + '_ {
         self.nodes.iter().chain(&self.drills).copied()
+    }
+    fn resources<'a>(&'a self, grid: &'a Grid) -> impl Iterator<Item = Resource> + 'a {
+        self.nodes
+            .iter()
+            .copied()
+            .map(Resource::Wire)
+            .chain(self.drills.iter().copied().map(Resource::Drill))
+            .chain(
+                self.nodes
+                    .windows(2)
+                    .filter_map(|w| Step::from_cells(grid, w[0], w[1]).map(Resource::Step)),
+            )
     }
     // Try both shortest octilinear elbows between existing corners. The
     // two runs are monotone between valid endpoints on the same layer.
