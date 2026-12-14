@@ -177,6 +177,10 @@ impl Search {
         self.fixed_centers = Some((net.id, centers));
     }
 
+    pub(super) fn set_fixed_via_centers(&mut self, net: u32, centers: Vec<usize>) {
+        self.fixed_centers = Some((net, centers));
+    }
+
     pub fn reserve(&mut self, grid: &Grid, path: &Path, enable: bool) {
         for &id in &path.drills {
             self.own_centers[id - grid.holes] = enable;
@@ -382,7 +386,7 @@ impl Search {
                 if cost >= self.cost[next] || grid.solid[pos] {
                     continue;
                 }
-                if step == 14 && !grid.permits_diagonal(id, next, dx, dy, net) {
+                if !grid.permits_step(id, next, dx, dy, net) {
                     continue;
                 }
                 let Some(price) = mode.price(grid.cells[next], net) else {

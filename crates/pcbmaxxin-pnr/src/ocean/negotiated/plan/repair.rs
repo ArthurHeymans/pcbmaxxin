@@ -1,14 +1,14 @@
 //! Repair an explicit signal gap on the currently selected board. Keep every
-//! original via and every record touching the boundary. The result is still a
-//! preview: only session verification can authorize publication.
+//! target via, locked record, and record touching the boundary. The result is
+//! still a preview: only session verification can authorize publication.
 use super::super::{Circuit, Edges, Grid, Job, Mode, Phase, Pin, Pin2Pin, Point, Search};
 use super::{
     Board, Goal, Knobs, Net, Path, Result, Rules, Solver, Value, json, resolve, selected_requests,
 };
-use pcbmaxxin_core::{Rect, TrackSegment};
+use pcbmaxxin_core::{CopperSelection, Rect, TrackSegment};
 use serde::Deserialize;
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     time::{Duration, Instant},
 };
 
@@ -57,7 +57,20 @@ fn contained(r: Rect, s: &TrackSegment) -> bool {
     inside(r, (s.x0, s.y0), s.width / 2.) && inside(r, (s.x1, s.y1), s.width / 2.)
 }
 
-fn pin(grid: &Grid, center: Point, mask: u32) -> Pin {
+type PinKey = (u32, [i64; 2], u32);
+
+fn pin_key(net: u32, p: Point, mask: u32) -> PinKey {
+    (
+        net,
+        [(p.0 * 1e6).round() as i64, (p.1 * 1e6).round() as i64],
+        mask,
+    )
+}
+
+fn pin(grid: &Grid, pads: &HashMap<PinKey, Pin>, net: u32, center: Point, mask: u32) -> Pin {
+    if let Some(&pad) = pads.get(&pin_key(net, center, mask)) {
+        return pad;
+    }
     Pin {
         center,
         cell: grid.at(center),
@@ -66,11 +79,11 @@ fn pin(grid: &Grid, center: Point, mask: u32) -> Pin {
     }
 }
 
-fn job(grid: &Grid, edge: &Pin2Pin) -> Job {
+fn job(grid: &Grid, pads: &HashMap<PinKey, Pin>, edge: &Pin2Pin) -> Job {
     Job {
         net: edge.net_id,
-        start: pin(grid, edge.src_xy, edge.src_layers),
-        goal: Goal::Pin(pin(grid, edge.dst_xy, edge.dst_layers)),
+        start: pin(grid, pads, edge.net_id, edge.src_xy, edge.src_layers),
+        goal: Goal::Pin(pin(grid, pads, edge.net_id, edge.dst_xy, edge.dst_layers)),
         crossover: None,
     }
 }
@@ -83,6 +96,7 @@ struct Window<'a> {
     target: u32,
     movable: HashSet<u32>,
     goals: Vec<Pin2Pin>,
+    pads: HashMap<PinKey, Pin>,
     deadline: Instant,
     rounds: usize,
 }
@@ -145,11 +159,17 @@ impl Repair {
             return Err("repair requires signal nets with terminal pairs".into());
         }
         let mut goals = Vec::new();
+        let mut pads = HashMap::new();
         for n in requests {
             for task in n.tasks {
                 let Goal::Pin(other) = task.goal else {
                     return Err("plane nets cannot be repaired as signals".into());
                 };
+                pads.insert(
+                    pin_key(n.id, task.start.center, task.start.terminal_mask),
+                    task.start,
+                );
+                pads.insert(pin_key(n.id, other.center, other.terminal_mask), other);
                 if n.id != target {
                     continue;
                 }
@@ -172,6 +192,7 @@ impl Repair {
             target,
             movable,
             goals,
+            pads,
             deadline,
             rounds,
         };
@@ -195,6 +216,19 @@ impl Window<'_> {
         }
         let mut search = Search::new(&grid);
         search.deadline = Some(self.deadline);
+        let target_vias: Vec<_> = board
+            .vias
+            .iter()
+            .filter(|v| v.net_id == self.target)
+            .filter_map(|v| {
+                let cell = grid.at((v.x, v.y));
+                let (gx, gy) = grid.xy(cell);
+                ((gx - v.x).hypot(gy - v.y) + 1e-4 < v.size * 0.5).then_some(cell)
+            })
+            .collect();
+        if !target_vias.is_empty() {
+            search.set_fixed_via_centers(self.target, target_vias);
+        }
         Ok(Solver {
             stamp: vec![false; grid.cells.len()],
             grid,
@@ -215,7 +249,17 @@ impl Window<'_> {
         let mut circuit = Circuit::new(fixed, &layers, &self.goals, &Default::default(), &[], &[]);
         circuit.set_clearance(self.rules.clearance);
         let before = circuit.measure(&fixed.segments, &fixed.vias);
-        let available = |p| inside(self.region, p, self.rules.width / 2.);
+        let available = |p| {
+            let cell = self.base.at(p);
+            let (gx, gy) = self.base.xy(cell);
+            let margin = (gx - self.region.x0)
+                .min(self.region.x1 - gx)
+                .min(gy - self.region.y0)
+                .min(self.region.y1 - gy);
+            inside(self.region, p, self.rules.width / 2.)
+                && !self.base.solid[cell]
+                && margin >= self.rules.width / 2.
+        };
         let gaps = before.region_links(available, self.deadline);
         self.time()?;
         let gaps = gaps.ok_or("too many target components; narrow the region")?;
@@ -226,23 +270,46 @@ impl Window<'_> {
         // First try a bridge without ripping anything up. Only spend the
         // remaining budget on displacement if that attempt could not fit.
         let mut attempts = Vec::new();
-        let empty = HashSet::new();
+        let empty = CopperSelection::default();
         let locked = fixed.locked_segments();
-        let eligible: HashSet<_> = self
-            .original
-            .segments
-            .iter()
-            .enumerate()
-            .filter(|(i, s)| {
-                !locked.contains(i)
-                    && self.movable.contains(&s.net_id)
-                    && contained(self.region, s)
-                    && (s.width - self.rules.width).abs() < 1e-6
-                    && layers.contains(&s.layer)
-            })
-            .map(|(i, _)| i)
-            .collect();
-        let mut focused = HashSet::new();
+        let locked_vias = fixed.locked_vias();
+        let eligible = CopperSelection {
+            segments: self
+                .original
+                .segments
+                .iter()
+                .enumerate()
+                .filter(|(i, s)| {
+                    !locked.contains(i)
+                        && self.movable.contains(&s.net_id)
+                        && contained(self.region, s)
+                        && (s.width - self.rules.width).abs() < 1e-6
+                        && layers.contains(&s.layer)
+                })
+                .map(|(i, _)| i)
+                .collect(),
+            vias: self
+                .original
+                .vias
+                .iter()
+                .enumerate()
+                .filter(|(i, v)| {
+                    !locked_vias.contains(i)
+                        && self.movable.contains(&v.net_id)
+                        && inside(self.region, (v.x, v.y), v.size / 2.)
+                        && (v.size - self.rules.diameter).abs() < 1e-6
+                        && (v.drill - self.rules.drill).abs() < 1e-6
+                        && !self.original.segments.iter().any(|s| {
+                            s.net_id == v.net_id
+                                && !layers.contains(&s.layer)
+                                && crate::ocean::pt_seg_dist((v.x, v.y), (s.x0, s.y0), (s.x1, s.y1))
+                                    <= (v.size + s.width) * 0.5 + 1e-6
+                        })
+                })
+                .map(|(i, _)| i)
+                .collect(),
+        };
+        let mut focused = CopperSelection::default();
         for strategy in [Strategy::Fixed, Strategy::Blockers, Strategy::Window] {
             if Instant::now() >= self.deadline {
                 break;
@@ -261,8 +328,8 @@ impl Window<'_> {
                 _ => &eligible,
             };
             let mut board = self.original.clone();
-            board.strip_segments(cut)?;
-            let remaining = fixed.segments.len() - cut.len();
+            board.strip_copper(cut)?;
+            let remaining = fixed.segments.len() - cut.segments.len();
             if board.segments[remaining..]
                 .iter()
                 .any(|s| s.net_id == self.target || self.movable.contains(&s.net_id))
@@ -276,20 +343,20 @@ impl Window<'_> {
                 let Some(links) =
                     partial.reconnect(&before, &self.movable, available, self.deadline)
                 else {
-                    attempts.push(json!({"strategy":strategy,"cut_segments":cut.len(),"status":"unsupported_cut"}));
+                    attempts.push(json!({"strategy":strategy,"cut_segments":cut.segments.len(),"cut_vias":cut.vias.len(),"status":"unsupported_cut"}));
                     continue;
                 };
                 retained = Some(partial);
                 jobs.extend(links);
             }
             if jobs.len() > 96 {
-                attempts.push(json!({"strategy":strategy,"cut_segments":cut.len(),"status":"too_many_branches"}));
+                attempts.push(json!({"strategy":strategy,"cut_segments":cut.segments.len(),"cut_vias":cut.vias.len(),"status":"too_many_branches"}));
                 continue;
             }
             let (tracks, vias) = match self.negotiate(&board, &jobs)? {
                 Trial::Connected(tracks, vias) => (tracks, vias),
                 Trial::Blocked(blocked) => {
-                    attempts.push(json!({"strategy":strategy,"cut_segments":cut.len(),"branches":jobs.len(),"status":"blocked","blocked":blocked}));
+                    attempts.push(json!({"strategy":strategy,"cut_segments":cut.segments.len(),"cut_vias":cut.vias.len(),"branches":jobs.len(),"status":"blocked","blocked":blocked}));
                     continue;
                 }
             };
@@ -303,14 +370,15 @@ impl Window<'_> {
             let board = Board::load(export.path())?;
             // The writer appends new records after the retained CST. Check
             // their final coordinates, including nanometre rounding.
-            let keep = fixed.segments.len() - cut.len();
+            let keep = fixed.segments.len() - cut.segments.len();
+            let keep_vias = fixed.vias.len() - cut.vias.len();
             if board.net_name_by_id != fixed.net_name_by_id
                 || board.segments.len() != keep + counts.0
-                || board.vias.len() != fixed.vias.len() + counts.1
+                || board.vias.len() != keep_vias + counts.1
                 || !board.segments[keep..]
                     .iter()
                     .all(|s| contained(self.region, s))
-                || !board.vias[fixed.vias.len()..]
+                || !board.vias[keep_vias..]
                     .iter()
                     .all(|v| inside(self.region, (v.x, v.y), v.size / 2.))
             {
@@ -322,11 +390,11 @@ impl Window<'_> {
                 || !after.preserves_retained(&before, retained.as_ref().unwrap_or(&before))
                 || !after.no_new_conflicts(&before)
             {
-                attempts.push(json!({"strategy":strategy,"cut_segments":cut.len(),"branches":jobs.len(),"status":"geometry_rejected"}));
+                attempts.push(json!({"strategy":strategy,"cut_segments":cut.segments.len(),"cut_vias":cut.vias.len(),"branches":jobs.len(),"status":"geometry_rejected"}));
                 continue;
             }
             attempts
-                .push(json!({"strategy":strategy,"cut_segments":cut.len(),"branches":jobs.len(),"status":"connected"}));
+                .push(json!({"strategy":strategy,"cut_segments":cut.segments.len(),"cut_vias":cut.vias.len(),"branches":jobs.len(),"status":"connected"}));
             return Ok(Candidate {
                 board,
                 export,
@@ -349,18 +417,27 @@ impl Window<'_> {
 
     // Price eligible neighbors as demand rather than fixed obstacles for a
     // guide only. The actual solve below starts from a fresh, hard grid.
-    fn blockers(&self, eligible: &HashSet<usize>, gaps: &[Pin2Pin]) -> Result<HashSet<usize>> {
+    fn blockers(&self, eligible: &CopperSelection, gaps: &[Pin2Pin]) -> Result<CopperSelection> {
         let mut board = self.original.clone();
-        board.strip_segments(eligible)?;
+        board.strip_copper(eligible)?;
         let mut solver = self.solver(&board)?;
         let mut demand = vec![false; solver.grid.cells.len()];
         let grid = solver.grid.for_net(self.target);
-        for &idx in eligible {
+        for &idx in &eligible.segments {
             self.time()?;
             grid.copper_cells(
                 &self.rules,
                 std::slice::from_ref(&self.original.segments[idx]),
                 &[],
+                |i, _| demand[i] = true,
+            );
+        }
+        for &idx in &eligible.vias {
+            self.time()?;
+            grid.copper_cells(
+                &self.rules,
+                &[],
+                std::slice::from_ref(&self.original.vias[idx]),
                 |i, _| demand[i] = true,
             );
         }
@@ -373,7 +450,7 @@ impl Window<'_> {
         let mut used = HashSet::new();
         for edge in gaps {
             self.time()?;
-            let task = job(grid, edge);
+            let task = job(grid, &self.pads, edge);
             if let Some(path) =
                 solver
                     .search
@@ -382,8 +459,8 @@ impl Window<'_> {
                 used.extend(path.used());
             }
         }
-        let mut hits = HashSet::new();
-        for &idx in eligible {
+        let mut segments = HashSet::new();
+        for &idx in &eligible.segments {
             self.time()?;
             grid.copper_cells(
                 &self.rules,
@@ -391,12 +468,41 @@ impl Window<'_> {
                 &[],
                 |i, _| {
                     if used.contains(&i) {
-                        hits.insert(idx);
+                        segments.insert(idx);
                     }
                 },
             );
         }
-        Ok(hits)
+        let mut vias = HashSet::new();
+        for &idx in &eligible.vias {
+            self.time()?;
+            grid.copper_cells(
+                &self.rules,
+                &[],
+                std::slice::from_ref(&self.original.vias[idx]),
+                |i, _| {
+                    if used.contains(&i) {
+                        vias.insert(idx);
+                    }
+                },
+            );
+        }
+        // Cutting a via without its incident segments leaves same-XY cross-layer
+        // stubs whose retained copper blocks the drill site. Expand to incident
+        // eligible segments so the transition can relocate cleanly.
+        for &vidx in &vias {
+            let v = &self.original.vias[vidx];
+            for &sidx in &eligible.segments {
+                let s = &self.original.segments[sidx];
+                if s.net_id == v.net_id
+                    && crate::ocean::pt_seg_dist((v.x, v.y), (s.x0, s.y0), (s.x1, s.y1))
+                        <= (v.size + s.width) * 0.5 + 1e-4
+                {
+                    segments.insert(sidx);
+                }
+            }
+        }
+        Ok(CopperSelection { segments, vias })
     }
 
     fn negotiate(&self, board: &Board, jobs: &[Pin2Pin]) -> Result<Trial> {
@@ -406,7 +512,7 @@ impl Window<'_> {
             by_net
                 .entry(edge.net_id)
                 .or_default()
-                .push(job(solver.grid.for_net(edge.net_id), edge));
+                .push(job(solver.grid.for_net(edge.net_id), &self.pads, edge));
         }
         let mut nets: Vec<_> = by_net
             .into_iter()
@@ -419,7 +525,8 @@ impl Window<'_> {
             })
             .collect();
         self.time()?;
-        solver.compete(&mut nets, self.rounds, Phase::Initial);
+        let saved = solver.compete(&mut nets, self.rounds, Phase::Initial);
+        solver.legalize_best(&mut nets, &saved);
         let mut blocked = Vec::new();
         for n in &nets {
             let missing = n.tasks.len() - n.route.paths.len();

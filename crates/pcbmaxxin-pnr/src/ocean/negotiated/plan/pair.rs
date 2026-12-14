@@ -124,7 +124,7 @@ fn potential(g: &Grid, r: &Rules, net: u32, dst: Pin, src: Pin) -> Option<Vec<u3
             }
             let n = layer * g.area + y * g.nx + x;
             let diagonal = dx != 0 && dy != 0;
-            if !diagonal || g.permits_diagonal(t, n, dx, dy, net) {
+            if g.permits_step(t, n, dx, dy, net) {
                 relax(n, if diagonal { 14 } else { 10 });
             }
         }
@@ -306,7 +306,7 @@ fn search(
                 let n = layer * g.area + y * g.nx + x;
                 let diag = dx != 0 && dy != 0;
                 if !g.free_for_wire(n, ids[i])
-                    || (diag && !g.permits_diagonal(tips[i], n, dx, dy, ids[i]))
+                    || !g.permits_step(tips[i], n, dx, dy, ids[i])
                 {
                     continue;
                 }

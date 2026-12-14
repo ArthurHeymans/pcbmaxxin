@@ -136,7 +136,7 @@ pub(super) fn trapped(
                 if !grid.solid[other]
                     && access(grid.cells[next].owner)
                     && !seen.contains(&other)
-                    && (dx == 0 || dy == 0 || grid.permits_diagonal(id, next, dx, dy, net))
+                    && grid.permits_step(id, next, dx, dy, net)
                 {
                     work.push(other);
                 }

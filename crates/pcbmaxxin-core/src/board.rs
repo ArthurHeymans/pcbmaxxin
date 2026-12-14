@@ -241,6 +241,19 @@ impl CopperEdit {
     }
 }
 
+/// Selected indices of original straight segments and vias to strip from a board.
+#[derive(Default, Clone, PartialEq, Eq)]
+pub struct CopperSelection {
+    pub segments: std::collections::HashSet<usize>,
+    pub vias: std::collections::HashSet<usize>,
+}
+
+impl CopperSelection {
+    pub fn is_empty(&self) -> bool {
+        self.segments.is_empty() && self.vias.is_empty()
+    }
+}
+
 impl Board {
     pub fn load(path: &Path) -> Result<Self, CoreError> {
         let doc = PcbFile::read(path)?;
@@ -845,7 +858,11 @@ impl Board {
     /// Remove only selected nets from a freshly loaded board. Preserve original
     /// records for all other tracks and vias, including IDs and lock flags.
     pub fn strip_nets(&mut self, ids: &std::collections::HashSet<u32>) -> Result<(), CoreError> {
-        self.select_copper(|_, s| ids.contains(&s.net_id), ids)
+        self.select_copper(
+            |_, s| ids.contains(&s.net_id),
+            |_, v| ids.contains(&v.net_id),
+            ids,
+        )
     }
 
     /// Locks are not part of TrackSegment. Use the same CST check as removal.
@@ -855,16 +872,35 @@ impl Board {
             .filter_map(|(i, fields)| copper_locked(fields).then_some(i)).collect()
     }
 
-    /// Remove only these original straight tracks. All other records, including
-    /// arcs and vias on the same net, retain their original CST spans.
-    pub fn strip_segments(&mut self, indices: &std::collections::HashSet<usize>) -> Result<(), CoreError> {
-        if indices.iter().any(|&i| i >= self.segments.len()) {
-            return Err(CoreError::Board("bad segment selection".into()));
-        }
-        self.select_copper(|i, _| indices.contains(&i), &Default::default())
+    /// Locks are not part of Via. Use the same CST check as removal.
+    pub fn locked_vias(&self) -> std::collections::HashSet<usize> {
+        let Some(Node::List {items,..}) = self.doc.cst().nodes.first() else { return Default::default() };
+        children(items, "via").enumerate()
+            .filter_map(|(i, fields)| copper_locked(fields).then_some(i)).collect()
     }
 
-    fn select_copper(&mut self, select: impl Fn(usize, &TrackSegment) -> bool, ids: &std::collections::HashSet<u32>) -> Result<(), CoreError> {
+    /// Remove only these original straight tracks and vias. All other records,
+    /// including arcs on the same net, retain their original CST spans.
+    pub fn strip_copper(&mut self, cut: &CopperSelection) -> Result<(), CoreError> {
+        if cut.segments.iter().any(|&i| i >= self.segments.len()) {
+            return Err(CoreError::Board("bad segment selection".into()));
+        }
+        if cut.vias.iter().any(|&i| i >= self.vias.len()) {
+            return Err(CoreError::Board("bad via selection".into()));
+        }
+        self.select_copper(
+            |i, _| cut.segments.contains(&i),
+            |i, _| cut.vias.contains(&i),
+            &Default::default(),
+        )
+    }
+
+    fn select_copper(
+        &mut self,
+        select_seg: impl Fn(usize, &TrackSegment) -> bool,
+        select_via: impl Fn(usize, &Via) -> bool,
+        strip_arcs: &std::collections::HashSet<u32>,
+    ) -> Result<(), CoreError> {
         if !matches!(self.copper_edit, CopperEdit::Keep)
             || !self.appended_segments.is_empty() || !self.appended_vias.is_empty()
         {
@@ -874,7 +910,7 @@ impl Board {
             return Err(CoreError::Board("missing board".into()));
         };
         let mut segments = self.segments.iter().enumerate();
-        let mut vias = self.vias.iter();
+        let mut vias = self.vias.iter().enumerate();
         let mut removed = std::collections::HashSet::new();
         let mut arc_obstacles = Vec::new();
         let names: HashMap<_, _> = self.nets.iter().map(|n| (n.name.as_str(), n.id)).collect();
@@ -883,13 +919,13 @@ impl Board {
             let id = match list_head(node) {
                 Some("segment") => {
                     let (i,s) = segments.next().ok_or_else(mismatch)?;
-                    if !select(i, s) { continue; }
+                    if !select_seg(i, s) { continue; }
                     s.net_id
                 }
                 Some("via") => {
-                    let id = vias.next().ok_or_else(mismatch)?.net_id;
-                    if !ids.contains(&id) { continue; }
-                    id
+                    let (i, v) = vias.next().ok_or_else(mismatch)?;
+                    if !select_via(i, v) { continue; }
+                    v.net_id
                 },
                 Some("arc") => {
                     let Node::List { items, .. } = node else { return Err(mismatch()); };
@@ -903,7 +939,7 @@ impl Board {
                         Some(n) => atom_str(n).and_then(|s| s.parse().ok()),
                         None => Some(0),
                     }.ok_or_else(mismatch)?;
-                    if !ids.contains(&id) {
+                    if !strip_arcs.contains(&id) {
                         let point = |key| child(key).and_then(node_xy).ok_or_else(mismatch);
                         let width: f64 = field("width").and_then(atom_str).and_then(|s| s.parse().ok()).ok_or_else(mismatch)?;
                         let layer = field("layer").and_then(atom_str).ok_or_else(mismatch)?;
@@ -934,12 +970,17 @@ impl Board {
         self.copper_edit = CopperEdit::Selected(removed);
         let mut index = 0;
         self.segments.retain(|s| {
-            let keep = !select(index, s);
+            let keep = !select_seg(index, s);
             index += 1;
             keep
         });
         self.segments.extend(arc_obstacles);
-        self.vias.retain(|v| !ids.contains(&v.net_id));
+        let mut via_index = 0;
+        self.vias.retain(|v| {
+            let keep = !select_via(via_index, v);
+            via_index += 1;
+            keep
+        });
         Ok(())
     }
 
