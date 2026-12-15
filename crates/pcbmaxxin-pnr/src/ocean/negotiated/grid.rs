@@ -3,6 +3,7 @@
 use super::{Point, Rules};
 use crate::ocean::{pt_seg_dist, seg_seg_dist};
 use pcbmaxxin_core::{Board, Rect, Side};
+use std::sync::Arc;
 
 pub(super) const WALL: u32 = u32::MAX;
 
@@ -290,7 +291,9 @@ pub(super) struct Grid {
     // Ownership of the four canonical undirected steps leaving a cell:
     // (+x, 0), (0, +y), (+x, -y), (+x, +y). Both endpoints may clear an
     // obstacle while the swept segment between them clips it.
-    steps: Vec<[u32; 4]>,
+    // Parallel orders change demand, never swept-step ownership. Only
+    // freezing additional copper needs a private copy of this table.
+    steps: Arc<Vec<[u32; 4]>>,
     // Offsets relative to the center of a straight track and a through hole.
     wire: Vec<(isize, isize, bool)>,
     fringe: [Vec<(isize, isize, bool)>; 9],
@@ -478,7 +481,7 @@ impl Grid {
             origin: (origin(board.outline.x0, 0), origin(board.outline.y0, 1)),
             cells: vec![],
             solid: vec![],
-            steps: vec![],
+            steps: Arc::default(),
             wire: vec![],
             fringe: Default::default(),
             drill: vec![],
@@ -796,7 +799,7 @@ impl Grid {
         }
         grid.cells = cells;
         grid.solid = solid;
-        grid.steps = steps;
+        grid.steps = Arc::new(steps);
         Some(grid)
     }
     /// Existing copper is continuous, not snapped to the new lattice. Stamp
@@ -899,7 +902,8 @@ impl Grid {
         owner: fn(u32) -> u32,
     ) {
         let mut cells = std::mem::take(&mut self.cells);
-        let mut steps = std::mem::take(&mut self.steps);
+        let mut ownership = std::mem::take(&mut self.steps);
+        let steps = Arc::make_mut(&mut ownership);
         self.visit_copper(rules, tracks, vias, |resource, copper| {
             let net = match copper {
                 CopperRef::Segment(i) => tracks[i].net_id,
@@ -912,7 +916,7 @@ impl Grid {
             }
         });
         self.cells = cells;
-        self.steps = steps;
+        self.steps = ownership;
     }
 
     /// Single exact clearance visitor shared by hard freezing and diagnostics.

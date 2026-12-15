@@ -1762,8 +1762,8 @@ impl<'a> Solver<'a> {
         const LARGE_CONTEST: usize = 128;
         let defer_rescue = competing >= LARGE_CONTEST && self.search.deadline.is_none();
         let cells = self.grid.views().map(|g| g.cells.len()).sum::<usize>();
-        // Match the multibank grid limit. Each worker copies cells,
-        // directed steps and search scratch, roughly 33 bytes per cell.
+        // Match the multibank grid limit. Workers share swept steps but
+        // keep private demand, history and search buffers.
         if defer_rescue && cells <= 16_000_000 && rayon::current_num_threads() > 1 {
             self.select_parallel(nets, &orders);
             self.rescue(nets);
