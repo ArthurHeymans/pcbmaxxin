@@ -29,7 +29,7 @@ impl Terminal {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct Body {
     net: u32,
     layers: u32,
@@ -40,14 +40,14 @@ struct Body {
     feature: Feature,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum Feature {
     Track,
     Via { ring: f64 },
     Pad(PadCore),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct PadCore {
     clearance: Option<f64>,
     hx: f64,
@@ -117,6 +117,7 @@ impl Body {
     }
 }
 
+#[derive(PartialEq)]
 struct Entry(usize, Body);
 impl RTreeObject for Entry {
     type Envelope = AABB<[f64; 2]>;
@@ -128,6 +129,129 @@ impl RTreeObject for Entry {
 }
 
 pub(super) struct Obstacles(RTree<Entry>);
+
+pub(super) type Copper = (Vec<TrackSegment>, Vec<Via>);
+
+// One entry per emitted object, not per maze step. Only replacing an
+// entire net lets us invalidate all its incident pairs without reference
+// counts for multiple violations between the same two nets.
+pub(super) struct SpacingIndex {
+    tree: RTree<Entry>,
+    routes: Vec<Copper>,
+    pairs: std::collections::BTreeSet<(u32, u32)>,
+    maximum: f64,
+}
+
+impl SpacingIndex {
+    pub(super) fn new(circuit: &Circuit<'_>, count: usize, maximum: f64) -> Self {
+        Self {
+            tree: circuit.obstacle_index().0,
+            routes: vec![Copper::default(); count],
+            pairs: Default::default(),
+            maximum,
+        }
+    }
+
+    pub(super) fn routes(&self) -> &[Copper] {
+        &self.routes
+    }
+
+    pub(super) fn conflicts(&self) -> std::collections::BTreeSet<u32> {
+        self.pairs.iter().flat_map(|&(a, b)| [a, b]).collect()
+    }
+
+    pub(super) fn replace(
+        &mut self,
+        circuit: &Circuit<'_>,
+        idx: usize,
+        net: u32,
+        route: Copper,
+        gap: impl Fn(u32, u32, Option<&str>) -> f64,
+    ) -> Copper {
+        let old = std::mem::replace(&mut self.routes[idx], route);
+        for body in circuit.bodies(&old) {
+            assert!(
+                self.tree.remove(&Entry(idx, body)).is_some(),
+                "stale spacing index"
+            );
+        }
+        self.pairs.retain(|&(a, b)| a != net && b != net);
+        for body in circuit.bodies(&self.routes[idx]) {
+            debug_assert_eq!(body.net, net);
+            for &Entry(_, other) in self
+                .tree
+                .locate_in_envelope_intersecting(body.bounds(self.maximum))
+            {
+                if net == other.net || body.layers & other.layers == 0 {
+                    continue;
+                }
+                let layer = match (body.feature, other.feature) {
+                    (Feature::Track, Feature::Track) => circuit
+                        .layers
+                        .get(body.layers.trailing_zeros() as usize)
+                        .map(String::as_str),
+                    _ => None,
+                };
+                let required = gap(net, other.net, layer);
+                if required > 0. && body.gap(other) < required - 1e-6 {
+                    // The other net's pad is immutable. Replacing that net's
+                    // route must neither flag nor erase this pad conflict.
+                    let b = if other.pad().is_some() {
+                        net
+                    } else {
+                        other.net
+                    };
+                    self.pairs.insert((net.min(b), net.max(b)));
+                }
+            }
+            self.tree.insert(Entry(idx, body));
+        }
+        old
+    }
+}
+
+#[test]
+#[ignore = "set ORIN to the pinned Antmicro project directory"]
+fn orin_spacing_rollback_matches_full_scan() {
+    let input = std::path::PathBuf::from(std::env::var_os("ORIN").expect("ORIN"))
+        .join("jetson-orin-baseboard.kicad_pcb");
+    let board = Board::load(&input).unwrap();
+    let layers: Vec<_> = board.copper_layers.iter().map(|l| l.name.clone()).collect();
+    let circuit = Circuit::new(&board, &layers, &[], &Default::default(), &[], &[]);
+    // Use the board's PoE minimum across several dense supply nets to
+    // exercise simultaneous track, barrel and fixed-pad conflicts.
+    let gap = |_: u32, _: u32, _: Option<&str>| 0.5;
+    let ids =
+        ["GND", "+3V3", "+5V"].map(|name| board.nets.iter().find(|n| n.name == name).unwrap().id);
+    let mut index = SpacingIndex::new(&circuit, ids.len(), 0.5);
+    let mut swaps = ids.map(|id| {
+        (
+            board
+                .segments
+                .iter()
+                .filter(|s| s.net_id == id)
+                .cloned()
+                .collect(),
+            board
+                .vias
+                .iter()
+                .filter(|v| v.net_id == id)
+                .cloned()
+                .collect(),
+        )
+    });
+    for i in [0, 1, 2, 1, 0, 1, 0, 2, 1, 0] {
+        swaps[i] = index.replace(&circuit, i, ids[i], std::mem::take(&mut swaps[i]), gap);
+        let expected = circuit.spacing_conflicts(
+            index.routes.iter().flat_map(|r| &r.0),
+            index.routes.iter().flat_map(|r| &r.1),
+            0.5,
+            gap,
+        );
+        assert_eq!(index.conflicts(), expected);
+    }
+    assert!(index.conflicts().is_empty());
+}
 
 impl Obstacles {
     /// Conservative geometric preflight, not a zone or custom-rule check.
@@ -736,6 +860,52 @@ impl<'a> Circuit<'a> {
             (Pad(p), _) | (_, Pad(p)) => p.clearance.unwrap_or(self.clearance),
             _ => self.clearance,
         }
+    }
+
+    fn bodies<'b>(&'b self, route: &'b Copper) -> impl Iterator<Item = Body> + 'b {
+        route
+            .0
+            .iter()
+            .map(|s| self.segment(s))
+            .chain(route.1.iter().map(|v| self.via(v)))
+    }
+
+    #[cfg(test)]
+    pub(super) fn spacing_conflicts<'b>(
+        &self,
+        tracks: impl Iterator<Item = &'b TrackSegment>,
+        vias: impl Iterator<Item = &'b Via>,
+        maximum: f64,
+        gap: impl Fn(u32, u32, Option<&str>) -> f64,
+    ) -> std::collections::BTreeSet<u32> {
+        let mut tree = self.obstacle_index().0;
+        let mut result = std::collections::BTreeSet::new();
+        for body in tracks
+            .map(|s| self.segment(s))
+            .chain(vias.map(|v| self.via(v)))
+        {
+            for &Entry(_, other) in tree.locate_in_envelope_intersecting(body.bounds(maximum)) {
+                if body.net == other.net || body.layers & other.layers == 0 {
+                    continue;
+                }
+                let layer = match (body.feature, other.feature) {
+                    (Feature::Track, Feature::Track) => self
+                        .layers
+                        .get(body.layers.trailing_zeros() as usize)
+                        .map(String::as_str),
+                    _ => None,
+                };
+                let required = gap(body.net, other.net, layer);
+                if required > 0. && body.gap(other) < required - 1e-6 {
+                    result.insert(body.net);
+                    if other.pad().is_none() {
+                        result.insert(other.net);
+                    }
+                }
+            }
+            tree.insert(Entry(0, body));
+        }
+        result
     }
 
     pub(super) fn measure(&self, tracks: &[TrackSegment], vias: &[Via]) -> State {

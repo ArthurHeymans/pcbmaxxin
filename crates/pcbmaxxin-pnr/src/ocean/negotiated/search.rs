@@ -45,6 +45,11 @@ impl ProbeCosts {
         }
     }
 
+    pub(super) fn clear(&mut self) {
+        self.cells.fill(false);
+        self.steps.fill([false; 4]);
+    }
+
     pub(super) fn mark(&mut self, resource: Resource) {
         match resource {
             Resource::Wire(id) | Resource::Drill(id) => self.cells[id] = true,
@@ -73,6 +78,8 @@ pub(super) enum Mode<'a> {
     // Rescue tries both directions explicitly, even on dense boards.
     Rescue(u32),
     Legal,
+    // Same demand and owner checks as Legal plus the project's class rules.
+    Restricted(&'a ProbeCosts),
     // Same hard constraints as Legal, plus a cost for leaving the
     // same-layer corridor of a previously routed complementary net.
     Follow { field: &'a [u8], weight: u8 },
@@ -90,6 +97,7 @@ impl Mode<'_> {
         }
         match self {
             Self::Legal | Self::Follow { .. } => (cell.demand == 0).then_some(0),
+            Self::Restricted(mask) => (cell.demand == 0 && !mask.cells[id]).then_some(0),
             Self::Guided(_) => Some(6 * u32::from(cell.demand.min(4))),
             Self::Negotiate(price) | Self::Rescue(price) => {
                 Some(cell.history as u32 + price * (cell.demand as u32).min(4))
@@ -109,6 +117,7 @@ impl Mode<'_> {
 
     fn step_price(self, step: Step) -> Option<u32> {
         match self {
+            Self::Restricted(mask) if mask.contains(Resource::Step(step)) => None,
             Self::Probe { costs, policy } if costs.steps[step.from][step.direction as usize] => {
                 match policy {
                     ProbePolicy::Avoid => None,
@@ -195,7 +204,7 @@ fn pin_pressure(grid: &Grid, net: u32, pin: Pin) -> u32 {
     score
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(super) struct FixedCenters(BTreeMap<u32, Vec<usize>>);
 
 impl FixedCenters {
@@ -222,6 +231,8 @@ impl FixedCenters {
 
 pub(super) struct Search {
     pub(super) deadline: Option<std::time::Instant>,
+    // Shared across speculative paths and every blocker they displace.
+    pub(super) remaining: usize,
     cost: Vec<u32>,
     parent: Vec<u32>,
     touched: Vec<u32>,
@@ -243,6 +254,7 @@ impl Search {
     pub fn new(grid: &Grid) -> Self {
         Self {
             deadline: None,
+            remaining: usize::MAX,
             cost: vec![u32::MAX; grid.holes],
             parent: vec![u32::MAX; grid.holes],
             touched: vec![],
@@ -252,6 +264,17 @@ impl Search {
             fixed_centers: FixedCenters::default(),
             plane_at: vec![None; grid.area],
         }
+    }
+
+    // Preserve constraints, not the previous path's frontier or caches.
+    pub(super) fn fork(&self, grid: &Grid) -> Self {
+        let mut worker = Self::new(grid);
+        worker.deadline = self.deadline;
+        worker.remaining = self.remaining;
+        worker.fixed_centers.clone_from(&self.fixed_centers);
+        worker.own_centers.clone_from(&self.own_centers);
+        worker.own_holes.clone_from(&self.own_holes);
+        worker
     }
 
     pub(super) fn fixed_centers_mut(&mut self) -> &mut FixedCenters {
@@ -305,6 +328,10 @@ impl Search {
         mode: Mode,
         reverse: bool,
     ) -> Option<Path> {
+        let limit = rules.expansions.min(self.remaining);
+        if limit == 0 {
+            return None;
+        }
         self.heap.clear();
         for i in self.touched.drain(..) {
             self.cost[i as usize] = u32::MAX;
@@ -329,10 +356,15 @@ impl Search {
             Goal::Pin(p) => Some((p.cell % nx, p.cell / nx)),
             Goal::Plane => None,
         };
+        // Late proposals trade optimality for reach. Keep the legal
+        // reroute of a displaced neighbor less directional than the probe.
+        let weight = rules.search.weight;
+        let via_penalty = rules.search.via_pressure;
+        let blocked = |layer: usize| rules.search.blocked_layers & (1 << layer) != 0;
         let estimate = |x: usize, y: usize| {
             target.map_or(0, |(tx, ty)| {
                 let (dx, dy) = (tx.abs_diff(x) as u32, ty.abs_diff(y) as u32);
-                (10 * dx.max(dy) + 4 * dx.min(dy)) * 6 / 5
+                (10 * dx.max(dy) + 4 * dx.min(dy)) * weight / 10
             })
         };
         for layer in 0..grid.layers.len() {
@@ -361,10 +393,10 @@ impl Search {
             {
                 return None;
             }
-            expanded += 1;
-            if expanded > rules.expansions {
+            if expanded == limit {
                 break;
             }
+            expanded += 1;
             let xy = id % area;
             let layer = id / area;
             let (x, y) = (xy % nx, xy / nx);
@@ -389,7 +421,7 @@ impl Search {
                 Some(0)
             } else if self.own_holes[xy] == 0 {
                 mode.price(grid.holes + xy, grid.cells[grid.holes + xy], net)
-                    .map(|p| p * 10)
+                    .map(|p| p * via_penalty)
             } else {
                 None
             };
@@ -421,7 +453,7 @@ impl Search {
                             rules.via_steps
                         };
                         for other in 0..grid.layers.len() {
-                            if other == layer {
+                            if other == layer || blocked(other) {
                                 continue;
                             }
                             let v = other * area + xy;
@@ -434,6 +466,9 @@ impl Search {
                         }
                     }
                 }
+            }
+            if blocked(layer) {
+                continue;
             }
             let layer_cost = g + grid.plane_cost[layer];
             let mut candidates = if x > 0 && x + 1 < nx && y > 0 && y + 1 < grid.ny {
@@ -472,7 +507,7 @@ impl Search {
                 if !grid.permits_step(id, next, dx, dy, net) {
                     continue;
                 }
-                let step_penalty = if matches!(mode, Mode::Probe { .. }) {
+                let step_penalty = if matches!(mode, Mode::Probe { .. } | Mode::Restricted(_)) {
                     match Step::canonical(id, next, dx, dy) {
                         Some(s) => match mode.step_price(s) {
                             Some(p) => p,
@@ -501,6 +536,7 @@ impl Search {
                 );
             }
         }
+        self.remaining -= expanded;
         let (mut id, plane) = end?;
         let mut path = Path::default();
         if plane {

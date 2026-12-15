@@ -3,6 +3,7 @@
 use super::{Point, Rules};
 use crate::ocean::{pt_seg_dist, seg_seg_dist};
 use pcbmaxxin_core::{Board, Rect, Side};
+use std::sync::Arc;
 
 pub(super) const WALL: u32 = u32::MAX;
 
@@ -290,7 +291,13 @@ pub(super) struct Grid {
     // Ownership of the four canonical undirected steps leaving a cell:
     // (+x, 0), (0, +y), (+x, -y), (+x, +y). Both endpoints may clear an
     // obstacle while the swept segment between them clips it.
-    steps: Vec<[u32; 4]>,
+    // Parallel orders change demand, never swept-step ownership. Only
+    // freezing additional copper needs a private copy of this table.
+    steps: Arc<Vec<[u32; 4]>>,
+    // Keepout-clipping steps are verified after routing instead of removed
+    // from the base search lattice, which otherwise changes congestion in
+    // unrelated areas. Restricted repairs mark them to avoid reusing them.
+    forbidden_steps: Arc<std::collections::HashSet<Step>>,
     // Offsets relative to the center of a straight track and a through hole.
     wire: Vec<(isize, isize, bool)>,
     fringe: [Vec<(isize, isize, bool)>; 9],
@@ -478,7 +485,8 @@ impl Grid {
             origin: (origin(board.outline.x0, 0), origin(board.outline.y0, 1)),
             cells: vec![],
             solid: vec![],
-            steps: vec![],
+            steps: Arc::default(),
+            forbidden_steps: Arc::default(),
             wire: vec![],
             fringe: Default::default(),
             drill: vec![],
@@ -668,26 +676,59 @@ impl Grid {
                 },
             );
         }
+        let mut forbidden_steps = std::collections::HashSet::new();
         for ko in &board.keepouts {
             let rect = ko.rect;
+            // Keep the existing cell margin so the search lattice stays
+            // unchanged. Swept steps use only export-rounding headroom.
+            let cell = radius + 0.001;
+            let track = radius + 0.00001;
+            let reach = track + pitch * std::f64::consts::SQRT_2;
+            let margin = reach.max(via + 0.001);
             grid.visit(
                 rect.center(),
-                (0.5 * rect.width() + via, 0.5 * rect.height() + via),
+                (0.5 * rect.width() + margin, 0.5 * rect.height() + margin),
                 |id, (x, y)| {
                     if ko.no_vias && ko.intersects_disk(x, y, via + 0.001) {
                         cells[holes + id].block(0);
                     }
-                    if ko.no_tracks && ko.intersects_disk(x, y, radius + 0.001) {
+                    if !ko.no_tracks {return;}
+                    if ko.intersects_disk(x, y, cell) {
                         for (i, l) in grid.layers.iter().enumerate() {
-                            if ko.layers.is_empty()
-                                || ko.layers.iter().any(|s| s == l || s == "*.Cu")
-                            {
+                            if ko.matches_layer(l) {
                                 cells[id + i * area].block(0);
+                            }
+                        }
+                        return;
+                    }
+                    // Both adjacent cells may clear a corner while the
+                    // segment between them clips the zone.
+                    if !ko.intersects_disk(x, y, reach) {return;}
+                    let (col, row) = ((id % nx) as isize, (id / nx) as isize);
+                    for dir in Direction::ALL {
+                        let (dx, dy) = dir.grid_delta();
+                        let (nc, nr) = (col + dx, row + dy);
+                        if nc < 0 || nr < 0 || nc >= nx as isize || nr >= ny as isize {
+                            continue;
+                        }
+                        let (ux, uy) = dir.offset();
+                        let to = (x + ux * pitch, y + uy * pitch);
+                        if ko.intersects_segment((x, y), to, track) {
+                            for (i, l) in grid.layers.iter().enumerate() {
+                                if ko.matches_layer(l) {
+                                    forbidden_steps.insert(Step {
+                                        from: id + i * area,
+                                        direction: dir,
+                                    });
+                                }
                             }
                         }
                     }
                 },
             );
+            if expired() {
+                return None;
+            }
         }
         // Exclude the exterior, including outline notches. Only use parity
         // when Edge.Cuts is a set of closed line contours.
@@ -750,6 +791,44 @@ impl Grid {
                     }
                 },
             );
+            if expired() {
+                return None;
+            }
+        }
+        let edge_track = rules.edge + radius + 0.00001;
+        let edge_reach = edge_track + pitch * std::f64::consts::SQRT_2;
+        for &(x, y, u, v) in &board.edge_cuts {
+            grid.visit(
+                ((x + u) / 2., (y + v) / 2.),
+                ((u - x).abs() * 0.5 + edge_reach, (v - y).abs() * 0.5 + edge_reach),
+                |id, p| {
+                    let d = pt_seg_dist(p, (x, y), (u, v));
+                    if d < edge_track || d >= edge_reach {
+                        return;
+                    }
+                    let (col, row) = ((id % nx) as isize, (id / nx) as isize);
+                    for dir in Direction::ALL {
+                        let (dx, dy) = dir.grid_delta();
+                        let (nc, nr) = (col + dx, row + dy);
+                        if nc < 0 || nr < 0 || nc >= nx as isize || nr >= ny as isize {
+                            continue;
+                        }
+                        let (ux, uy) = dir.offset();
+                        let to = (p.0 + ux * pitch, p.1 + uy * pitch);
+                        if seg_seg_dist(p, to, (x, y), (u, v)) < edge_track {
+                            for l in 0..grid.layers.len() {
+                                forbidden_steps.insert(Step {
+                                    from: id + l * area,
+                                    direction: dir,
+                                });
+                            }
+                        }
+                    }
+                },
+            );
+            if expired() {
+                return None;
+            }
         }
         let clr = grid.gap;
         let rules = Rules {
@@ -796,7 +875,8 @@ impl Grid {
         }
         grid.cells = cells;
         grid.solid = solid;
-        grid.steps = steps;
+        grid.steps = Arc::new(steps);
+        grid.forbidden_steps = Arc::new(forbidden_steps);
         Some(grid)
     }
     /// Existing copper is continuous, not snapped to the new lattice. Stamp
@@ -899,7 +979,8 @@ impl Grid {
         owner: fn(u32) -> u32,
     ) {
         let mut cells = std::mem::take(&mut self.cells);
-        let mut steps = std::mem::take(&mut self.steps);
+        let mut ownership = std::mem::take(&mut self.steps);
+        let steps = Arc::make_mut(&mut ownership);
         self.visit_copper(rules, tracks, vias, |resource, copper| {
             let net = match copper {
                 CopperRef::Segment(i) => tracks[i].net_id,
@@ -912,7 +993,7 @@ impl Grid {
             }
         });
         self.cells = cells;
-        self.steps = steps;
+        self.steps = ownership;
     }
 
     /// Single exact clearance visitor shared by hard freezing and diagnostics.
@@ -923,11 +1004,21 @@ impl Grid {
         rules: &Rules,
         tracks: &[super::TrackSegment],
         vias: &[super::Via],
+        mark: impl FnMut(Resource, CopperRef),
+    ) {
+        self.visit_at_gap(rules, tracks, vias, self.gap, mark);
+    }
+
+    pub(super) fn visit_at_gap(
+        &self,
+        rules: &Rules,
+        tracks: &[super::TrackSegment],
+        vias: &[super::Via],
+        clr: f64,
         mut mark: impl FnMut(Resource, CopperRef),
     ) {
         let pitch = self.pitch;
         let area = self.area;
-        let clr = self.gap;
         let via = (rules.diameter * 0.5 + clr).max(rules.drill * 0.5 + rules.hole_clearance);
         for (idx, s) in tracks.iter().enumerate() {
             let layer = self.layers.iter().position(|l| *l == s.layer);
@@ -936,44 +1027,40 @@ impl Grid {
             let step_r = wire + 1.415 * pitch;
             let r = step_r.max(hole);
             let item = CopperRef::Segment(idx);
-            self.visit(
-                ((s.x0 + s.x1) * 0.5, (s.y0 + s.y1) * 0.5),
-                ((s.x1 - s.x0).abs() * 0.5 + r, (s.y1 - s.y0).abs() * 0.5 + r),
-                |i, (x, y)| {
-                    let d = pt_seg_dist((x, y), (s.x0, s.y0), (s.x1, s.y1));
-                    if let Some(l) = layer {
-                        if d < wire - 1e-7 {
-                            mark(Resource::Wire(l * area + i), item);
-                        } else if d < step_r {
-                            let (col, row) = ((i % self.nx) as isize, (i / self.nx) as isize);
-                            for dir in Direction::ALL {
-                                let (dx, dy) = dir.grid_delta();
-                                let (nc, nr) = ((col + dx) as usize, (row + dy) as usize);
-                                if nc >= self.nx || nr >= self.ny {
-                                    continue;
-                                }
-                                let (ux, uy) = dir.offset();
-                                let to = (x + ux * pitch, y + uy * pitch);
-                                if pt_seg_dist(to, (s.x0, s.y0), (s.x1, s.y1)) >= wire - 1e-7
-                                    && seg_seg_dist((x, y), to, (s.x0, s.y0), (s.x1, s.y1))
-                                        < wire - 1e-7
-                                {
-                                    mark(
-                                        Resource::Step(Step {
-                                            from: l * area + i,
-                                            direction: dir,
-                                        }),
-                                        item,
-                                    );
-                                }
+            self.visit_band((s.x0, s.y0), (s.x1, s.y1), r, |i, (x, y)| {
+                let d = pt_seg_dist((x, y), (s.x0, s.y0), (s.x1, s.y1));
+                if let Some(l) = layer {
+                    if d < wire - 1e-7 {
+                        mark(Resource::Wire(l * area + i), item);
+                    } else if d < step_r {
+                        let (col, row) = ((i % self.nx) as isize, (i / self.nx) as isize);
+                        for dir in Direction::ALL {
+                            let (dx, dy) = dir.grid_delta();
+                            let (nc, nr) = ((col + dx) as usize, (row + dy) as usize);
+                            if nc >= self.nx || nr >= self.ny {
+                                continue;
+                            }
+                            let (ux, uy) = dir.offset();
+                            let to = (x + ux * pitch, y + uy * pitch);
+                            if pt_seg_dist(to, (s.x0, s.y0), (s.x1, s.y1)) >= wire - 1e-7
+                                && seg_seg_dist((x, y), to, (s.x0, s.y0), (s.x1, s.y1))
+                                    < wire - 1e-7
+                            {
+                                mark(
+                                    Resource::Step(Step {
+                                        from: l * area + i,
+                                        direction: dir,
+                                    }),
+                                    item,
+                                );
                             }
                         }
                     }
-                    if d < hole - 1e-7 {
-                        mark(Resource::Drill(self.holes + i), item);
-                    }
-                },
-            );
+                }
+                if d < hole - 1e-7 {
+                    mark(Resource::Drill(self.holes + i), item);
+                }
+            });
         }
         for (idx, v) in vias.iter().enumerate() {
             let land = (v.size * 0.5 + clr).max(v.drill * 0.5 + rules.hole_clearance);
@@ -1063,6 +1150,17 @@ impl Grid {
         let owner = self.steps[step.from][step.direction as usize];
         owner == 0 || owner == net
     }
+    pub(super) fn path_clips(&self, nodes: &[usize]) -> bool {
+        nodes.windows(2).any(|w| {
+            Step::from_cells(self, w[0], w[1])
+                .is_some_and(|s| self.forbidden_steps.contains(&s))
+        })
+    }
+    pub(super) fn mark_forbidden(&self, mask: &mut super::search::ProbeCosts) {
+        for &step in self.forbidden_steps.iter() {
+            mask.mark(Resource::Step(step));
+        }
+    }
     pub fn at(&self, p: Point) -> usize {
         let x = (((p.0 - self.origin.0) / self.pitch).round() as usize).min(self.nx - 1);
         let y = (((p.1 - self.origin.1) / self.pitch).round() as usize).min(self.ny - 1);
@@ -1075,7 +1173,7 @@ impl Grid {
             self.origin.1 + (i / self.nx) as f64 * self.pitch,
         )
     }
-    fn visit(&self, (x, y): Point, (rx, ry): Point, mut f: impl FnMut(usize, Point)) {
+    pub(super) fn visit(&self, (x, y): Point, (rx, ry): Point, mut f: impl FnMut(usize, Point)) {
         let lo = self.at((x - rx, y - ry));
         let hi = self.at((x + rx, y + ry));
         for row in lo / self.nx..=hi / self.nx {
@@ -1085,6 +1183,40 @@ impl Grid {
             }
         }
     }
+    // A diagonal's bounding box can contain most of the board. On each
+    // row only the part of the centerline within y +/- r can contribute;
+    // expand its projection by r on either side. The visitor still tests
+    // exact Euclidean distance, including the swept step between cells.
+    fn visit_band(
+        &self,
+        (x0, y0): Point,
+        (x1, y1): Point,
+        r: f64,
+        mut visit: impl FnMut(usize, Point),
+    ) {
+        let (dx, dy) = (x1 - x0, y1 - y0);
+        if dx == 0. || dy == 0. {
+            self.visit(
+                ((x0 + x1) / 2., (y0 + y1) / 2.),
+                (dx.abs() / 2. + r, dy.abs() / 2. + r),
+                visit,
+            );
+            return;
+        }
+        let first = self.at((x0, y0.min(y1) - r)) / self.nx;
+        let last = self.at((x1, y0.max(y1) + r)) / self.nx;
+        let project = |y: f64| x0 + dx * ((y - y0) / dy).clamp(0., 1.);
+        for row in first..=last {
+            let y = self.xy(row * self.nx).1;
+            let (a, b) = (project(y - r), project(y + r));
+            let lo = self.at((a.min(b) - r, y));
+            let hi = self.at((a.max(b) + r, y));
+            for i in lo..=hi {
+                visit(i, self.xy(i));
+            }
+        }
+    }
+
     pub fn halo(&self, id: usize, f: impl FnMut(usize)) {
         self.step_halo(id, None, f);
     }

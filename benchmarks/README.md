@@ -53,6 +53,55 @@ python3 benchmarks/check.py --boards "$EXTERNAL" --solver negotiated --timeout 1
 
 Keep these four development cases separate from the other six reserved projects. The second command normalizes legacy modules on staged copies. Compare the same normalization on both sides. A timeout counts as a failure. The ESP32-S3 case tests drill clearance near pads with local copper clearance overrides. Check `ocean.new_errors.hole_clearance` independently of opens and thermal issues. Use a longer timeout to diagnose geometry, not to replace a missed deadline.
 
+### Eight-layer Jetson Orin baseboard
+
+[Antmicro's baseboard](https://github.com/antmicro/jetson-orin-baseboard/tree/34f0e7f5fbca441191e20ed55d93cf8614e12bed) is an [Apache-2.0](https://github.com/antmicro/jetson-orin-baseboard/blob/34f0e7f5fbca441191e20ed55d93cf8614e12bed/LICENSE) design with 681 footprints, 1,345 original vias and 98 detected differential pairs. It includes USB, HDMI, PCIe and CSI interfaces. Keep the `.kicad_dru` file: it sets custom spacing rules that the negotiated router does not fully model.
+
+```sh
+export ORIN=$(mktemp -d)
+while read -r hash url; do
+  name=${url##*/}
+  curl -fsSL "$url" -o "$ORIN/$name" || exit 1
+  (cd "$ORIN" && printf '%s  %s\n' "$hash" "$name" | sha256sum -c -) || exit 1
+done < benchmarks/antmicro.sha256
+python3 -B benchmarks/check.py --boards "$ORIN" --solver negotiated --quality \
+  --rounds 1 --timeout 600 jetson-orin-baseboard
+```
+
+This is a stress test, not a passing regression. With KiCad 10.0.8 the pinned original had zero opens and 25 existing errors. The one-round run at `8dbb0aa6` left 200 KiCad opens and 132 new clearance errors. The command should exit nonzero while these remain. Compare reports by rule as well as by net. The solver's explicit connection count does not include connectivity through refilled pours. One round still includes legalization and rescue. Record longer runs separately.
+
+To check rule interpretation without running the full search, use the same staged input:
+
+```sh
+ORIN="$ORIN" cargo test -p pcbmaxxin-pnr orin_ -- --ignored
+```
+
+Negotiated `ocean` reads the project's `.kicad_dru` for a final spacing pass. It handles positive `clearance` minima in mm between two named classes and the board's uncoupled track-to-track class rules, including `layer inner` and `layer outer`. Names and simple leading or trailing `*` patterns select class members. Pair exclusions use the inspector's name matching plus trailing `+` and `-`, not KiCad's electrical model. Unsupported netclass patterns or legacy class member lists disable this pass. It tries both search directions on affected branches, preserves shared drills, and skips recognized pair members when `--pair-gap` was requested. It keeps existing routes when a replacement would drop a branch. It does not interpret arbitrary expressions, area selectors, rule precedence, optimum widths or impedance constraints. Inspect `[clearance]` in `ocean.log` and the independent KiCad report. The pass is not used by the classic router, `plan` or `preview`.
+
+At `166ad456` the custom pass left 200 opens. The default KiCad report listed eight new clearance errors. KiCad can choose different representatives when tracks have multiple errors. Compare two `check.py --output` directories with a fresh refill and `--all-track-errors` on both exports:
+
+```sh
+python3 -B benchmarks/compare_orin.py "$BEFORE" "$AFTER"
+```
+
+This comparison requires fewer opens, no net with more opens, and no new finding by severity, type, item description and location. It measures progress, not a clean layout. Use `check.py` for the pass/fail result against the original design.
+
+For large conflicts, Ocean compares legalization orders before it tries to rescue missing connections. Workers share the table of fixed obstacles between grid points. Set `RAYON_NUM_THREADS=1` to run the same comparison serially with less memory.
+
+A standalone solve retries missing branches after the spacing pass. On boards with one clearance grid, a free inner layer and a split supply layer, Ocean tries up to four more passes. It avoids crossing split planes, gives failed exits a temporary penalty and can move up to eight blocking nets. It can retry spacing on the edited nets before accepting the exchange. If a displaced branch cannot be restored or an edited net still violates a modeled class rule, the exchange rolls back. Automatic refill trials skip branch rescue.
+
+The rescue budget covers 300 million search expansions, including replacement branches. The extra passes share a separate limit of 512 spacing checks. The spatial index keeps the fixed pads and accepted routes. A trial replaces only the edited nets and restores their prior entries on rejection. The `orin_spacing_rollback_matches_full_scan` test compares each intermediate conflict set with a full scan. These are work limits, not wall-clock deadlines. Inspect `[negotiate]` and `[clearance]` in `ocean.log`.
+
+When detours add connections, Ocean uses up to 16 million remaining expansions to retry complete, unfitted pairs with a trace length difference of at least 10 mm. It releases both legs, tries both orders and keeps unrelated nets fixed. A candidate may use one split layer if its sampled points stay in one pour region. This is a geometric heuristic. Only KiCad refill can establish the final connectivity of the pours. Explicit `--pair-gap` fits skip this cleanup.
+
+To compare pair cleanup against an earlier one-round run, use the same release binary to inspect both exports:
+
+```sh
+python3 -B benchmarks/compare_orin.py --balance-with "$BINARY" "$BEFORE" "$AFTER"
+```
+
+This mode permits equal open counts. It still rejects new findings or extra opens on any net. It also requires fewer vias, no increase in total trace length, lower worst mismatch below 10.5 mm and no loss or worse mismatch on any previously measured pair. Trace length excludes delay through vias. The threshold is a benchmark target, not an electrical tolerance. Check coupling, impedance and return paths separately.
+
 ## Agent routing loop
 
 ```sh

@@ -181,6 +181,32 @@ impl KeepoutZone {
         }
         !matches!(disk_location(&self.contours,x,y,radius),DiskLocation::Outside)
     }
+
+    pub fn matches_layer(&self,layer:&str)->bool {
+        self.layers.is_empty()
+            || self.layers.iter().any(|s| {
+                s == layer || s == "*.Cu" || (s == "F&B.Cu" && matches!(layer, "F.Cu" | "B.Cu"))
+            })
+    }
+
+    /// A swept track or via must stay outside a keepout. Testing only the
+    /// endpoints misses a diagonal step that clips a corner between cells.
+    pub fn intersects_segment(&self,a:(f64,f64),b:(f64,f64),radius:f64)->bool {
+        if self.contours.is_empty() {
+            let r=&self.rect;
+            let inside=|p:(f64,f64)|p.0>=r.x0&&p.0<=r.x1&&p.1>=r.y0&&p.1<=r.y1;
+            if inside(a)||inside(b) {return true;}
+            return [((r.x0,r.y0),(r.x1,r.y0)),((r.x1,r.y0),(r.x1,r.y1)),
+                    ((r.x1,r.y1),(r.x0,r.y1)),((r.x0,r.y1),(r.x0,r.y0))]
+                .into_iter().any(|(c,d)|segment_segment_distance(a,b,c,d)<=radius);
+        }
+        if matches!(disk_location(&self.contours,a.0,a.1,0.),DiskLocation::Inside)
+            || matches!(disk_location(&self.contours,b.0,b.1,0.),DiskLocation::Inside) {
+            return true;
+        }
+        self.contours.iter().any(|ring|ring.iter().zip(ring.iter().cycle().skip(1)).any(
+            |(&c,&d)|segment_segment_distance(a,b,c,d)<=radius))
+    }
 }
 
 /// Copper artwork requires electrical clearance. Mask graphics instead
@@ -1380,6 +1406,27 @@ impl Pour {
     }
 }
 
+fn point_segment_distance(p:(f64,f64),a:(f64,f64),b:(f64,f64))->f64 {
+    let (vx,vy)=(b.0-a.0,b.1-a.1);
+    let l2=vx*vx+vy*vy;
+    let t=if l2>1e-12 {(((p.0-a.0)*vx+(p.1-a.1)*vy)/l2).clamp(0.,1.)} else {0.};
+    (p.0-(a.0+t*vx)).hypot(p.1-(a.1+t*vy))
+}
+
+fn segment_segment_distance(a:(f64,f64),b:(f64,f64),c:(f64,f64),d:(f64,f64))->f64 {
+    let (rx,ry)=(b.0-a.0,b.1-a.1);
+    let (sx,sy)=(d.0-c.0,d.1-c.1);
+    let denom=rx*sy-ry*sx;
+    if denom.abs()>1e-12 {
+        let (qx,qy)=(c.0-a.0,c.1-a.1);
+        let t=(qx*sy-qy*sx)/denom;
+        let u=(qx*ry-qy*rx)/denom;
+        if (0.0..=1.0).contains(&t)&&(0.0..=1.0).contains(&u) {return 0.;}
+    }
+    point_segment_distance(a,c,d).min(point_segment_distance(b,c,d))
+        .min(point_segment_distance(c,a,b)).min(point_segment_distance(d,a,b))
+}
+
 enum DiskLocation { Inside, Outside, Crossing }
 
 fn disk_location(contours:&[Vec<(f64,f64)>], x:f64,y:f64,radius:f64)->DiskLocation {
@@ -1775,4 +1822,48 @@ fn fallback_outline(footprints: &[Footprint]) -> Rect {
         },
     );
     Rect { x0, y0, x1, y1 }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect_zone(x0:f64,y0:f64,x1:f64,y1:f64)->KeepoutZone {
+        KeepoutZone {
+            rect: Rect { x0, y0, x1, y1 },
+            layers: vec!["F.Cu".into()],
+            no_tracks: true,
+            no_vias: true,
+            contours: vec![],
+        }
+    }
+
+    #[test]
+    fn a_swept_segment_must_clear_a_keepout_corner() {
+        // Reproduced from the Orin rejected export: both endpoints clear the
+        // 0.0625 mm track radius, but the sweep passes the corner at 0.04384 mm.
+        let zone=rect_zone(123.5,94.3,125.1,95.2);
+        let a=(125.0903,95.2717);
+        let b=(125.1853,95.1767);
+        let radius=0.0625;
+        assert!(!zone.intersects_disk(a.0,a.1,radius));
+        assert!(!zone.intersects_disk(b.0,b.1,radius));
+        assert!(zone.intersects_segment(a,b,radius));
+        assert!(zone.intersects_segment((123.0,94.5),(126.0,94.5),0.01));
+        assert!(!zone.intersects_segment((120.0,95.0),(121.0,95.0),radius));
+    }
+
+    #[test]
+    fn a_segment_inside_a_keepout_cutout_stays_usable() {
+        let mut zone=rect_zone(50.0,71.0,130.0,120.0);
+        zone.contours=vec![
+            vec![(50.0,71.0),(130.0,71.0),(130.0,120.0),(50.0,120.0)],
+            vec![(51.7,90.9),(51.7,100.1),(51.7,118.3),(77.6,118.3),
+                 (77.6,72.7),(51.7,72.7),(51.7,90.9)],
+        ];
+        assert!(!zone.intersects_segment((60.0,100.0),(70.0,105.0),0.1));
+        assert!(zone.intersects_segment((50.5,100.0),(60.0,100.0),0.1));
+        assert!(zone.intersects_segment((50.2,80.0),(50.3,80.5),0.01));
+    }
 }

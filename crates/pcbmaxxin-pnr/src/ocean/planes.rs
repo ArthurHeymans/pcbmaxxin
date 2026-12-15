@@ -28,6 +28,15 @@ fn refill_copy(copy: &Path, board: &Board) -> Result<Checked, crate::PnrError> {
     Ok(checked)
 }
 
+fn clear_keepouts(board: &Board, s: &TrackSegment) -> bool {
+    let radius = s.width * 0.5 + 0.00001;
+    !board.keepouts.iter().any(|ko| {
+        ko.no_tracks
+            && ko.matches_layer(&s.layer)
+            && ko.intersects_segment((s.x0, s.y0), (s.x1, s.y1), radius)
+    })
+}
+
 struct Scratch(PathBuf);
 impl Drop for Scratch {
     fn drop(&mut self) {
@@ -191,7 +200,7 @@ pub(super) fn reconnect_islands(
                                 y1: q,
                                 ..s.clone()
                             };
-                            if !guard.clashes(&wire, &[]) {
+                            if clear_keepouts(board, &wire) && !guard.clashes(&wire, &[]) {
                                 best = Some(wire);
                                 distance = len;
                             }
@@ -354,7 +363,7 @@ fn stitch_isolated_thermal(
                     layer: other.to_owned(),
                     net_id: pad.net_id,
                 };
-                if circuit.clashes(&track, &[]) {
+                if !clear_keepouts(board, &track) || circuit.clashes(&track, &[]) {
                     break;
                 }
                 let via = super::Via {
@@ -605,7 +614,7 @@ fn restore_spokes(
                         net_id: pad.net_id,
                         layer: thermal.layer.clone(),
                     };
-                    if circuit.clashes(&arm, &[]) {
+                    if !clear_keepouts(board, &arm) || circuit.clashes(&arm, &[]) {
                         break;
                     }
                     if islands.iter().any(|(_, p)| p.contains_disk(u, v, 0.)) {

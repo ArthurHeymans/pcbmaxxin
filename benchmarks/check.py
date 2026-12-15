@@ -18,7 +18,7 @@ def pins(filename):
 
 
 DEMOS = pins('demos.sha256')
-PINS = pins('inputs.sha256') | DEMOS | pins('olimex.sha256')
+PINS = pins('inputs.sha256') | DEMOS | pins('olimex.sha256') | pins('antmicro.sha256')
 
 
 def stage(name, src, dest):

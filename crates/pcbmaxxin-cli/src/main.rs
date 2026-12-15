@@ -910,7 +910,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 Solver::Negotiated => true,
             };
             let summary: OceanSummary = if negotiated {
-                use pcbmaxxin_pnr::ocean::negotiated::{PlaneFeedback, Rules, route_with_feedback};
+                use pcbmaxxin_pnr::ocean::negotiated::{PlaneFeedback, Rules, route_project};
                 let mut feedback = PlaneFeedback::default();
                 for report in &plane_feedback {
                     feedback.add_report(&std::fs::read_to_string(report)?)?;
@@ -939,7 +939,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         &mut board, &rules, rounds, &board_path, &knobs,
                     )?
                 } else {
-                    match route_with_feedback(&mut board, &rules, rounds, &feedback) {
+                    match route_project(&mut board, &rules, rounds, &feedback, &board_path)? {
                         Some(summary) => summary,
                         None if solver == Solver::Auto && escape_shift_mm.is_none() && plane_feedback.is_empty() && pair_gap.is_none() => {
                             eprintln!("[ocean] no negotiated solution available, using classic");

@@ -2,6 +2,7 @@
 //! of lattice resources they reserve. A round revisits only competing nets.
 //! Temporary overlap is allowed during search, never during legalization.
 pub mod checkpoint;
+mod custom;
 mod escape;
 mod grid;
 pub(super) mod islands;
@@ -16,7 +17,7 @@ use pcbmaxxin_core::{
     metrics::{PairMetrics, differential_pairs},
 };
 use search::{Mode, ProbeCosts, ProbePolicy, Search};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::time::Instant;
 
 type Point = (f64, f64);
@@ -133,8 +134,124 @@ impl ClearanceClasses {
     }
 }
 
+// Retry increasingly direct escapes through the remaining signal layers.
+// Weights are in tenths. Via costs are equivalent wire lengths in mm.
+// These are search prices, never changes to copper dimensions or spacing.
+#[derive(Debug)]
+struct Detour {
+    target_weight: u32,
+    neighbor_weight: u32,
+    via_mm: f64,
+    via_pressure: u32,
+    prices: &'static [u32],
+    max_blockers: usize,
+    expansions: [usize; 2],
+    budget: usize,
+    layers: Channels,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Channels {
+    AvoidSplitPlanes,
+    AvoidLargePlanes,
+}
+
+// A small local pour does not turn an otherwise usable signal layer into
+// a plane. Sample the outline at coarse pitch only to choose search lanes;
+// the ordinary grid still decides whether each step and drill is legal.
+fn detour_channels(grid: &Grid, board: &Board) -> Option<(u32, u32)> {
+    if grid.views().count() != 1 {
+        return None;
+    }
+    let mut free = false;
+    let mut split = 0;
+    let mut large = 0;
+    for (i, layer) in grid.layers.iter().enumerate() {
+        if matches!(layer.as_str(), "F.Cu" | "B.Cu") {
+            continue;
+        }
+        let mut owners = board
+            .zone_layers_by_net
+            .values()
+            .filter(|ls| ls.contains(layer));
+        if owners.next().is_none() {
+            free = true;
+        } else if owners.next().is_some() {
+            split |= 1 << i;
+        } else {
+            let pitch = board.outline.width().max(board.outline.height()) / 64.;
+            let width = (board.outline.width() / pitch).ceil() as usize;
+            let height = (board.outline.height() / pitch).ceil() as usize;
+            let origin = (board.outline.x0 + pitch / 2., board.outline.y0 + pitch / 2.);
+            let mut cells = vec![false; width * height];
+            for pour in board.pours.values().flatten().filter(|p| p.layer == *layer) {
+                pour.rasterize(origin, pitch, width, &mut cells);
+            }
+            if cells.iter().filter(|&&b| b).count() * 2 >= cells.len() {
+                large |= 1 << i;
+            }
+        }
+    }
+    (free && split != 0).then_some((split, split | large))
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SearchCosts {
+    weight: u32,
+    via_pressure: u32,
+    blocked_layers: u32,
+}
+
+const DETOURS: &[Detour] = &[
+    Detour {
+        target_weight: 18,
+        neighbor_weight: 15,
+        via_mm: 1.235,
+        via_pressure: 3,
+        prices: &[35, 100, 170],
+        max_blockers: 4,
+        expansions: [100_000, 80_000],
+        budget: 80_000_000,
+        layers: Channels::AvoidSplitPlanes,
+    },
+    Detour {
+        target_weight: 30,
+        neighbor_weight: 24,
+        via_mm: 2.0,
+        via_pressure: 10,
+        prices: &[110, 250, 450],
+        max_blockers: 4,
+        expansions: [85_000, 60_000],
+        budget: 48_000_000,
+        layers: Channels::AvoidSplitPlanes,
+    },
+    Detour {
+        target_weight: 40,
+        neighbor_weight: 25,
+        via_mm: 0.71,
+        via_pressure: 2,
+        prices: &[35, 80, 170, 290, 450],
+        max_blockers: 6,
+        expansions: [65_000, 70_000],
+        budget: 60_000_000,
+        layers: Channels::AvoidSplitPlanes,
+    },
+    Detour {
+        target_weight: 50,
+        neighbor_weight: 30,
+        via_mm: 0.475,
+        via_pressure: 1,
+        prices: &[20, 50, 100, 200, 400, 700],
+        max_blockers: 8,
+        expansions: [50_000, 55_000],
+        budget: 44_000_000,
+        layers: Channels::AvoidLargePlanes,
+    },
+];
+
 #[derive(Clone, Copy, Debug)]
 pub struct Rules {
+    search: SearchCosts,
     classes: Option<ClearanceClasses>,
     pad_floor: f64,
     lead_phase: [Option<f64>; 2],
@@ -409,6 +526,11 @@ impl Rules {
             }),
             drill_spacing: min("min_hole_to_hole", 0.25),
             pitch,
+            search: SearchCosts {
+                weight: 12,
+                via_pressure: 10,
+                blocked_layers: 0,
+            },
             via_steps: (20. / pitch).round() as u32,
             expansions: 400_000,
         })
@@ -786,6 +908,44 @@ impl NetRoute {
     fn used(&self) -> impl Iterator<Item = usize> + '_ {
         self.paths.iter().flat_map(Path::used)
     }
+    // A branch may cross layers on a barrel drilled by another branch.
+    // Move its dependents too, including any barrels they own in turn.
+    fn partition(&self, grid: &Grid, affected: impl Fn(&Path) -> bool) -> (Vec<usize>, Vec<Path>) {
+        let mut replace: BTreeSet<_> = self
+            .paths
+            .iter()
+            .filter(|p| affected(p))
+            .map(|p| p.task)
+            .collect();
+        loop {
+            let holes: HashSet<_> = self
+                .paths
+                .iter()
+                .filter(|p| replace.contains(&p.task))
+                .flat_map(|p| p.drills.iter().map(|d| d - grid.holes))
+                .collect();
+            let count = replace.len();
+            if holes.is_empty() {
+                break;
+            }
+            for path in &self.paths {
+                if path.nodes.iter().any(|i| holes.contains(&(i % grid.area))) {
+                    replace.insert(path.task);
+                }
+            }
+            if count == replace.len() {
+                break;
+            }
+        }
+        let kept = self
+            .paths
+            .iter()
+            .filter(|p| !replace.contains(&p.task))
+            .cloned()
+            .collect();
+        (replace.into_iter().collect(), kept)
+    }
+
     fn occupy(&self, grid: &mut Grid, add: bool) {
         for (cells, halo) in grid.banks_mut().zip(&self.halos) {
             for &id in halo {
@@ -1073,13 +1233,25 @@ impl<'a> Solver<'a> {
     }
 
     fn propose(&mut self, net: &Net, mode: Mode, reverse: bool) -> NetRoute {
+        let paths = self.route_tasks(net, &net.routable, mode, reverse, self.rules);
+        self.stamp_paths(net.id, paths)
+    }
+
+    fn route_tasks(
+        &mut self,
+        net: &Net,
+        tasks: &[usize],
+        mode: Mode,
+        reverse: bool,
+        rules: &Rules,
+    ) -> Vec<Path> {
         let grid = self.grid.for_net(net.id);
         let mut paths = Vec::new();
-        for &index in &net.routable {
+        for &index in tasks {
             let mut task = net.tasks[index];
             let mut attempt = |job: &Job| {
                 self.search
-                    .route(grid, self.board, self.rules, job, mode, reverse)
+                    .route(grid, self.board, rules, job, mode, reverse)
             };
             let path = attempt(&task).or_else(|| {
                 task.crossover.take()?;
@@ -1096,7 +1268,33 @@ impl<'a> Solver<'a> {
         for p in &paths {
             self.search.reserve(&self.grid, p, false);
         }
-        self.stamp_paths(net.id, paths)
+        paths
+    }
+
+    // The old route is off the grid. Retain the drill reservations of
+    // every untouched branch until the complete replacement is known.
+    fn replace_branches(
+        &mut self,
+        net: &Net,
+        tasks: &[usize],
+        kept: &[Path],
+        mode: Mode,
+        reverse: bool,
+        rules: &Rules,
+    ) -> Option<NetRoute> {
+        for p in kept {
+            self.search.reserve(&self.grid, p, true);
+        }
+        let mut paths = self.route_tasks(net, tasks, mode, reverse, rules);
+        for p in kept {
+            self.search.reserve(&self.grid, p, false);
+        }
+        if paths.len() != tasks.len() {
+            return None;
+        }
+        paths.extend_from_slice(kept);
+        paths.sort_by_key(|p| p.task);
+        Some(self.stamp_paths(net.id, paths))
     }
 
     fn stamp_paths(&mut self, net: u32, paths: Vec<Path>) -> NetRoute {
@@ -1136,6 +1334,84 @@ impl<'a> Solver<'a> {
         halo
     }
 
+    // Exact keepout and board-edge clipping is checked on the finalized
+    // paths. Avoid changing the base search lattice for unrelated congestion.
+    fn repair_forbidden_steps(&mut self, nets: &mut [Net], custom: Option<&custom::Spacing>) {
+        let mut routes = custom.map(|c| c.emit_routes(&self.grid, self.rules, nets));
+        for (idx, net) in nets.iter_mut().enumerate() {
+            loop {
+                let id = net.id;
+                if !net.route.paths.iter().any(|p| {
+                    self.grid.for_net(id).path_clips(&p.nodes)
+                }) {
+                    break;
+                }
+                let mut mask = ProbeCosts::new(self.grid.for_net(id));
+                if let (Some(spacing), Some(emitted)) = (custom, routes.as_ref()) {
+                    spacing.mask_for_routes(
+                        self.grid.for_net(id),
+                        self.rules,
+                        self.board,
+                        emitted,
+                        id,
+                        &mut mask,
+                    );
+                }
+                self.grid.for_net(id).mark_forbidden(&mut mask);
+                let (replace, kept) = {
+                    let grid = self.grid.for_net(id);
+                    net.route
+                        .partition(grid, |p| p.resources(grid).any(|r| mask.contains(r)))
+                };
+                if replace.is_empty() {
+                    break;
+                }
+                let replace_tasks: std::collections::BTreeSet<usize> =
+                    replace.iter().copied().collect();
+                net.route.occupy(&mut self.grid, false);
+                let mut accepted = false;
+                for reverse in [false, true] {
+                    let Some(trial) = self.replace_branches(
+                        net,
+                        &replace,
+                        &kept,
+                        Mode::Restricted(&mask),
+                        reverse,
+                        self.rules,
+                    ) else {
+                        continue;
+                    };
+                    net.route = trial;
+                    accepted = true;
+                    break;
+                }
+                if !accepted {
+                    let paths: Vec<Path> = net
+                        .route
+                        .paths
+                        .iter()
+                        .filter(|p| !replace_tasks.contains(&p.task))
+                        .cloned()
+                        .collect();
+                    eprintln!(
+                        "[keepout] dropped {} branches of {}",
+                        replace_tasks.len(),
+                        self.board
+                            .net_name_by_id
+                            .get(&id)
+                            .map(String::as_str)
+                            .unwrap_or("?")
+                    );
+                    net.route = self.stamp_paths(id, paths);
+                }
+                net.route.occupy(&mut self.grid, true);
+                if let (Some(spacing), Some(emitted)) = (custom, routes.as_mut()) {
+                    emitted[idx] = spacing.emit_one(&self.grid, self.rules, net);
+                }
+            }
+        }
+    }
+
     fn straighten(&mut self, nets: &mut [Net]) {
         for net in nets {
             // A branch or a plane drop can have other copper attached
@@ -1155,15 +1431,19 @@ impl<'a> Solver<'a> {
     }
 
     fn pair_score(&self, pair: [&Net; 2]) -> PairScore {
+        self.score_paths(pair.map(|net| (net.id, net.route.paths.as_slice())))
+    }
+
+    fn score_paths(&self, pair: [(u32, &[Path]); 2]) -> PairScore {
         // Score emitted copper, not grid samples: two branches may share
         // part of a line or an existing via.
         let mut tracks = Vec::new();
         let mut vias = Vec::new();
-        for net in pair {
-            let mut edges = Edges::new(&net.route.paths);
-            for path in &net.route.paths {
+        for (id, paths) in pair {
+            let mut edges = Edges::new(paths);
+            for path in paths {
                 path.emit(
-                    net.id,
+                    id,
                     &self.grid,
                     self.rules,
                     &mut tracks,
@@ -1174,7 +1454,7 @@ impl<'a> Solver<'a> {
         }
         PairScore::new(PairMetrics::measure(
             self.board,
-            pair.map(|n| n.id),
+            pair.map(|(id, _)| id),
             &tracks,
             &vias,
         ))
@@ -1665,8 +1945,7 @@ impl<'a> Solver<'a> {
         let mut orders = vec![forward];
         if competing > 1 {
             // Greedy legalization depends on which competing net moves first.
-            // Try contested-first and reversed orders, running rescue on each
-            // before comparing, and stop at the first complete legal candidate.
+            // Try contested-first and reversed orders as well as input order.
             let mut contested: Vec<_> = (0..nets.len()).collect();
             contested.sort_by_cached_key(|&i| {
                 let net = &nets[i];
@@ -1680,8 +1959,20 @@ impl<'a> Solver<'a> {
                 }
             }
         }
-        let connected =
-            |routes: &[NetRoute]| routes.iter().map(|r| r.paths.len()).sum::<usize>();
+        // With hundreds of contenders, rescue dominates the cost of each
+        // order. Rank the independent legal topologies first, then spend
+        // the rescue budget once. Keep bounded previews on their own grid.
+        const LARGE_CONTEST: usize = 128;
+        let defer_rescue = competing >= LARGE_CONTEST && self.search.deadline.is_none();
+        let cells = self.grid.views().map(|g| g.cells.len()).sum::<usize>();
+        // Match the multibank grid limit. Workers share swept steps but
+        // keep private demand, history and search buffers.
+        if defer_rescue && cells <= 16_000_000 && rayon::current_num_threads() > 1 {
+            self.select_parallel(nets, &orders);
+            self.rescue(nets);
+            return;
+        }
+        let connected = |routes: &[NetRoute]| routes.iter().map(|r| r.paths.len()).sum::<usize>();
         let mut best: Option<(usize, Vec<NetRoute>)> = None;
         for (pass, order) in orders.iter().enumerate() {
             if self
@@ -1695,7 +1986,9 @@ impl<'a> Solver<'a> {
                 self.restore(nets, saved);
             }
             self.legalize(nets, order);
-            self.rescue(nets);
+            if !defer_rescue {
+                self.rescue(nets);
+            }
             if complete(nets, &self.grid) {
                 return;
             }
@@ -1707,70 +2000,529 @@ impl<'a> Solver<'a> {
         }
         if let Some((_, routes)) = best {
             self.restore(nets, &routes);
+            if defer_rescue {
+                self.rescue(nets);
+            }
         } else {
             self.restore(nets, saved);
         }
     }
 
-    // Legalization can strand a pin behind a single movable wire. Try an
-    // entire replacement path, then reroute every net it displaced. Keep
-    // the exchange only if all affected nets are complete and conflict free.
+    // Workers own the grid they modify. Break ties in the same order as
+    // serial legalization, independent of which worker finishes first.
+    fn select_parallel(&mut self, nets: &mut [Net], orders: &[Vec<usize>]) {
+        use rayon::prelude::*;
+        let (_, _, routes) = orders
+            .par_iter()
+            .enumerate()
+            .map(|(index, order)| {
+                let mut worker = Solver {
+                    grid: self.grid.clone(),
+                    search: self.search.fork(&self.grid),
+                    stamp: vec![false; self.grid.cells.len()],
+                    board: self.board,
+                    rules: self.rules,
+                };
+                let mut trial = nets.to_vec();
+                worker.legalize(&mut trial, order);
+                let count = trial.iter().map(|n| n.route.paths.len()).sum::<usize>();
+                let routes = trial.into_iter().map(|n| n.route).collect::<Vec<_>>();
+                (std::cmp::Reverse(count), index, routes)
+            })
+            .min_by_key(|(count, index, _)| (*count, *index))
+            .unwrap();
+        self.restore(nets, &routes);
+    }
+
     fn rescue(&mut self, nets: &mut [Net]) {
         for idx in 0..nets.len() {
-            if nets[idx].route.paths.len() == nets[idx].routable.len() {
+            if nets[idx].route.paths.len() < nets[idx].routable.len() {
+                self.exchange(nets, idx, Exchange::Whole);
+            }
+        }
+    }
+
+    fn rescue_branches(
+        &mut self,
+        nets: &mut [Net],
+        spacing: &custom::Spacing,
+        mut checks: custom::Checks,
+    ) {
+        let fitted: HashSet<_> = if self.rules.pair_gap.is_some() {
+            differential_pairs(self.board)
+                .into_iter()
+                .flat_map(|(a, b)| [a, b])
+                .collect()
+        } else {
+            HashSet::new()
+        };
+        // Bound the entire tail, not just individual attempts. An expansion
+        // budget keeps the selected copper independent of machine load.
+        let previous = self.search.remaining;
+        let budget = previous.min(300_000_000);
+        self.search.remaining = budget;
+        self.retry_missing(nets, spacing, &fitted, None, &mut checks);
+        if let Some((split, planes)) = detour_channels(&self.grid, self.board) {
+            let connected = |nets: &[Net]| nets.iter().map(|n| n.route.paths.len()).sum::<usize>();
+            let before = connected(nets);
+            for pass in DETOURS {
+                let blocked = match pass.layers {
+                    Channels::AvoidSplitPlanes => split,
+                    Channels::AvoidLargePlanes => planes,
+                };
+                self.retry_missing(nets, spacing, &fitted, Some((pass, blocked)), &mut checks);
+            }
+            if self.rules.pair_gap.is_none() && connected(nets) > before {
+                let available = self.search.remaining;
+                let allowance = available.min(16_000_000);
+                self.search.remaining = allowance;
+                self.balance_detours(nets, spacing, &mut checks, split);
+                self.search.remaining += available - allowance;
+            }
+        }
+        checks.report();
+        self.search.remaining = previous - (budget - self.search.remaining);
+    }
+
+    // A long recovery path may lock its mate into an equally poor exit.
+    // Free both legs but freeze every unrelated route. Keep explicit gap
+    // fits out of this pass and share the remaining rescue budget.
+    fn balance_detours(
+        &mut self,
+        nets: &mut [Net],
+        spacing: &custom::Spacing,
+        checks: &mut custom::Checks,
+        split: u32,
+    ) {
+        let find = |id| {
+            nets.iter().position(|n| {
+                n.id == id
+                    && n.route.paths.len() == n.tasks.len()
+                    && n.tasks.len() <= 8
+                    && n.tasks.iter().all(|job| matches!(job.goal, Goal::Pin(_)))
+            })
+        };
+        let pairs: Vec<_> = differential_pairs(self.board)
+            .into_iter()
+            .filter_map(|(a, b)| Some((find(a)?, find(b)?)))
+            .collect();
+        // Gross outliers only. This is a geometric cleanup threshold,
+        // not an electrical delay tolerance or a replacement for pair fits.
+        const MIN_MISMATCH_MM: f64 = 10.;
+        for (a, b) in pairs {
+            if self.search.remaining == 0
+                || self.search.deadline.is_some_and(|d| Instant::now() >= d)
+            {
+                break;
+            }
+            let mut score = self.pair_score([&nets[a], &nets[b]]);
+            if score.mismatch < MIN_MISMATCH_MM {
                 continue;
             }
-            for reverse in [false, true] {
-                nets[idx].route.occupy(&mut self.grid, false);
-                let trial = self.propose(&nets[idx], Mode::Rescue(150), reverse);
-                if trial.paths.len() < nets[idx].routable.len() {
-                    nets[idx].route.occupy(&mut self.grid, true);
-                    continue;
+            let initial = score;
+            for [first, second] in [[a, b], [b, a]] {
+                for i in [first, second] {
+                    nets[i].route.occupy(&mut self.grid, false);
                 }
-                trial.occupy(&mut self.grid, true);
-                let mut undo = vec![(idx, std::mem::replace(&mut nets[idx].route, trial))];
-                let blockers: Vec<_> = nets
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, n)| {
-                        (i != idx && n.conflicts(&self.grid).next().is_some()).then_some(i)
-                    })
-                    .collect();
-                let mut ok = blockers.len() <= 4;
-                if ok {
-                    for i in blockers {
-                        let net = &mut nets[i];
-                        net.route.occupy(&mut self.grid, false);
-                        let replacement = self.propose(net, Mode::Legal, reverse);
-                        replacement.occupy(&mut self.grid, true);
-                        undo.push((i, std::mem::replace(&mut net.route, replacement)));
-                        if net.route.paths.len() != net.routable.len() {
-                            ok = false;
-                            break;
+                let candidate = self.pair_candidate([&nets[first], &nets[second]], score, split);
+                let mut prior = None;
+                if let Some(([lead, trail], next)) = candidate
+                    && self.same_plane_region([&lead, &trail], split)
+                {
+                    let old_first = std::mem::replace(&mut nets[first].route, lead);
+                    let old_second = std::mem::replace(&mut nets[second].route, trail);
+                    prior = Some(([old_first, old_second], next));
+                }
+                for i in [first, second] {
+                    nets[i].route.occupy(&mut self.grid, true);
+                }
+                if let Some((old, next)) = prior {
+                    if [first, second]
+                        .iter()
+                        .all(|&i| nets[i].conflicts(&self.grid).next().is_none())
+                        && spacing.check_exchange(
+                            self,
+                            nets,
+                            [first, second].into_iter(),
+                            None,
+                            checks,
+                        )
+                    {
+                        score = next;
+                    } else {
+                        for (i, route) in [first, second].into_iter().zip(old) {
+                            nets[i].route.occupy(&mut self.grid, false);
+                            route.occupy(&mut self.grid, true);
+                            nets[i].route = route;
                         }
                     }
                 }
-                if ok
-                    && undo.iter().all(|&(i, _)| {
-                        nets[i]
-                            .route
-                            .used()
-                            .all(|id| self.grid.for_net(nets[i].id).cells[id].demand == 1)
+            }
+            if score.mismatch + 0.001 < initial.mismatch {
+                eprintln!(
+                    "[pair] {} mismatch {:.3} -> {:.3} mm",
+                    self.board.net_name_by_id[&nets[a].id], initial.mismatch, score.mismatch
+                );
+            }
+        }
+    }
+
+    // A layer with multiple pours can still have a continuous region
+    // along the pair. Reject samples at a split, in an overlap or outside
+    // the zone. Only KiCad refill can determine final plane connectivity.
+    fn same_plane_region(&self, pair: [&NetRoute; 2], split: u32) -> bool {
+        let mut owner = None;
+        for id in pair
+            .into_iter()
+            .flat_map(|route| &route.paths)
+            .flat_map(|path| &path.nodes)
+        {
+            let layer = id / self.grid.area;
+            if split & (1 << layer) == 0 {
+                continue;
+            }
+            let (x, y) = self.grid.xy(*id);
+            let mut owners = self.board.pours.iter().filter_map(|(&net, pours)| {
+                pours
+                    .iter()
+                    .any(|p| {
+                        p.layer == self.grid.layers[layer]
+                            && p.contains_disk(x, y, self.rules.width / 2.)
                     })
-                {
-                    eprintln!(
-                        "[negotiate] rescued {} with {} reroutes",
-                        self.board.net_name_by_id[&nets[idx].id],
-                        undo.len() - 1
-                    );
-                    break;
-                }
-                for (i, old) in undo {
-                    nets[i].route.occupy(&mut self.grid, false);
-                    old.occupy(&mut self.grid, true);
-                    nets[i].route = old;
+                    .then_some(net)
+            });
+            let Some(net) = owners.next() else {
+                return false;
+            };
+            if owners.next().is_some() || *owner.get_or_insert(net) != net {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn pair_leg(&mut self, net: &Net, reverse: bool, rules: &Rules) -> Option<Vec<Path>> {
+        let mut paths = self.route_tasks(net, &net.routable, Mode::Legal, reverse, rules);
+        if paths.len() != net.tasks.len() {
+            return None;
+        }
+        if let [path] = paths.as_mut_slice() {
+            path.straighten(self.grid.for_net(net.id), net.id);
+        }
+        Some(paths)
+    }
+
+    fn pair_candidate(
+        &mut self,
+        [first, second]: [&Net; 2],
+        old: PairScore,
+        split: u32,
+    ) -> Option<([NetRoute; 2], PairScore)> {
+        // Start on signal channels. Permit one more inner layer at a time
+        // rather than sending both legs across every split supply layer.
+        let channels = std::iter::once(split).chain(
+            (0..self.grid.layers.len())
+                .map(|i| 1 << i)
+                .filter(|bit| split & bit != 0)
+                .map(|bit| split ^ bit),
+        );
+        let mut best: Option<([NetRoute; 2], PairScore)> = None;
+        let mut rules = *self.rules;
+        rules.expansions = rules.expansions.min(75_000);
+        for blocked in channels {
+            rules.search.blocked_layers = blocked;
+            for weight in [12, 20, 30] {
+                rules.search.weight = weight;
+                for reverse in [false, true] {
+                    if self.search.remaining == 0
+                        || self.search.deadline.is_some_and(|d| Instant::now() >= d)
+                    {
+                        return best;
+                    }
+                    let Some(paths) = self.pair_leg(first, reverse, &rules) else {
+                        continue;
+                    };
+                    let lead = self.stamp_paths(first.id, paths);
+                    lead.occupy(&mut self.grid, true);
+                    for dir in [reverse, !reverse] {
+                        let Some(paths) = self.pair_leg(second, dir, &rules) else {
+                            continue;
+                        };
+                        let next = self.score_paths([(first.id, &lead.paths), (second.id, &paths)]);
+                        if next.improves(old)
+                            && next.length <= old.length + 1e-6
+                            && best
+                                .as_ref()
+                                .is_none_or(|(_, prior)| next.mismatch < prior.mismatch)
+                        {
+                            best = Some(([lead.clone(), self.stamp_paths(second.id, paths)], next));
+                        }
+                    }
+                    lead.occupy(&mut self.grid, false);
                 }
             }
+        }
+        best
+    }
+
+    fn retry_missing(
+        &mut self,
+        nets: &mut [Net],
+        spacing: &custom::Spacing,
+        fitted: &HashSet<u32>,
+        detour: Option<(&Detour, u32)>,
+        checks: &mut custom::Checks,
+    ) {
+        let previous = self.search.remaining;
+        let budget = previous.min(detour.map_or(128_000_000, |(pass, _)| pass.budget));
+        self.search.remaining = budget;
+        let before: usize = nets.iter().map(|n| n.route.paths.len()).sum();
+        'nets: for idx in 0..nets.len() {
+            let net = &nets[idx];
+            if fitted.contains(&net.id) || net.route.paths.len() == net.routable.len() {
+                continue;
+            }
+            let missing: Vec<_> = net
+                .routable
+                .iter()
+                .copied()
+                .filter(|&task| !net.route.paths.iter().any(|p| p.task == task))
+                .collect();
+            for task in missing {
+                if self.search.remaining == 0
+                    || !checks.available()
+                    || self.search.deadline.is_some_and(|d| Instant::now() >= d)
+                {
+                    break 'nets;
+                }
+                self.exchange(
+                    nets,
+                    idx,
+                    Exchange::Branch {
+                        task,
+                        spacing,
+                        fitted,
+                        detour,
+                        checks,
+                    },
+                );
+            }
+        }
+        let spent = budget - self.search.remaining;
+        self.search.remaining = previous - spent;
+        if spent != 0 {
+            let after: usize = nets.iter().map(|n| n.route.paths.len()).sum();
+            eprintln!(
+                "[negotiate] added {} branches in {spent} expansions",
+                after - before
+            );
+        }
+    }
+
+    // A speculative path can displace several neighbors. Both demand
+    // and routes must roll back together if any replacement fails.
+    fn exchange(&mut self, nets: &mut [Net], idx: usize, mut policy: Exchange<'_>) {
+        let mut rules = *self.rules;
+        let mut blocker = rules;
+        let mut max_blockers = 4;
+        let prices: &[u32] = match policy {
+            Exchange::Whole => &[150],
+            Exchange::Branch { detour: None, .. } => {
+                rules.expansions = rules.expansions.div_ceil(4);
+                &[60, 150]
+            }
+            Exchange::Branch {
+                detour: Some((pass, blocked_layers)),
+                ..
+            } => {
+                rules.search = SearchCosts {
+                    weight: pass.target_weight,
+                    via_pressure: pass.via_pressure,
+                    blocked_layers,
+                };
+                rules.via_steps = (10. * pass.via_mm / rules.pitch).round().max(1.) as u32;
+                rules.expansions = pass.expansions[0];
+                blocker = rules;
+                blocker.search.weight = pass.neighbor_weight;
+                blocker.expansions = pass.expansions[1];
+                max_blockers = pass.max_blockers;
+                pass.prices
+            }
+        };
+        let late = matches!(
+            policy,
+            Exchange::Branch {
+                detour: Some(_),
+                ..
+            }
+        );
+        let mut history = Vec::new();
+        for (price, reverse) in prices
+            .iter()
+            .flat_map(|&price| [(price, false), (price, true)])
+        {
+            if self.search.remaining == 0
+                || self.search.deadline.is_some_and(|d| Instant::now() >= d)
+            {
+                break;
+            }
+            let target = &nets[idx];
+            target.route.occupy(&mut self.grid, false);
+            let (tasks, kept): (&[_], &[_]) = match &policy {
+                Exchange::Whole => (&target.routable, &[]),
+                Exchange::Branch { task, .. } => (std::slice::from_ref(task), &target.route.paths),
+            };
+            let Some(trial) =
+                self.replace_branches(target, tasks, kept, Mode::Rescue(price), reverse, &rules)
+            else {
+                target.route.occupy(&mut self.grid, true);
+                continue;
+            };
+            trial.occupy(&mut self.grid, true);
+            let mut undo = vec![(idx, std::mem::replace(&mut nets[idx].route, trial))];
+            let blockers: Vec<_> = nets
+                .iter()
+                .enumerate()
+                .filter_map(|(i, n)| {
+                    (i != idx && n.conflicts(&self.grid).next().is_some()).then_some(i)
+                })
+                .collect();
+            let mut failed = None;
+            let mut ok = blockers.len() <= max_blockers
+                && match policy {
+                    Exchange::Whole => true,
+                    Exchange::Branch { fitted, .. } => {
+                        blockers.iter().all(|&i| !fitted.contains(&nets[i].id))
+                    }
+                };
+            if ok {
+                for i in blockers {
+                    let net = &mut nets[i];
+                    net.route.occupy(&mut self.grid, false);
+                    let (tasks, kept) = match policy {
+                        Exchange::Whole => (net.routable.clone(), vec![]),
+                        Exchange::Branch { .. } => {
+                            let grid = self.grid.for_net(net.id);
+                            net.route
+                                .partition(grid, |p| p.used().any(|id| grid.cells[id].demand != 0))
+                        }
+                    };
+                    let start = self.search.remaining;
+                    let mut replacement =
+                        self.replace_branches(net, &tasks, &kept, Mode::Legal, reverse, &blocker);
+                    // A long approach can exhaust its budget before it
+                    // reaches a narrow exit. Search out of that exit first.
+                    if replacement.is_none()
+                        && late
+                        && start - self.search.remaining >= blocker.expansions
+                    {
+                        replacement = self.replace_branches(
+                            net,
+                            &tasks,
+                            &kept,
+                            Mode::Legal,
+                            !reverse,
+                            &blocker,
+                        );
+                    }
+                    let Some(replacement) = replacement else {
+                        failed = Some(i);
+                        net.route.occupy(&mut self.grid, true);
+                        ok = false;
+                        break;
+                    };
+                    replacement.occupy(&mut self.grid, true);
+                    undo.push((i, std::mem::replace(&mut net.route, replacement)));
+                }
+            }
+            if ok
+                && undo.iter().all(|&(i, _)| {
+                    nets[i]
+                        .route
+                        .used()
+                        .all(|id| self.grid.for_net(nets[i].id).cells[id].demand == 1)
+                })
+                && match &mut policy {
+                    Exchange::Whole => true,
+                    Exchange::Branch {
+                        spacing, checks, ..
+                    } => {
+                        let repair = late.then_some(custom::Retry {
+                            rules: Rules {
+                                expansions: 80_000,
+                                ..rules
+                            },
+                            reverse,
+                        });
+                        spacing.check_exchange(
+                            self,
+                            nets,
+                            undo.iter().map(|&(i, _)| i),
+                            repair,
+                            checks,
+                        )
+                    }
+                }
+            {
+                eprintln!(
+                    "[negotiate] rescued {} with {} reroutes",
+                    self.board.net_name_by_id[&nets[idx].id],
+                    undo.len() - 1
+                );
+                break;
+            }
+            // Do not repeatedly choose the same blocked pin exit. Charge
+            // only the speculative branch where it met the failed blocker.
+            if let Exchange::Branch {
+                task,
+                detour: Some(_),
+                ..
+            } = policy
+            {
+                self.charge_exit(
+                    &nets[idx].route,
+                    task,
+                    failed.map(|i| &nets[i].route),
+                    &mut history,
+                );
+            }
+            for (i, old) in undo {
+                nets[i].route.occupy(&mut self.grid, false);
+                old.occupy(&mut self.grid, true);
+                nets[i].route = old;
+            }
+        }
+        for (id, prior) in history.into_iter().rev() {
+            self.grid.cells[id].history = prior;
+        }
+    }
+
+    fn charge_exit(
+        &mut self,
+        route: &NetRoute,
+        task: usize,
+        failed: Option<&NetRoute>,
+        history: &mut Vec<(usize, u16)>,
+    ) {
+        debug_assert_eq!(self.grid.views().count(), 1);
+        let halo = failed.map(|n| n.halos[0].as_slice()).unwrap_or_default();
+        for &id in halo {
+            self.stamp[id as usize] = true;
+        }
+        for id in route
+            .paths
+            .iter()
+            .filter(|p| p.task == task)
+            .flat_map(Path::used)
+        {
+            let cell = &mut self.grid.cells[id];
+            if cell.demand > 1 && (failed.is_none() || self.stamp[id]) {
+                history.push((id, cell.history));
+                cell.history = cell.history.saturating_add(300);
+            }
+        }
+        for &id in halo {
+            self.stamp[id as usize] = false;
         }
     }
 
@@ -1809,6 +2561,17 @@ impl<'a> Solver<'a> {
 }
 
 const RESTART: usize = 160;
+
+enum Exchange<'a> {
+    Whole,
+    Branch {
+        task: usize,
+        spacing: &'a custom::Spacing,
+        fitted: &'a HashSet<u32>,
+        detour: Option<(&'a Detour, u32)>,
+        checks: &'a mut custom::Checks,
+    },
+}
 
 enum Phase {
     Initial,
@@ -1948,6 +2711,7 @@ pub fn route_automatic(
     knobs: &Knobs,
 ) -> Result<OceanSummary, Box<dyn std::error::Error>> {
     use super::planes::repair_checked;
+    let custom = custom::Spacing::load(board, project)?;
     let start = Instant::now();
     let rounds = rounds.clamp(1, 1000);
     let publish = |board: &mut Board, output: Board, mut summary: OceanSummary, routing_ms: f64| {
@@ -1983,6 +2747,7 @@ pub fn route_automatic(
                     RESTART,
                     &PlaneFeedback::default(),
                     Some(&early),
+                    &custom,
                 ) {
                     let verify = Instant::now();
                     let state = repair_checked(&mut trial, project, knobs)?;
@@ -2006,7 +2771,9 @@ pub fn route_automatic(
     let mut best: Option<local::Candidate> = None;
     for pass in 0..3 {
         let mut trial = board.clone();
-        let Some((summary, nets)) = solve(&mut trial, rules, rounds, &feedback, Some(&seed)) else {
+        let Some((summary, nets)) =
+            solve(&mut trial, rules, rounds, &feedback, Some(&seed), &custom)
+        else {
             break;
         };
         routing_ms += summary.total_ms;
@@ -2071,7 +2838,27 @@ pub fn route_with_feedback(
     rounds: usize,
     feedback: &PlaneFeedback,
 ) -> Option<OceanSummary> {
-    solve(board, rules, rounds, feedback, None).map(|(summary, _)| summary)
+    solve(
+        board,
+        rules,
+        rounds,
+        feedback,
+        None,
+        &custom::Spacing::default(),
+    )
+    .map(|(summary, _)| summary)
+}
+
+/// As route_with_feedback, but read applicable KiCad class clearance rules.
+pub fn route_project(
+    board: &mut Board,
+    rules: &Rules,
+    rounds: usize,
+    feedback: &PlaneFeedback,
+    project: &std::path::Path,
+) -> Result<Option<OceanSummary>, Box<dyn std::error::Error>> {
+    let custom = custom::Spacing::load(board, project)?;
+    Ok(solve(board, rules, rounds, feedback, None, &custom).map(|(summary, _)| summary))
 }
 
 fn solve(
@@ -2080,14 +2867,30 @@ fn solve(
     rounds: usize,
     feedback: &PlaneFeedback,
     seed: Option<&Seed>,
+    custom: &custom::Spacing,
 ) -> Option<(OceanSummary, Vec<Net>)> {
     let start = Instant::now();
     let mut solver = Solver::new(board, rules)?;
     let mut nets = requests(&solver.grid, board, rules);
     solver.negotiate(&mut nets, rounds.clamp(1, 1000), feedback, seed);
     solver.straighten(&mut nets);
+    solver.repair_forbidden_steps(&mut nets, Some(custom));
     if let Some(gap) = rules.pair_gap {
         solver.refine_pairs(&mut nets, gap);
+    }
+    // A custom spacing mask only adds constraints. Do not spend a pass
+    // attempting to legalize a topology with unresolved base conflicts.
+    if nets
+        .iter()
+        .any(|n| n.conflicts(&solver.grid).next().is_some())
+    {
+        return None;
+    }
+    let checks = custom.legalize(&mut solver, &mut nets);
+    // Automatic refill trials share a seed and already run a separate
+    // feedback loop. Only run this final search on standalone solves.
+    if seed.is_none() {
+        solver.rescue_branches(&mut nets, custom, checks);
     }
     // Each path stamps its own clearance once. Anything above one is a
     // contested wire or drill. Fail closed instead of exporting a short.
@@ -2097,6 +2900,7 @@ fn solve(
     {
         return None;
     }
+    solver.repair_forbidden_steps(&mut nets, Some(custom));
     // A later window rebuilds demand from the paths. Do not retain the
     // board-wide clearance stencils across KiCad verification.
     for net in &mut nets {
