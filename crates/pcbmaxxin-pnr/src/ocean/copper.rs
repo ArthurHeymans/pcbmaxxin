@@ -738,6 +738,45 @@ impl<'a> Circuit<'a> {
         }
     }
 
+    // Report only editable participants. A fixed pad can force a track to
+    // move, but rerouting its own net cannot resolve a pad-to-track gap.
+    pub(super) fn spacing_conflicts<'b>(
+        &self,
+        tracks: impl Iterator<Item = &'b TrackSegment>,
+        vias: impl Iterator<Item = &'b Via>,
+        maximum: f64,
+        gap: impl Fn(u32, u32, Option<&str>) -> f64,
+    ) -> std::collections::BTreeSet<u32> {
+        let mut tree = self.obstacle_index().0;
+        let mut result = std::collections::BTreeSet::new();
+        for body in tracks
+            .map(|s| self.segment(s))
+            .chain(vias.map(|v| self.via(v)))
+        {
+            for &Entry(_, other) in tree.locate_in_envelope_intersecting(body.bounds(maximum)) {
+                if body.net == other.net || body.layers & other.layers == 0 {
+                    continue;
+                }
+                let layer = match (body.feature, other.feature) {
+                    (Feature::Track, Feature::Track) => self
+                        .layers
+                        .get(body.layers.trailing_zeros() as usize)
+                        .map(String::as_str),
+                    _ => None,
+                };
+                let required = gap(body.net, other.net, layer);
+                if required > 0. && body.gap(other) < required - 1e-6 {
+                    result.insert(body.net);
+                    if other.pad().is_none() {
+                        result.insert(other.net);
+                    }
+                }
+            }
+            tree.insert(Entry(0, body));
+        }
+        result
+    }
+
     pub(super) fn measure(&self, tracks: &[TrackSegment], vias: &[Via]) -> State {
         self.measure_filled(tracks, vias, &[])
     }

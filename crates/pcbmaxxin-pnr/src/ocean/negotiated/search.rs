@@ -45,6 +45,11 @@ impl ProbeCosts {
         }
     }
 
+    pub(super) fn clear(&mut self) {
+        self.cells.fill(false);
+        self.steps.fill([false; 4]);
+    }
+
     pub(super) fn mark(&mut self, resource: Resource) {
         match resource {
             Resource::Wire(id) | Resource::Drill(id) => self.cells[id] = true,
@@ -73,6 +78,8 @@ pub(super) enum Mode<'a> {
     // Rescue tries both directions explicitly, even on dense boards.
     Rescue(u32),
     Legal,
+    // Same demand and owner checks as Legal plus the project's class rules.
+    Restricted(&'a ProbeCosts),
     // Same hard constraints as Legal, plus a cost for leaving the
     // same-layer corridor of a previously routed complementary net.
     Follow { field: &'a [u8], weight: u8 },
@@ -90,6 +97,7 @@ impl Mode<'_> {
         }
         match self {
             Self::Legal | Self::Follow { .. } => (cell.demand == 0).then_some(0),
+            Self::Restricted(mask) => (cell.demand == 0 && !mask.cells[id]).then_some(0),
             Self::Guided(_) => Some(6 * u32::from(cell.demand.min(4))),
             Self::Negotiate(price) | Self::Rescue(price) => {
                 Some(cell.history as u32 + price * (cell.demand as u32).min(4))
@@ -109,6 +117,7 @@ impl Mode<'_> {
 
     fn step_price(self, step: Step) -> Option<u32> {
         match self {
+            Self::Restricted(mask) if mask.contains(Resource::Step(step)) => None,
             Self::Probe { costs, policy } if costs.steps[step.from][step.direction as usize] => {
                 match policy {
                     ProbePolicy::Avoid => None,
@@ -472,7 +481,7 @@ impl Search {
                 if !grid.permits_step(id, next, dx, dy, net) {
                     continue;
                 }
-                let step_penalty = if matches!(mode, Mode::Probe { .. }) {
+                let step_penalty = if matches!(mode, Mode::Probe { .. } | Mode::Restricted(_)) {
                     match Step::canonical(id, next, dx, dy) {
                         Some(s) => match mode.step_price(s) {
                             Some(p) => p,

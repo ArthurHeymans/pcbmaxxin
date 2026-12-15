@@ -923,11 +923,21 @@ impl Grid {
         rules: &Rules,
         tracks: &[super::TrackSegment],
         vias: &[super::Via],
+        mark: impl FnMut(Resource, CopperRef),
+    ) {
+        self.visit_at_gap(rules, tracks, vias, self.gap, mark);
+    }
+
+    pub(super) fn visit_at_gap(
+        &self,
+        rules: &Rules,
+        tracks: &[super::TrackSegment],
+        vias: &[super::Via],
+        clr: f64,
         mut mark: impl FnMut(Resource, CopperRef),
     ) {
         let pitch = self.pitch;
         let area = self.area;
-        let clr = self.gap;
         let via = (rules.diameter * 0.5 + clr).max(rules.drill * 0.5 + rules.hole_clearance);
         for (idx, s) in tracks.iter().enumerate() {
             let layer = self.layers.iter().position(|l| *l == s.layer);
@@ -1075,7 +1085,7 @@ impl Grid {
             self.origin.1 + (i / self.nx) as f64 * self.pitch,
         )
     }
-    fn visit(&self, (x, y): Point, (rx, ry): Point, mut f: impl FnMut(usize, Point)) {
+    pub(super) fn visit(&self, (x, y): Point, (rx, ry): Point, mut f: impl FnMut(usize, Point)) {
         let lo = self.at((x - rx, y - ry));
         let hi = self.at((x + rx, y + ry));
         for row in lo / self.nx..=hi / self.nx {

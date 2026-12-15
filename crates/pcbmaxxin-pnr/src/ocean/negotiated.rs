@@ -2,6 +2,7 @@
 //! of lattice resources they reserve. A round revisits only competing nets.
 //! Temporary overlap is allowed during search, never during legalization.
 pub mod checkpoint;
+mod custom;
 mod escape;
 mod grid;
 pub(super) mod islands;
@@ -1948,6 +1949,7 @@ pub fn route_automatic(
     knobs: &Knobs,
 ) -> Result<OceanSummary, Box<dyn std::error::Error>> {
     use super::planes::repair_checked;
+    let custom = custom::Spacing::load(board, project)?;
     let start = Instant::now();
     let rounds = rounds.clamp(1, 1000);
     let publish = |board: &mut Board, output: Board, mut summary: OceanSummary, routing_ms: f64| {
@@ -1983,6 +1985,7 @@ pub fn route_automatic(
                     RESTART,
                     &PlaneFeedback::default(),
                     Some(&early),
+                    &custom,
                 ) {
                     let verify = Instant::now();
                     let state = repair_checked(&mut trial, project, knobs)?;
@@ -2006,7 +2009,9 @@ pub fn route_automatic(
     let mut best: Option<local::Candidate> = None;
     for pass in 0..3 {
         let mut trial = board.clone();
-        let Some((summary, nets)) = solve(&mut trial, rules, rounds, &feedback, Some(&seed)) else {
+        let Some((summary, nets)) =
+            solve(&mut trial, rules, rounds, &feedback, Some(&seed), &custom)
+        else {
             break;
         };
         routing_ms += summary.total_ms;
@@ -2071,7 +2076,27 @@ pub fn route_with_feedback(
     rounds: usize,
     feedback: &PlaneFeedback,
 ) -> Option<OceanSummary> {
-    solve(board, rules, rounds, feedback, None).map(|(summary, _)| summary)
+    solve(
+        board,
+        rules,
+        rounds,
+        feedback,
+        None,
+        &custom::Spacing::default(),
+    )
+    .map(|(summary, _)| summary)
+}
+
+/// As route_with_feedback, but read applicable KiCad class clearance rules.
+pub fn route_project(
+    board: &mut Board,
+    rules: &Rules,
+    rounds: usize,
+    feedback: &PlaneFeedback,
+    project: &std::path::Path,
+) -> Result<Option<OceanSummary>, Box<dyn std::error::Error>> {
+    let custom = custom::Spacing::load(board, project)?;
+    Ok(solve(board, rules, rounds, feedback, None, &custom).map(|(summary, _)| summary))
 }
 
 fn solve(
@@ -2080,6 +2105,7 @@ fn solve(
     rounds: usize,
     feedback: &PlaneFeedback,
     seed: Option<&Seed>,
+    custom: &custom::Spacing,
 ) -> Option<(OceanSummary, Vec<Net>)> {
     let start = Instant::now();
     let mut solver = Solver::new(board, rules)?;
@@ -2089,6 +2115,15 @@ fn solve(
     if let Some(gap) = rules.pair_gap {
         solver.refine_pairs(&mut nets, gap);
     }
+    // A custom spacing mask only adds constraints. Do not spend a pass
+    // attempting to legalize a topology with unresolved base conflicts.
+    if nets
+        .iter()
+        .any(|n| n.conflicts(&solver.grid).next().is_some())
+    {
+        return None;
+    }
+    custom.legalize(&mut solver, &mut nets);
     // Each path stamps its own clearance once. Anything above one is a
     // contested wire or drill. Fail closed instead of exporting a short.
     if nets

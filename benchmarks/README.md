@@ -70,6 +70,16 @@ python3 -B benchmarks/check.py --boards "$ORIN" --solver negotiated --quality \
 
 This is a stress test, not a passing regression. With KiCad 10.0.8 the pinned original had zero opens and 25 existing errors. The one-round run at `8dbb0aa6` left 200 KiCad opens and 132 new clearance errors. The command should exit nonzero while these remain. Compare reports by rule as well as by net. The solver's explicit connection count does not include connectivity through refilled pours. One round still includes legalization and rescue. Record longer runs separately.
 
+To check rule interpretation without running the full search, use the same staged input:
+
+```sh
+ORIN="$ORIN" cargo test -p pcbmaxxin-pnr orin_class_clearances -- --ignored
+```
+
+Negotiated `ocean` reads the project's `.kicad_dru` for a final spacing pass. It handles positive `clearance` minima in mm between two named classes and the board's uncoupled track-to-track class rules, including `layer inner` and `layer outer`. Names and simple leading or trailing `*` patterns select class members. Pair exclusions use the inspector's name matching plus trailing `+` and `-`, not KiCad's electrical model. Unsupported netclass patterns or legacy class member lists disable this pass. It tries both search directions on affected branches, preserves shared drills, and skips recognized pair members when `--pair-gap` was requested. It keeps existing routes when a replacement would drop a branch. It does not interpret arbitrary expressions, area selectors, rule precedence, optimum widths or impedance constraints. Inspect `[clearance]` in `ocean.log` and the independent KiCad report. The pass is not used by the classic router, `plan` or `preview`.
+
+In the same one-round test with the custom pass, KiCad reported 200 opens and eight new clearance errors, seven on USB SuperSpeed and one on PoE. This is not a clean layout. The rule pass only addresses spacing, not missing routes.
+
 ## Agent routing loop
 
 ```sh
