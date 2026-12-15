@@ -472,6 +472,37 @@ impl Spacing {
         accepted
     }
 
+    // Rebuild clearance masks from current routes for the final exact
+    // keepout repair after the custom legalization index is done.
+    pub(super) fn emit_routes(
+        &self,
+        grid: &Grid,
+        rules: &Rules,
+        nets: &[Net],
+    ) -> Vec<Copper> {
+        nets.iter().map(|n| emit(n, grid, rules)).collect()
+    }
+
+    pub(super) fn emit_one(&self, grid: &Grid, rules: &Rules, net: &Net) -> Copper {
+        emit(net, grid, rules)
+    }
+
+    pub(super) fn mask_for_routes(
+        &self,
+        grid: &Grid,
+        rules: &Rules,
+        board: &Board,
+        routes: &[Copper],
+        net: u32,
+        mask: &mut ProbeCosts,
+    ) {
+        if self.rules.is_empty() {
+            mask.clear();
+            return;
+        }
+        self.mask(grid, rules, board, routes, net, mask);
+    }
+
     fn mask(
         &self,
         grid: &Grid,

@@ -1334,6 +1334,84 @@ impl<'a> Solver<'a> {
         halo
     }
 
+    // Exact keepout and board-edge clipping is checked on the finalized
+    // paths. Avoid changing the base search lattice for unrelated congestion.
+    fn repair_forbidden_steps(&mut self, nets: &mut [Net], custom: Option<&custom::Spacing>) {
+        let mut routes = custom.map(|c| c.emit_routes(&self.grid, self.rules, nets));
+        for (idx, net) in nets.iter_mut().enumerate() {
+            loop {
+                let id = net.id;
+                if !net.route.paths.iter().any(|p| {
+                    self.grid.for_net(id).path_clips(&p.nodes)
+                }) {
+                    break;
+                }
+                let mut mask = ProbeCosts::new(self.grid.for_net(id));
+                if let (Some(spacing), Some(emitted)) = (custom, routes.as_ref()) {
+                    spacing.mask_for_routes(
+                        self.grid.for_net(id),
+                        self.rules,
+                        self.board,
+                        emitted,
+                        id,
+                        &mut mask,
+                    );
+                }
+                self.grid.for_net(id).mark_forbidden(&mut mask);
+                let (replace, kept) = {
+                    let grid = self.grid.for_net(id);
+                    net.route
+                        .partition(grid, |p| p.resources(grid).any(|r| mask.contains(r)))
+                };
+                if replace.is_empty() {
+                    break;
+                }
+                let replace_tasks: std::collections::BTreeSet<usize> =
+                    replace.iter().copied().collect();
+                net.route.occupy(&mut self.grid, false);
+                let mut accepted = false;
+                for reverse in [false, true] {
+                    let Some(trial) = self.replace_branches(
+                        net,
+                        &replace,
+                        &kept,
+                        Mode::Restricted(&mask),
+                        reverse,
+                        self.rules,
+                    ) else {
+                        continue;
+                    };
+                    net.route = trial;
+                    accepted = true;
+                    break;
+                }
+                if !accepted {
+                    let paths: Vec<Path> = net
+                        .route
+                        .paths
+                        .iter()
+                        .filter(|p| !replace_tasks.contains(&p.task))
+                        .cloned()
+                        .collect();
+                    eprintln!(
+                        "[keepout] dropped {} branches of {}",
+                        replace_tasks.len(),
+                        self.board
+                            .net_name_by_id
+                            .get(&id)
+                            .map(String::as_str)
+                            .unwrap_or("?")
+                    );
+                    net.route = self.stamp_paths(id, paths);
+                }
+                net.route.occupy(&mut self.grid, true);
+                if let (Some(spacing), Some(emitted)) = (custom, routes.as_mut()) {
+                    emitted[idx] = spacing.emit_one(&self.grid, self.rules, net);
+                }
+            }
+        }
+    }
+
     fn straighten(&mut self, nets: &mut [Net]) {
         for net in nets {
             // A branch or a plane drop can have other copper attached
@@ -2796,6 +2874,7 @@ fn solve(
     let mut nets = requests(&solver.grid, board, rules);
     solver.negotiate(&mut nets, rounds.clamp(1, 1000), feedback, seed);
     solver.straighten(&mut nets);
+    solver.repair_forbidden_steps(&mut nets, Some(custom));
     if let Some(gap) = rules.pair_gap {
         solver.refine_pairs(&mut nets, gap);
     }
@@ -2821,6 +2900,7 @@ fn solve(
     {
         return None;
     }
+    solver.repair_forbidden_steps(&mut nets, Some(custom));
     // A later window rebuilds demand from the paths. Do not retain the
     // board-wide clearance stencils across KiCad verification.
     for net in &mut nets {

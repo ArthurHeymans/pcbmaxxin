@@ -394,6 +394,9 @@ impl Fronts {
                 nodes,
                 drills,
             };
+            if grid.path_clips(&path.nodes) {
+                continue;
+            }
             let mut edges = Edges::new(std::slice::from_ref(&path));
             let mut bridge = Bridge {
                 tracks: Vec::new(),

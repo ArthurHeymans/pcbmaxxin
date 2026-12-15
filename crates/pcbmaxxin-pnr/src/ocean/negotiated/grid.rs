@@ -294,6 +294,10 @@ pub(super) struct Grid {
     // Parallel orders change demand, never swept-step ownership. Only
     // freezing additional copper needs a private copy of this table.
     steps: Arc<Vec<[u32; 4]>>,
+    // Keepout-clipping steps are verified after routing instead of removed
+    // from the base search lattice, which otherwise changes congestion in
+    // unrelated areas. Restricted repairs mark them to avoid reusing them.
+    forbidden_steps: Arc<std::collections::HashSet<Step>>,
     // Offsets relative to the center of a straight track and a through hole.
     wire: Vec<(isize, isize, bool)>,
     fringe: [Vec<(isize, isize, bool)>; 9],
@@ -482,6 +486,7 @@ impl Grid {
             cells: vec![],
             solid: vec![],
             steps: Arc::default(),
+            forbidden_steps: Arc::default(),
             wire: vec![],
             fringe: Default::default(),
             drill: vec![],
@@ -671,26 +676,59 @@ impl Grid {
                 },
             );
         }
+        let mut forbidden_steps = std::collections::HashSet::new();
         for ko in &board.keepouts {
             let rect = ko.rect;
+            // Keep the existing cell margin so the search lattice stays
+            // unchanged. Swept steps use only export-rounding headroom.
+            let cell = radius + 0.001;
+            let track = radius + 0.00001;
+            let reach = track + pitch * std::f64::consts::SQRT_2;
+            let margin = reach.max(via + 0.001);
             grid.visit(
                 rect.center(),
-                (0.5 * rect.width() + via, 0.5 * rect.height() + via),
+                (0.5 * rect.width() + margin, 0.5 * rect.height() + margin),
                 |id, (x, y)| {
                     if ko.no_vias && ko.intersects_disk(x, y, via + 0.001) {
                         cells[holes + id].block(0);
                     }
-                    if ko.no_tracks && ko.intersects_disk(x, y, radius + 0.001) {
+                    if !ko.no_tracks {return;}
+                    if ko.intersects_disk(x, y, cell) {
                         for (i, l) in grid.layers.iter().enumerate() {
-                            if ko.layers.is_empty()
-                                || ko.layers.iter().any(|s| s == l || s == "*.Cu")
-                            {
+                            if ko.matches_layer(l) {
                                 cells[id + i * area].block(0);
+                            }
+                        }
+                        return;
+                    }
+                    // Both adjacent cells may clear a corner while the
+                    // segment between them clips the zone.
+                    if !ko.intersects_disk(x, y, reach) {return;}
+                    let (col, row) = ((id % nx) as isize, (id / nx) as isize);
+                    for dir in Direction::ALL {
+                        let (dx, dy) = dir.grid_delta();
+                        let (nc, nr) = (col + dx, row + dy);
+                        if nc < 0 || nr < 0 || nc >= nx as isize || nr >= ny as isize {
+                            continue;
+                        }
+                        let (ux, uy) = dir.offset();
+                        let to = (x + ux * pitch, y + uy * pitch);
+                        if ko.intersects_segment((x, y), to, track) {
+                            for (i, l) in grid.layers.iter().enumerate() {
+                                if ko.matches_layer(l) {
+                                    forbidden_steps.insert(Step {
+                                        from: id + i * area,
+                                        direction: dir,
+                                    });
+                                }
                             }
                         }
                     }
                 },
             );
+            if expired() {
+                return None;
+            }
         }
         // Exclude the exterior, including outline notches. Only use parity
         // when Edge.Cuts is a set of closed line contours.
@@ -753,6 +791,44 @@ impl Grid {
                     }
                 },
             );
+            if expired() {
+                return None;
+            }
+        }
+        let edge_track = rules.edge + radius + 0.00001;
+        let edge_reach = edge_track + pitch * std::f64::consts::SQRT_2;
+        for &(x, y, u, v) in &board.edge_cuts {
+            grid.visit(
+                ((x + u) / 2., (y + v) / 2.),
+                ((u - x).abs() * 0.5 + edge_reach, (v - y).abs() * 0.5 + edge_reach),
+                |id, p| {
+                    let d = pt_seg_dist(p, (x, y), (u, v));
+                    if d < edge_track || d >= edge_reach {
+                        return;
+                    }
+                    let (col, row) = ((id % nx) as isize, (id / nx) as isize);
+                    for dir in Direction::ALL {
+                        let (dx, dy) = dir.grid_delta();
+                        let (nc, nr) = (col + dx, row + dy);
+                        if nc < 0 || nr < 0 || nc >= nx as isize || nr >= ny as isize {
+                            continue;
+                        }
+                        let (ux, uy) = dir.offset();
+                        let to = (p.0 + ux * pitch, p.1 + uy * pitch);
+                        if seg_seg_dist(p, to, (x, y), (u, v)) < edge_track {
+                            for l in 0..grid.layers.len() {
+                                forbidden_steps.insert(Step {
+                                    from: id + l * area,
+                                    direction: dir,
+                                });
+                            }
+                        }
+                    }
+                },
+            );
+            if expired() {
+                return None;
+            }
         }
         let clr = grid.gap;
         let rules = Rules {
@@ -800,6 +876,7 @@ impl Grid {
         grid.cells = cells;
         grid.solid = solid;
         grid.steps = Arc::new(steps);
+        grid.forbidden_steps = Arc::new(forbidden_steps);
         Some(grid)
     }
     /// Existing copper is continuous, not snapped to the new lattice. Stamp
@@ -1072,6 +1149,17 @@ impl Grid {
         };
         let owner = self.steps[step.from][step.direction as usize];
         owner == 0 || owner == net
+    }
+    pub(super) fn path_clips(&self, nodes: &[usize]) -> bool {
+        nodes.windows(2).any(|w| {
+            Step::from_cells(self, w[0], w[1])
+                .is_some_and(|s| self.forbidden_steps.contains(&s))
+        })
+    }
+    pub(super) fn mark_forbidden(&self, mask: &mut super::search::ProbeCosts) {
+        for &step in self.forbidden_steps.iter() {
+            mask.mark(Resource::Step(step));
+        }
     }
     pub fn at(&self, p: Point) -> usize {
         let x = (((p.0 - self.origin.0) / self.pitch).round() as usize).min(self.nx - 1);

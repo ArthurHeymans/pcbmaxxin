@@ -649,6 +649,12 @@ impl Candidate {
                 p.nodes.splice(first..=last, replacement.nodes);
             }
         }
+        if nets.iter().any(|n| {
+            let grid = solver.grid.for_net(n.id);
+            n.route.paths.iter().any(|p| grid.path_clips(&p.nodes))
+        }) {
+            return None;
+        }
         let mut trial = self.board.clone();
         let stats = emit_routes(&mut trial, &solver.grid, rules, &nets, start);
         // Plane repair only appends copper. Keep those already-verified
