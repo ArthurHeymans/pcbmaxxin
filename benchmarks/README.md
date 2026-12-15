@@ -73,7 +73,7 @@ This is a stress test, not a passing regression. With KiCad 10.0.8 the pinned or
 To check rule interpretation without running the full search, use the same staged input:
 
 ```sh
-ORIN="$ORIN" cargo test -p pcbmaxxin-pnr orin_class_clearances -- --ignored
+ORIN="$ORIN" cargo test -p pcbmaxxin-pnr orin_ -- --ignored
 ```
 
 Negotiated `ocean` reads the project's `.kicad_dru` for a final spacing pass. It handles positive `clearance` minima in mm between two named classes and the board's uncoupled track-to-track class rules, including `layer inner` and `layer outer`. Names and simple leading or trailing `*` patterns select class members. Pair exclusions use the inspector's name matching plus trailing `+` and `-`, not KiCad's electrical model. Unsupported netclass patterns or legacy class member lists disable this pass. It tries both search directions on affected branches, preserves shared drills, and skips recognized pair members when `--pair-gap` was requested. It keeps existing routes when a replacement would drop a branch. It does not interpret arbitrary expressions, area selectors, rule precedence, optimum widths or impedance constraints. Inspect `[clearance]` in `ocean.log` and the independent KiCad report. The pass is not used by the classic router, `plan` or `preview`.
@@ -90,7 +90,7 @@ For large conflicts, Ocean compares legalization orders before it tries to rescu
 
 A standalone solve retries missing branches after the spacing pass. On boards with one clearance grid, a free inner layer and a split supply layer, Ocean tries up to four more passes. It avoids crossing split planes, gives failed exits a temporary penalty and can move up to eight blocking nets. It can retry spacing on the edited nets before accepting the exchange. If a displaced branch cannot be restored or an edited net still violates a modeled class rule, the exchange rolls back. Automatic refill trials skip branch rescue.
 
-The rescue budget covers 300 million search expansions, including replacement branches. The extra passes share a separate limit of 512 whole-board spacing scans. These are work limits, not wall-clock deadlines. Inspect `[negotiate]` and `[clearance]` in `ocean.log`.
+The rescue budget covers 300 million search expansions, including replacement branches. The extra passes share a separate limit of 512 spacing checks. The spatial index keeps the fixed pads and accepted routes. A trial replaces only the edited nets and restores their prior entries on rejection. The `orin_spacing_rollback_matches_full_scan` test compares each intermediate conflict set with a full scan. These are work limits, not wall-clock deadlines. Inspect `[negotiate]` and `[clearance]` in `ocean.log`.
 
 Compare `--quality` reports as well as opens. The detours favor connectivity and can add vias or increase length mismatch on unfitted pairs. A board that passes `compare_orin.py` can still have severe signal-integrity problems.
 

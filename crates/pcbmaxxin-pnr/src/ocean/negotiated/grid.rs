@@ -950,44 +950,40 @@ impl Grid {
             let step_r = wire + 1.415 * pitch;
             let r = step_r.max(hole);
             let item = CopperRef::Segment(idx);
-            self.visit(
-                ((s.x0 + s.x1) * 0.5, (s.y0 + s.y1) * 0.5),
-                ((s.x1 - s.x0).abs() * 0.5 + r, (s.y1 - s.y0).abs() * 0.5 + r),
-                |i, (x, y)| {
-                    let d = pt_seg_dist((x, y), (s.x0, s.y0), (s.x1, s.y1));
-                    if let Some(l) = layer {
-                        if d < wire - 1e-7 {
-                            mark(Resource::Wire(l * area + i), item);
-                        } else if d < step_r {
-                            let (col, row) = ((i % self.nx) as isize, (i / self.nx) as isize);
-                            for dir in Direction::ALL {
-                                let (dx, dy) = dir.grid_delta();
-                                let (nc, nr) = ((col + dx) as usize, (row + dy) as usize);
-                                if nc >= self.nx || nr >= self.ny {
-                                    continue;
-                                }
-                                let (ux, uy) = dir.offset();
-                                let to = (x + ux * pitch, y + uy * pitch);
-                                if pt_seg_dist(to, (s.x0, s.y0), (s.x1, s.y1)) >= wire - 1e-7
-                                    && seg_seg_dist((x, y), to, (s.x0, s.y0), (s.x1, s.y1))
-                                        < wire - 1e-7
-                                {
-                                    mark(
-                                        Resource::Step(Step {
-                                            from: l * area + i,
-                                            direction: dir,
-                                        }),
-                                        item,
-                                    );
-                                }
+            self.visit_band((s.x0, s.y0), (s.x1, s.y1), r, |i, (x, y)| {
+                let d = pt_seg_dist((x, y), (s.x0, s.y0), (s.x1, s.y1));
+                if let Some(l) = layer {
+                    if d < wire - 1e-7 {
+                        mark(Resource::Wire(l * area + i), item);
+                    } else if d < step_r {
+                        let (col, row) = ((i % self.nx) as isize, (i / self.nx) as isize);
+                        for dir in Direction::ALL {
+                            let (dx, dy) = dir.grid_delta();
+                            let (nc, nr) = ((col + dx) as usize, (row + dy) as usize);
+                            if nc >= self.nx || nr >= self.ny {
+                                continue;
+                            }
+                            let (ux, uy) = dir.offset();
+                            let to = (x + ux * pitch, y + uy * pitch);
+                            if pt_seg_dist(to, (s.x0, s.y0), (s.x1, s.y1)) >= wire - 1e-7
+                                && seg_seg_dist((x, y), to, (s.x0, s.y0), (s.x1, s.y1))
+                                    < wire - 1e-7
+                            {
+                                mark(
+                                    Resource::Step(Step {
+                                        from: l * area + i,
+                                        direction: dir,
+                                    }),
+                                    item,
+                                );
                             }
                         }
                     }
-                    if d < hole - 1e-7 {
-                        mark(Resource::Drill(self.holes + i), item);
-                    }
-                },
-            );
+                }
+                if d < hole - 1e-7 {
+                    mark(Resource::Drill(self.holes + i), item);
+                }
+            });
         }
         for (idx, v) in vias.iter().enumerate() {
             let land = (v.size * 0.5 + clr).max(v.drill * 0.5 + rules.hole_clearance);
@@ -1099,6 +1095,40 @@ impl Grid {
             }
         }
     }
+    // A diagonal's bounding box can contain most of the board. On each
+    // row only the part of the centerline within y +/- r can contribute;
+    // expand its projection by r on either side. The visitor still tests
+    // exact Euclidean distance, including the swept step between cells.
+    fn visit_band(
+        &self,
+        (x0, y0): Point,
+        (x1, y1): Point,
+        r: f64,
+        mut visit: impl FnMut(usize, Point),
+    ) {
+        let (dx, dy) = (x1 - x0, y1 - y0);
+        if dx == 0. || dy == 0. {
+            self.visit(
+                ((x0 + x1) / 2., (y0 + y1) / 2.),
+                (dx.abs() / 2. + r, dy.abs() / 2. + r),
+                visit,
+            );
+            return;
+        }
+        let first = self.at((x0, y0.min(y1) - r)) / self.nx;
+        let last = self.at((x1, y0.max(y1) + r)) / self.nx;
+        let project = |y: f64| x0 + dx * ((y - y0) / dy).clamp(0., 1.);
+        for row in first..=last {
+            let y = self.xy(row * self.nx).1;
+            let (a, b) = (project(y - r), project(y + r));
+            let lo = self.at((a.min(b) - r, y));
+            let hi = self.at((a.max(b) + r, y));
+            for i in lo..=hi {
+                visit(i, self.xy(i));
+            }
+        }
+    }
+
     pub fn halo(&self, id: usize, f: impl FnMut(usize)) {
         self.step_halo(id, None, f);
     }

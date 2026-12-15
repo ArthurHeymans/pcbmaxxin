@@ -1960,7 +1960,12 @@ impl<'a> Solver<'a> {
         }
     }
 
-    fn rescue_branches(&mut self, nets: &mut [Net], spacing: &custom::Spacing) {
+    fn rescue_branches(
+        &mut self,
+        nets: &mut [Net],
+        spacing: &custom::Spacing,
+        mut checks: custom::Checks,
+    ) {
         let fitted: HashSet<_> = if self.rules.pair_gap.is_some() {
             differential_pairs(self.board)
                 .into_iter()
@@ -1974,7 +1979,6 @@ impl<'a> Solver<'a> {
         let previous = self.search.remaining;
         let budget = previous.min(300_000_000);
         self.search.remaining = budget;
-        let mut checks = custom::Checks::bounded(512);
         self.retry_missing(nets, spacing, &fitted, None, &mut checks);
         if let Some((split, planes)) = detour_channels(&self.grid, self.board) {
             for pass in DETOURS {
@@ -2609,11 +2613,11 @@ fn solve(
     {
         return None;
     }
-    custom.legalize(&mut solver, &mut nets);
+    let checks = custom.legalize(&mut solver, &mut nets);
     // Automatic refill trials share a seed and already run a separate
     // feedback loop. Only run this final search on standalone solves.
     if seed.is_none() {
-        solver.rescue_branches(&mut nets, custom);
+        solver.rescue_branches(&mut nets, custom, checks);
     }
     // Each path stamps its own clearance once. Anything above one is a
     // contested wire or drill. Fail closed instead of exporting a short.
