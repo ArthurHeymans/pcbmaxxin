@@ -37,11 +37,19 @@ struct Body {
     a: Point,
     b: Point,
     radius: f64,
-    pad: Option<PadCore>,
+    feature: Feature,
+}
+
+#[derive(Clone, Copy)]
+enum Feature {
+    Track,
+    Via { ring: f64 },
+    Pad(PadCore),
 }
 
 #[derive(Clone, Copy)]
 struct PadCore {
+    clearance: Option<f64>,
     hx: f64,
     hy: f64,
     sin: f64,
@@ -49,21 +57,27 @@ struct PadCore {
 }
 
 impl Body {
+    fn pad(self) -> Option<PadCore> {
+        match self.feature {
+            Feature::Pad(pad) => Some(pad),
+            _ => None,
+        }
+    }
     fn local(self, p: Point) -> Point {
-        let pad = self.pad.unwrap();
+        let pad = self.pad().unwrap();
         let (x, y) = (p.0 - self.a.0, p.1 - self.a.1);
         (pad.cos * x - pad.sin * y, pad.sin * x + pad.cos * y)
     }
     fn distance(self, a: Point, b: Point) -> f64 {
-        if let Some(p) = self.pad {
+        if let Some(p) = self.pad() {
             seg_box_dist(self.local(a), self.local(b), -p.hx, -p.hy, p.hx, p.hy)
         } else {
             seg_seg_dist(self.a, self.b, a, b)
         }
     }
     fn gap(self, other: Self) -> f64 {
-        let d = if let Some(p) = other.pad {
-            if self.pad.is_some() {
+        let d = if let Some(p) = other.pad() {
+            if self.pad().is_some() {
                 let corners =
                     [(-p.hx, -p.hy), (p.hx, -p.hy), (p.hx, p.hy), (-p.hx, p.hy)].map(|(x, y)| {
                         (
@@ -83,7 +97,7 @@ impl Body {
         d - self.radius - other.radius
     }
     fn bounds(&self, margin: f64) -> AABB<[f64; 2]> {
-        let (x, y) = self.pad.map_or((0., 0.), |p| {
+        let (x, y) = self.pad().map_or((0., 0.), |p| {
             (
                 p.hx * p.cos.abs() + p.hy * p.sin.abs(),
                 p.hx * p.sin.abs() + p.hy * p.cos.abs(),
@@ -107,7 +121,9 @@ struct Entry(usize, Body);
 impl RTreeObject for Entry {
     type Envelope = AABB<[f64; 2]>;
     fn envelope(&self) -> Self::Envelope {
-        self.1.bounds(0.)
+        // A pad can demand more clearance than the query's track spacing.
+        let gap = self.1.pad().and_then(|p| p.clearance).unwrap_or_default();
+        self.1.bounds(gap)
     }
 }
 
@@ -160,6 +176,7 @@ pub(super) struct Circuit<'a> {
     escapes: &'a [TrackSegment],
     dogbones: &'a [Via],
     clearance: f64,
+    hole_clearance: f64,
 }
 
 pub(super) struct State {
@@ -401,6 +418,27 @@ impl<'a> Circuit<'a> {
         escapes: &'a [TrackSegment],
         dogbones: &'a [Via],
     ) -> Self {
+        Self::build(board, layers, conns, ports, escapes, dogbones, None)
+    }
+
+    pub(super) fn for_preview(
+        board: &'a Board,
+        layers: &'a [String],
+        conns: &[Pin2Pin],
+        rules: &super::negotiated::Rules,
+    ) -> Self {
+        Self::build(board, layers, conns, &HashMap::new(), &[], &[], Some(rules))
+    }
+
+    fn build(
+        board: &'a Board,
+        layers: &'a [String],
+        conns: &[Pin2Pin],
+        ports: &HashMap<Terminal, Terminal>,
+        escapes: &'a [TrackSegment],
+        dogbones: &'a [Via],
+        rules: Option<&super::negotiated::Rules>,
+    ) -> Self {
         let mut pins = Vec::new();
         let mut index = HashMap::new();
         let mut pin = |t: Terminal| {
@@ -427,7 +465,8 @@ impl<'a> Circuit<'a> {
             names: &board.net_name_by_id,
             escapes,
             dogbones,
-            clearance: 0.0,
+            clearance: rules.map_or(0., |r| r.clearance),
+            hole_clearance: rules.map_or(0., |r| r.hole_clearance),
         };
         for fp in &board.footprints {
             for pad in &fp.pads {
@@ -444,7 +483,8 @@ impl<'a> Circuit<'a> {
                     a,
                     b: a,
                     radius: r,
-                    pad: Some(PadCore {
+                    feature: Feature::Pad(PadCore {
+                        clearance: rules.map(|r| r.pad_clearance(pad, r.clearance)),
                         hx: pad.size_x * 0.5 - r,
                         hy: pad.size_y * 0.5 - r,
                         sin,
@@ -484,7 +524,7 @@ impl<'a> Circuit<'a> {
         for &body in self
             .fixed
             .iter()
-            .filter(|b| b.net == net && b.pad.is_some())
+            .filter(|b| b.net == net && b.pad().is_some())
         {
             pads.push(add(body));
         }
@@ -548,7 +588,7 @@ impl<'a> Circuit<'a> {
             a: (s.x0, s.y0),
             b: (s.x1, s.y1),
             radius: s.width * 0.5,
-            pad: None,
+            feature: Feature::Track,
         }
     }
     fn via(&self, v: &Via) -> Body {
@@ -558,7 +598,9 @@ impl<'a> Circuit<'a> {
             a: (v.x, v.y),
             b: (v.x, v.y),
             radius: v.size * 0.5,
-            pad: None,
+            feature: Feature::Via {
+                ring: (v.size - v.drill) * 0.5,
+            },
         }
     }
     pub(super) fn lock(&mut self, tracks: &[TrackSegment], vias: &[Via]) {
@@ -649,7 +691,7 @@ impl<'a> Circuit<'a> {
     pub(super) fn blocks_stitch(&self, via: &Via) -> bool {
         let disk = self.via(via);
         self.fixed.iter().any(|b| {
-            (b.net != disk.net || b.pad.is_some() || b.layers == self.all())
+            (b.net != disk.net || b.pad().is_some() || b.layers == self.all())
                 && b.gap(disk) < self.clearance - 1e-6
         })
     }
@@ -683,6 +725,19 @@ impl<'a> Circuit<'a> {
             .collect()
     }
 
+    // A pad override affects the copper edge, not the distance to the hole.
+    // Express both requirements as gaps measured from the actual via land.
+    fn required_gap(&self, a: Body, b: Body) -> f64 {
+        use Feature::*;
+        match (a.feature, b.feature) {
+            (Pad(p), Via { ring }) | (Via { ring }, Pad(p)) => p
+                .clearance
+                .map_or(self.clearance, |gap| gap.max(self.hole_clearance - ring)),
+            (Pad(p), _) | (_, Pad(p)) => p.clearance.unwrap_or(self.clearance),
+            _ => self.clearance,
+        }
+    }
+
     pub(super) fn measure(&self, tracks: &[TrackSegment], vias: &[Via]) -> State {
         self.measure_filled(tracks, vias, &[])
     }
@@ -697,6 +752,7 @@ impl<'a> Circuit<'a> {
         let mut tree = RTree::<Entry>::new();
         let mut sites = Vec::new();
         let mut conflicts = BTreeMap::new();
+        let margin = self.clearance.max(self.hole_clearance) + 0.0000005;
         for body in self
             .fixed
             .iter()
@@ -705,9 +761,7 @@ impl<'a> Circuit<'a> {
             .chain(vias.iter().map(|v| self.via(v)))
         {
             let i = groups.add();
-            for &Entry(j, other) in
-                tree.locate_in_envelope_intersecting(body.bounds(self.clearance + 0.0000005))
-            {
+            for &Entry(j, other) in tree.locate_in_envelope_intersecting(body.bounds(margin)) {
                 if body.layers & other.layers == 0 {
                     continue;
                 }
@@ -717,7 +771,7 @@ impl<'a> Circuit<'a> {
                     }
                 } else if i >= self.fixed.len() {
                     let gap = body.gap(other);
-                    if gap < self.clearance - 0.000001 {
+                    if gap < self.required_gap(body, other) - 0.000001 {
                         let key = (body.net.min(other.net), body.net.max(other.net));
                         let prior = conflicts.entry(key).or_insert(gap);
                         *prior = prior.min(gap);

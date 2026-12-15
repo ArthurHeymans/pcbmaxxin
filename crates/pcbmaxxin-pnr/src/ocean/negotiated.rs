@@ -146,7 +146,7 @@ pub struct Rules {
     pub(super) diameter: f64,
     pub(super) drill: f64,
     edge: f64,
-    hole_clearance: f64,
+    pub(super) hole_clearance: f64,
     drill_spacing: f64,
     pitch: f64,
     via_steps: u32,
@@ -160,6 +160,23 @@ enum Dimensions {
 }
 
 impl Rules {
+    // KiCad lets a positive SMD override replace the class clearance, but
+    // never the board minimum or an explicit routing constraint.
+    pub(super) fn pad_clearance(&self, pad: &pcbmaxxin_core::Pad, class: f64) -> f64 {
+        if pad.thru_hole {
+            let hole = if pad.net_id == 0 {
+                self.hole_clearance
+            } else {
+                0.
+            };
+            class.max(pad.clearance).max(hole)
+        } else if pad.clearance > 0. {
+            self.pad_floor.max(pad.clearance)
+        } else {
+            class
+        }
+    }
+
     /// Use the project's routing dimensions as defaults, not as fabrication
     /// limits. Never shrink an explicit knob or lower a clearance. For an
     /// already routed input, the smallest used trace and via dimensions are

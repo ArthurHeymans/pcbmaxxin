@@ -525,19 +525,7 @@ impl Grid {
                             })
                     })
                     .unwrap_or(clr);
-                // A positive local override replaces net-class clearance in
-                // KiCad. It cannot waive board minima or explicit knobs.
-                let gap = if pad.thru_hole {
-                    clr.max(pad.clearance).max(if pad.net_id == 0 {
-                        rules.hole_clearance
-                    } else {
-                        0.
-                    })
-                } else if pad.clearance > 0. {
-                    rules.pad_floor.max(pad.clearance)
-                } else {
-                    clr
-                };
+                let gap = rules.pad_clearance(pad, clr);
                 // A pad override can relax copper spacing, not the board's
                 // clearance from the drilled hole to foreign copper.
                 let via_limit = (via + gap).max(rules.drill * 0.5 + rules.hole_clearance);
