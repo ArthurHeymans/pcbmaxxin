@@ -167,7 +167,34 @@ def main():
             require(not reply['ok'] and not reply['verified'] and reply['revision'] == 1 and
                     'isolated_copper' in reply['error'], reply)
         require(not list(root.glob('neo-rejected.*')), 'published a rejected repair or sidecar')
-        print('Neo6502: local repair', preview['attempts'][-1], preview['preview_seconds'])
+        print('Neo6502: local repair', preview['attempts'][-1], preview['preview_seconds'], flush=True)
+
+        dest = root/'neo-refined.kicad_pcb'
+        refine = {'op': 'refine_zones', 'revision': 1, 'budget_ms': 60000}
+        commands = [repair, {'op': 'diff'}, dict(refine, revision=0), dict(refine, budget_ms=1),
+                    {'op': 'diff'}, refine, {'op': 'commit', 'revision': 1},
+                    {'op': 'verify', 'revision': 2}, {'op': 'commit', 'revision': 2},
+                    {'op': 'rollback'}, {'op': 'diff'}]
+        result = subprocess.check_output([args.binary, 'preview', args.neo, '--stream', '--rounds', '110',
+                                          '--commit-output', dest], text=True, timeout=360,
+                                         input=''.join(json.dumps(cmd)+'\n' for cmd in commands))
+        (root/'neo-refined.jsonl').write_text(result)
+        try:
+            _, prior, stale, late, unchanged, refined, old, verified, exported, undo, restored = map(
+                json.loads, result.splitlines())
+        except ValueError as err:
+            raise RuntimeError('invalid refinement response') from err
+        require('stale' in stale['error'] and 'budget' in late['error'] and prior == unchanged,
+                'failed refinement changed the preview')
+        require(refined['ok'] and not refined['verified'] and refined['revision'] == 2 and
+                refined['refined_islands'] > 0 and refined['geometry_id'] != preview['geometry_id'], refined)
+        require('stale' in old['error'] and verified['verified'] and exported['verified'], (old, verified, exported))
+        require(undo['revision'] == 3 and restored == {**prior, 'revision': 3}, 'rollback lost the repair')
+        comparison = cli('diff', args.neo, dest, '--drc')
+        require(not comparison['drc']['opens_after'] and not comparison['drc']['added'], comparison['drc'])
+        require(set(comparison['changed_nets']) <= set(repair['movable_nets'] + [repair['net']]),
+                'refinement touched an unrelated net')
+        print('Neo6502: refined', refined['refined_islands'], 'islands in', refined['preview_seconds'], 's')
 
 
 if __name__ == '__main__':

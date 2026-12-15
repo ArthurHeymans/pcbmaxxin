@@ -4,7 +4,7 @@ Experimental PCB placement and routing for KiCad (`.kicad_pcb`). The negotiated 
 
 ## TODO
 
-- Close `/A15` and resolve the four remaining thermal findings on the Neo6502 benchmark.
+- Resolve the four remaining thermal findings on the Neo6502 benchmark.
 - Extend incremental routing beyond a single translated resistor or capacitor.
 - Add a time budget for routing and report the best verified result available at the deadline.
 - Benchmark GPU acceleration of detailed search against the CPU router at equal routing quality.
@@ -78,6 +78,19 @@ Ocean tries a bridge with fixed copper, then releases only the copper crossed by
 The preview checks explicit connectivity, not pour connectivity. Use signal nets with through vias only, not plane connections. The target needs contacts on two disconnected pad-bearing components inside the window, such as pad centers or track endpoints. `missing_before` and `missing_after` count how many joins the target still needs across the board, not the number of KiCad findings. Up to 32 neighboring nets are allowed. The solver uses inferred dimensions and the stream's round limit. Existing task constraints still apply. Boards with generated teardrop zones are unsupported.
 
 On success, compare `diff` in the reply with the **previous** revision. The separate `diff` operation still compares against the original input. `attempts` lists the strategies tried, branch counts and any blocked nets. A rejected request leaves the revision unchanged. Roll back or restart before `apply` to avoid discarding a repair. Further `repair` operations can work on the new revision. `verify` and `commit` require zero opens on the **whole board**, no new KiCad findings versus the input, and all inherited plan constraints. A local preview is never a manufacturing sign-off.
+
+### Refine newly isolated copper
+
+If `verify` reports new `isolated_copper` findings after a regional repair, keep that preview selected. For a repair at revision 1:
+
+```jsonl
+{"op":"refine_zones","revision":1,"budget_ms":60000}
+{"op":"verify","revision":2}
+```
+
+Send `verify` only if refinement succeeded, using the returned revision. `refine_zones` runs KiCad on the original, the repair and a proposed edit in a scratch project. It can restore a displaced via or track span, adjust a bend or change layers along a short span. It edits only the last repair's generated tracks and vias, inside the same rectangle. Zone outlines, settings and retained copper stay fixed. It targets small single-layer zones with a single fill polygon, not arbitrary plane splits or thermal reliefs.
+
+The proposed edit must preserve connectivity and inherited plan constraints, close all opens and introduce no KiCad findings versus the input. Success selects a new preview with `verified: false`, a geometry ID and a `diff` against the previous revision. The `attempts` list records each matched zone's net, layer, anchor and proposed edit. `shared_edit` means an earlier edit also covered that location. `rollback` restores the unrefined repair. Failure, a stale revision or an expired budget leaves the session unchanged. `budget_ms` is 1 to 60000 ms and cooperative: an in-progress KiCad run can delay the reply. Only `commit` writes a board, after rechecking the selected revision.
 
 ## Verified routing plans
 
