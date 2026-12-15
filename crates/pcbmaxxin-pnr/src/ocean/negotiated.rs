@@ -1353,15 +1353,19 @@ impl<'a> Solver<'a> {
     }
 
     fn pair_score(&self, pair: [&Net; 2]) -> PairScore {
+        self.score_paths(pair.map(|net| (net.id, net.route.paths.as_slice())))
+    }
+
+    fn score_paths(&self, pair: [(u32, &[Path]); 2]) -> PairScore {
         // Score emitted copper, not grid samples: two branches may share
         // part of a line or an existing via.
         let mut tracks = Vec::new();
         let mut vias = Vec::new();
-        for net in pair {
-            let mut edges = Edges::new(&net.route.paths);
-            for path in &net.route.paths {
+        for (id, paths) in pair {
+            let mut edges = Edges::new(paths);
+            for path in paths {
                 path.emit(
-                    net.id,
+                    id,
                     &self.grid,
                     self.rules,
                     &mut tracks,
@@ -1372,7 +1376,7 @@ impl<'a> Solver<'a> {
         }
         PairScore::new(PairMetrics::measure(
             self.board,
-            pair.map(|n| n.id),
+            pair.map(|(id, _)| id),
             &tracks,
             &vias,
         ))
@@ -1981,6 +1985,8 @@ impl<'a> Solver<'a> {
         self.search.remaining = budget;
         self.retry_missing(nets, spacing, &fitted, None, &mut checks);
         if let Some((split, planes)) = detour_channels(&self.grid, self.board) {
+            let connected = |nets: &[Net]| nets.iter().map(|n| n.route.paths.len()).sum::<usize>();
+            let before = connected(nets);
             for pass in DETOURS {
                 let blocked = match pass.layers {
                     Channels::AvoidSplitPlanes => split,
@@ -1988,9 +1994,197 @@ impl<'a> Solver<'a> {
                 };
                 self.retry_missing(nets, spacing, &fitted, Some((pass, blocked)), &mut checks);
             }
+            if self.rules.pair_gap.is_none() && connected(nets) > before {
+                let available = self.search.remaining;
+                let allowance = available.min(16_000_000);
+                self.search.remaining = allowance;
+                self.balance_detours(nets, spacing, &mut checks, split);
+                self.search.remaining += available - allowance;
+            }
         }
         checks.report();
         self.search.remaining = previous - (budget - self.search.remaining);
+    }
+
+    // A long recovery path may lock its mate into an equally poor exit.
+    // Free both legs but freeze every unrelated route. Keep explicit gap
+    // fits out of this pass and share the remaining rescue budget.
+    fn balance_detours(
+        &mut self,
+        nets: &mut [Net],
+        spacing: &custom::Spacing,
+        checks: &mut custom::Checks,
+        split: u32,
+    ) {
+        let find = |id| {
+            nets.iter().position(|n| {
+                n.id == id
+                    && n.route.paths.len() == n.tasks.len()
+                    && n.tasks.len() <= 8
+                    && n.tasks.iter().all(|job| matches!(job.goal, Goal::Pin(_)))
+            })
+        };
+        let pairs: Vec<_> = differential_pairs(self.board)
+            .into_iter()
+            .filter_map(|(a, b)| Some((find(a)?, find(b)?)))
+            .collect();
+        // Gross outliers only. This is a geometric cleanup threshold,
+        // not an electrical delay tolerance or a replacement for pair fits.
+        const MIN_MISMATCH_MM: f64 = 10.;
+        for (a, b) in pairs {
+            if self.search.remaining == 0
+                || self.search.deadline.is_some_and(|d| Instant::now() >= d)
+            {
+                break;
+            }
+            let mut score = self.pair_score([&nets[a], &nets[b]]);
+            if score.mismatch < MIN_MISMATCH_MM {
+                continue;
+            }
+            let initial = score;
+            for [first, second] in [[a, b], [b, a]] {
+                for i in [first, second] {
+                    nets[i].route.occupy(&mut self.grid, false);
+                }
+                let candidate = self.pair_candidate([&nets[first], &nets[second]], score, split);
+                let mut prior = None;
+                if let Some(([lead, trail], next)) = candidate
+                    && self.same_plane_region([&lead, &trail], split)
+                {
+                    let old_first = std::mem::replace(&mut nets[first].route, lead);
+                    let old_second = std::mem::replace(&mut nets[second].route, trail);
+                    prior = Some(([old_first, old_second], next));
+                }
+                for i in [first, second] {
+                    nets[i].route.occupy(&mut self.grid, true);
+                }
+                if let Some((old, next)) = prior {
+                    if [first, second]
+                        .iter()
+                        .all(|&i| nets[i].conflicts(&self.grid).next().is_none())
+                        && spacing.check_exchange(
+                            self,
+                            nets,
+                            [first, second].into_iter(),
+                            None,
+                            checks,
+                        )
+                    {
+                        score = next;
+                    } else {
+                        for (i, route) in [first, second].into_iter().zip(old) {
+                            nets[i].route.occupy(&mut self.grid, false);
+                            route.occupy(&mut self.grid, true);
+                            nets[i].route = route;
+                        }
+                    }
+                }
+            }
+            if score.mismatch + 0.001 < initial.mismatch {
+                eprintln!(
+                    "[pair] {} mismatch {:.3} -> {:.3} mm",
+                    self.board.net_name_by_id[&nets[a].id], initial.mismatch, score.mismatch
+                );
+            }
+        }
+    }
+
+    // A layer with multiple pours can still have a continuous region
+    // along the pair. Reject samples at a split, in an overlap or outside
+    // the zone. Only KiCad refill can determine final plane connectivity.
+    fn same_plane_region(&self, pair: [&NetRoute; 2], split: u32) -> bool {
+        let mut owner = None;
+        for id in pair
+            .into_iter()
+            .flat_map(|route| &route.paths)
+            .flat_map(|path| &path.nodes)
+        {
+            let layer = id / self.grid.area;
+            if split & (1 << layer) == 0 {
+                continue;
+            }
+            let (x, y) = self.grid.xy(*id);
+            let mut owners = self.board.pours.iter().filter_map(|(&net, pours)| {
+                pours
+                    .iter()
+                    .any(|p| {
+                        p.layer == self.grid.layers[layer]
+                            && p.contains_disk(x, y, self.rules.width / 2.)
+                    })
+                    .then_some(net)
+            });
+            let Some(net) = owners.next() else {
+                return false;
+            };
+            if owners.next().is_some() || *owner.get_or_insert(net) != net {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn pair_leg(&mut self, net: &Net, reverse: bool, rules: &Rules) -> Option<Vec<Path>> {
+        let mut paths = self.route_tasks(net, &net.routable, Mode::Legal, reverse, rules);
+        if paths.len() != net.tasks.len() {
+            return None;
+        }
+        if let [path] = paths.as_mut_slice() {
+            path.straighten(self.grid.for_net(net.id), net.id);
+        }
+        Some(paths)
+    }
+
+    fn pair_candidate(
+        &mut self,
+        [first, second]: [&Net; 2],
+        old: PairScore,
+        split: u32,
+    ) -> Option<([NetRoute; 2], PairScore)> {
+        // Start on signal channels. Permit one more inner layer at a time
+        // rather than sending both legs across every split supply layer.
+        let channels = std::iter::once(split).chain(
+            (0..self.grid.layers.len())
+                .map(|i| 1 << i)
+                .filter(|bit| split & bit != 0)
+                .map(|bit| split ^ bit),
+        );
+        let mut best: Option<([NetRoute; 2], PairScore)> = None;
+        let mut rules = *self.rules;
+        rules.expansions = rules.expansions.min(75_000);
+        for blocked in channels {
+            rules.search.blocked_layers = blocked;
+            for weight in [12, 20, 30] {
+                rules.search.weight = weight;
+                for reverse in [false, true] {
+                    if self.search.remaining == 0
+                        || self.search.deadline.is_some_and(|d| Instant::now() >= d)
+                    {
+                        return best;
+                    }
+                    let Some(paths) = self.pair_leg(first, reverse, &rules) else {
+                        continue;
+                    };
+                    let lead = self.stamp_paths(first.id, paths);
+                    lead.occupy(&mut self.grid, true);
+                    for dir in [reverse, !reverse] {
+                        let Some(paths) = self.pair_leg(second, dir, &rules) else {
+                            continue;
+                        };
+                        let next = self.score_paths([(first.id, &lead.paths), (second.id, &paths)]);
+                        if next.improves(old)
+                            && next.length <= old.length + 1e-6
+                            && best
+                                .as_ref()
+                                .is_none_or(|(_, prior)| next.mismatch < prior.mismatch)
+                        {
+                            best = Some(([lead.clone(), self.stamp_paths(second.id, paths)], next));
+                        }
+                    }
+                    lead.occupy(&mut self.grid, false);
+                }
+            }
+        }
+        best
     }
 
     fn retry_missing(

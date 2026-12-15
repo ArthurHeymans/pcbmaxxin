@@ -92,7 +92,15 @@ A standalone solve retries missing branches after the spacing pass. On boards wi
 
 The rescue budget covers 300 million search expansions, including replacement branches. The extra passes share a separate limit of 512 spacing checks. The spatial index keeps the fixed pads and accepted routes. A trial replaces only the edited nets and restores their prior entries on rejection. The `orin_spacing_rollback_matches_full_scan` test compares each intermediate conflict set with a full scan. These are work limits, not wall-clock deadlines. Inspect `[negotiate]` and `[clearance]` in `ocean.log`.
 
-Compare `--quality` reports as well as opens. The detours favor connectivity and can add vias or increase length mismatch on unfitted pairs. A board that passes `compare_orin.py` can still have severe signal-integrity problems.
+When detours add connections, Ocean uses up to 16 million remaining expansions to retry complete, unfitted pairs with a trace length difference of at least 10 mm. It releases both legs, tries both orders and keeps unrelated nets fixed. A candidate may use one split layer if its sampled points stay in one pour region. This is a geometric heuristic. Only KiCad refill can establish the final connectivity of the pours. Explicit `--pair-gap` fits skip this cleanup.
+
+To compare pair cleanup against an earlier one-round run, use the same release binary to inspect both exports:
+
+```sh
+python3 -B benchmarks/compare_orin.py --balance-with "$BINARY" "$BEFORE" "$AFTER"
+```
+
+This mode permits equal open counts. It still rejects new findings or extra opens on any net. It also requires fewer vias, no increase in total trace length, lower worst mismatch below 10.5 mm and no loss or worse mismatch on any previously measured pair. Trace length excludes delay through vias. The threshold is a benchmark target, not an electrical tolerance. Check coupling, impedance and return paths separately.
 
 ## Agent routing loop
 
