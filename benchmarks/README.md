@@ -53,6 +53,23 @@ python3 benchmarks/check.py --boards "$EXTERNAL" --solver negotiated --timeout 1
 
 Keep these four development cases separate from the other six reserved projects. The second command normalizes legacy modules on staged copies. Compare the same normalization on both sides. A timeout counts as a failure. The ESP32-S3 case tests drill clearance near pads with local copper clearance overrides. Check `ocean.new_errors.hole_clearance` independently of opens and thermal issues. Use a longer timeout to diagnose geometry, not to replace a missed deadline.
 
+### Eight-layer Jetson Orin baseboard
+
+[Antmicro's baseboard](https://github.com/antmicro/jetson-orin-baseboard/tree/34f0e7f5fbca441191e20ed55d93cf8614e12bed) is an [Apache-2.0](https://github.com/antmicro/jetson-orin-baseboard/blob/34f0e7f5fbca441191e20ed55d93cf8614e12bed/LICENSE) design with 681 footprints, 1,345 original vias and 98 detected differential pairs. It includes USB, HDMI, PCIe and CSI interfaces. Keep the `.kicad_dru` file: it sets custom spacing rules that the negotiated router does not fully model.
+
+```sh
+export ORIN=$(mktemp -d)
+while read -r hash url; do
+  name=${url##*/}
+  curl -fsSL "$url" -o "$ORIN/$name" || exit 1
+  (cd "$ORIN" && printf '%s  %s\n' "$hash" "$name" | sha256sum -c -) || exit 1
+done < benchmarks/antmicro.sha256
+python3 -B benchmarks/check.py --boards "$ORIN" --solver negotiated --quality \
+  --rounds 1 --timeout 600 jetson-orin-baseboard
+```
+
+This is a stress test, not a passing regression. With KiCad 10.0.8 the pinned original had zero opens and 25 existing errors. The one-round run at `8dbb0aa6` left 200 KiCad opens and 132 new clearance errors. The command should exit nonzero while these remain. Compare reports by rule as well as by net. The solver's explicit connection count does not include connectivity through refilled pours. One round still includes legalization and rescue. Record longer runs separately.
+
 ## Agent routing loop
 
 ```sh
