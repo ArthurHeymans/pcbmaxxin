@@ -251,8 +251,7 @@ impl Window<'_> {
         let layers: Vec<_> = Grid::routing_layers(fixed)
             .map(|i| fixed.copper_layers[i].name.clone())
             .collect();
-        let mut circuit = Circuit::new(fixed, &layers, &self.goals, &Default::default(), &[], &[]);
-        circuit.set_clearance(self.rules.clearance);
+        let circuit = Circuit::for_preview(fixed, &layers, &self.goals, &self.rules);
         let before = circuit.measure(&fixed.segments, &fixed.vias);
         let available = |p| {
             let cell = self.base.at(p);

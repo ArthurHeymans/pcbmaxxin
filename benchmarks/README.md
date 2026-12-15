@@ -61,7 +61,7 @@ python3 -B benchmarks/check_agent.py --demo-root "$DEMOS"
 
 The ECC83 task asks for fewer bends on `Net-(P4-P1)` without adding vias or changing any other net. The test tries an invalid preference, rolls back a priority change, checks stale revisions and overwrite protection, and independently refills the committed board. It also checks a joint signal group. On a copy of that routed demo, the regional test cuts a trace, moves a neighbor into the gap and requires an explicit unlock to recover. It compares retained records byte for byte, measures the added copper against the boundary, checks timeout, lock and rollback behavior, then independently refills the result.
 
-Add `--neo path/to/routed.kicad_pcb` to probe the 340/341 Neo6502 result and check that a rejected `/A15` attempt returns machine-readable diagnostics. This is not a test of complete Neo6502 routing.
+Add `--neo path/to/routed.kicad_pcb` with the 340/341 Neo6502 checkpoint and matching project. The test probes `/A15`, checks a rejected single-net attempt, then reconnects the gap in a regional preview near pads with local clearance overrides. KiCad's refill finds new isolated copper. Both `verify` and `commit` must reject the preview without publishing a board or project files. See `neo.jsonl` in the output directory.
 
 ## Checkpoint regression
 

@@ -575,16 +575,8 @@ fn group(
                 });
             }
         }
-        let mut circuit = super::Circuit::new(
-            board,
-            &solver.grid.layers,
-            &goals,
-            &Default::default(),
-            &[],
-            &[],
-        );
+        let mut circuit = super::Circuit::for_preview(board, &solver.grid.layers, &goals, rules);
         circuit.lock(&board.segments, &board.vias);
-        circuit.set_clearance(rules.clearance);
         let state = circuit.measure(&tracks, &vias);
         let conflicts = state.conflicting_nets();
         if !conflicts.is_empty() {

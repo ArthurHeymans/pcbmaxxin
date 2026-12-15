@@ -133,7 +133,28 @@ def main():
             raise RuntimeError('invalid failure response') from err
         require(reply['blocked']['missing_branches'] and reply['suggested_request']['net'] == '/A15'
                 and reply['revision'] == 0 and reply['blocked']['probe']['blockers'], 'missing failure context')
-        print('Neo6502:', probe['blockers'][:2])
+        # The window needs three vias near SMD pads with 0.0508 mm local
+        # clearance. The project default of 0.20 mm would reject all three.
+        repair = {'op': 'repair', 'net': '/A15', 'region_mm': [118, 88, 162, 114],
+                  'movable_nets': ['/A14', r'/GPIO11\RW#', r'/GPIO27\SPI1_TX(MOSI)', '/A13',
+                                   r'/GPIO26\SPI1_SCK(CLK)', '/SWCLK', '/A12', '/GPIO1', '/GPIO7'],
+                  'preserve_outside': True, 'budget_ms': 60000}
+        dest = root/'neo-rejected.kicad_pcb'
+        commands = [repair, {'op': 'verify', 'revision': 1}, {'op': 'commit', 'revision': 1}]
+        result = subprocess.check_output([args.binary, 'preview', args.neo, '--stream', '--rounds', '110',
+                                          '--commit-output', dest], text=True, timeout=180,
+                                         input=''.join(json.dumps(cmd)+'\n' for cmd in commands))
+        (root/'neo.jsonl').write_text(result)
+        try:
+            preview, verify, commit = map(json.loads, result.splitlines())
+        except ValueError as err:
+            raise RuntimeError('invalid Neo6502 repair response') from err
+        require(preview['ok'] and preview['missing_after'] == 0 and not preview['verified'], preview)
+        for reply in (verify, commit):
+            require(not reply['ok'] and not reply['verified'] and reply['revision'] == 1 and
+                    'isolated_copper' in reply['error'], reply)
+        require(not list(root.glob('neo-rejected.*')), 'published a rejected repair or sidecar')
+        print('Neo6502: local repair', preview['attempts'][-1], preview['preview_seconds'])
 
 
 if __name__ == '__main__':

@@ -228,8 +228,19 @@ impl PreviewSession {
         fs::write(&scratch, &copper)?;
         let checked = crate::drc::refill_copy(&scratch)?;
         checked.validate_against(&before)?;
-        if matches!(candidate.origin, Origin::Repaired(_)) && !checked.no_new_findings(&before) {
-            return Err("regional repair introduced a new KiCad finding".into());
+        if matches!(candidate.origin, Origin::Repaired(_)) {
+            let findings: Vec<_> = checked
+                .new_findings(&before)
+                .take(8)
+                .map(|(kind, items)| format!("{kind}: {}", items.join(", ")))
+                .collect();
+            if !findings.is_empty() {
+                return Err(format!(
+                    "regional repair introduced new KiCad findings: {}",
+                    findings.join("; ")
+                )
+                .into());
+            }
         }
         let refilled = Board::load(&scratch)?;
         let copper = if matches!(candidate.origin, Origin::Repaired(_)) {
