@@ -171,11 +171,13 @@ impl Checked {
                     .get(net)
                     .is_some_and(|prior| pairs.len() <= prior.len())
             })
-            && self.no_new_findings(before)
+            && self.new_findings(before).next().is_none()
     }
 
-    pub(crate) fn no_new_findings(&self, before: &Self) -> bool {
-        self.violations.iter().all(|(item, n)| before.violations.get(item).is_some_and(|prior| n <= prior))
+    pub(crate) fn new_findings(&self, before: &Self) -> impl Iterator<Item = &(String, Vec<String>)> {
+        self.violations.iter().filter_map(|(item, n)| {
+            (*n > before.violations.get(item).copied().unwrap_or(0)).then_some(item)
+        })
     }
 }
 
