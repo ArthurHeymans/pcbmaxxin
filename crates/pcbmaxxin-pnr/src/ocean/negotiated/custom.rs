@@ -265,6 +265,16 @@ impl Spacing {
             .fold(0., f64::max)
     }
 
+    fn conflicts(&self, circuit: &Circuit<'_>, routes: &[(Vec<TrackSegment>, Vec<Via>)]) -> Nets {
+        let maximum = self.rules.iter().map(|(_, d)| *d).fold(0., f64::max);
+        circuit.spacing_conflicts(
+            routes.iter().flat_map(|r| &r.0),
+            routes.iter().flat_map(|r| &r.1),
+            maximum,
+            |a, b, l| self.gap(a, b, l),
+        )
+    }
+
     // Only affected nets pay for a mask. Neither this pass nor a failed
     // replacement can discard a branch of the legal input topology.
     pub(super) fn legalize(&self, solver: &mut Solver<'_>, nets: &mut [Net]) {
@@ -274,17 +284,8 @@ impl Spacing {
         let grid = &solver.grid;
         let layers = grid.layers.clone();
         let circuit = Circuit::new(solver.board, &layers, &[], &Default::default(), &[], &[]);
-        let maximum = self.rules.iter().map(|(_, d)| *d).fold(0., f64::max);
         let mut routes: Vec<_> = nets.iter().map(|n| emit(n, grid, solver.rules)).collect();
-        let conflicts = |routes: &[(Vec<TrackSegment>, Vec<Via>)]| {
-            circuit.spacing_conflicts(
-                routes.iter().flat_map(|r| &r.0),
-                routes.iter().flat_map(|r| &r.1),
-                maximum,
-                |a, b, l| self.gap(a, b, l),
-            )
-        };
-        let mut remaining = conflicts(&routes);
+        let mut remaining = self.conflicts(&circuit, &routes);
         if remaining.is_empty() {
             return;
         }
@@ -300,59 +301,27 @@ impl Spacing {
             }
             let grid = solver.grid.for_net(net.id);
             self.mask(grid, solver.rules, solver.board, &routes, net.id, &mut mask);
-            let mut replace: BTreeSet<_> = net
+            let (replace, kept) = net
                 .route
-                .paths
-                .iter()
-                .filter(|p| p.resources(grid).any(|r| mask.contains(r)))
-                .map(|p| p.task)
-                .collect();
+                .partition(grid, |p| p.resources(grid).any(|r| mask.contains(r)));
             if replace.is_empty() {
                 continue;
             }
-            // A later branch can reuse an earlier branch's drill without
-            // owning it. Move those dependent branches with their barrel.
-            loop {
-                let holes: BTreeSet<_> = net
-                    .route
-                    .paths
-                    .iter()
-                    .filter(|p| replace.contains(&p.task))
-                    .flat_map(|p| p.drills.iter().map(|d| d - grid.holes))
-                    .collect();
-                let count = replace.len();
-                for path in &net.route.paths {
-                    if path.nodes.iter().any(|i| holes.contains(&(i % grid.area))) {
-                        replace.insert(path.task);
-                    }
-                }
-                if count == replace.len() {
-                    break;
-                }
-            }
-            let kept: Vec<_> = net
-                .route
-                .paths
-                .iter()
-                .filter(|p| !replace.contains(&p.task))
-                .cloned()
-                .collect();
-            for p in &kept {
-                solver.search.reserve(grid, p, true);
-            }
-            let routable = std::mem::replace(&mut net.routable, replace.iter().copied().collect());
             net.route.occupy(&mut solver.grid, false);
             for reverse in [false, true] {
-                let mut trial = solver.propose(net, Mode::Restricted(&mask), reverse);
-                if trial.paths.len() != replace.len() {
+                let Some(trial) = solver.replace_branches(
+                    net,
+                    &replace,
+                    &kept,
+                    Mode::Restricted(&mask),
+                    reverse,
+                    solver.rules,
+                ) else {
                     continue;
-                }
-                trial.paths.extend(kept.iter().cloned());
-                trial.paths.sort_by_key(|p| p.task);
-                let prior =
-                    std::mem::replace(&mut net.route, solver.stamp_paths(net.id, trial.paths));
+                };
+                let prior = std::mem::replace(&mut net.route, trial);
                 routes[idx] = emit(net, &solver.grid, solver.rules);
-                let next = conflicts(&routes);
+                let next = self.conflicts(&circuit, &routes);
                 if !next.contains(&net.id) && next.is_subset(&remaining) {
                     remaining = next;
                     changed += 1;
@@ -361,10 +330,6 @@ impl Spacing {
                 net.route = prior;
                 routes[idx] = emit(net, &solver.grid, solver.rules);
             }
-            net.routable = routable;
-            for p in &kept {
-                solver.search.reserve(&solver.grid, p, false);
-            }
             net.route.occupy(&mut solver.grid, true);
         }
         eprintln!(
@@ -372,6 +337,34 @@ impl Spacing {
             initial,
             remaining.len()
         );
+    }
+
+    // A set of net IDs cannot distinguish two violations on the same
+    // pair. Check all edited participants, not just the target net, and
+    // reject the entire exchange if any still violate a class rule.
+    pub(super) fn permits(
+        &self,
+        solver: &Solver<'_>,
+        nets: &[Net],
+        mut edited: impl Iterator<Item = u32>,
+    ) -> bool {
+        if self.rules.is_empty() {
+            return true;
+        }
+        let circuit = Circuit::new(
+            solver.board,
+            &solver.grid.layers,
+            &[],
+            &Default::default(),
+            &[],
+            &[],
+        );
+        let routes: Vec<_> = nets
+            .iter()
+            .map(|n| emit(n, &solver.grid, solver.rules))
+            .collect();
+        let conflicts = self.conflicts(&circuit, &routes);
+        edited.all(|id| !conflicts.contains(&id))
     }
 
     fn mask(

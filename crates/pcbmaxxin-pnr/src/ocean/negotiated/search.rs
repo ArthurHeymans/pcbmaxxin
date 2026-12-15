@@ -204,7 +204,7 @@ fn pin_pressure(grid: &Grid, net: u32, pin: Pin) -> u32 {
     score
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(super) struct FixedCenters(BTreeMap<u32, Vec<usize>>);
 
 impl FixedCenters {
@@ -231,6 +231,8 @@ impl FixedCenters {
 
 pub(super) struct Search {
     pub(super) deadline: Option<std::time::Instant>,
+    // Shared across speculative paths and every blocker they displace.
+    pub(super) remaining: usize,
     cost: Vec<u32>,
     parent: Vec<u32>,
     touched: Vec<u32>,
@@ -252,6 +254,7 @@ impl Search {
     pub fn new(grid: &Grid) -> Self {
         Self {
             deadline: None,
+            remaining: usize::MAX,
             cost: vec![u32::MAX; grid.holes],
             parent: vec![u32::MAX; grid.holes],
             touched: vec![],
@@ -261,6 +264,17 @@ impl Search {
             fixed_centers: FixedCenters::default(),
             plane_at: vec![None; grid.area],
         }
+    }
+
+    // Preserve constraints, not the previous path's frontier or caches.
+    pub(super) fn fork(&self, grid: &Grid) -> Self {
+        let mut worker = Self::new(grid);
+        worker.deadline = self.deadline;
+        worker.remaining = self.remaining;
+        worker.fixed_centers.clone_from(&self.fixed_centers);
+        worker.own_centers.clone_from(&self.own_centers);
+        worker.own_holes.clone_from(&self.own_holes);
+        worker
     }
 
     pub(super) fn fixed_centers_mut(&mut self) -> &mut FixedCenters {
@@ -314,6 +328,10 @@ impl Search {
         mode: Mode,
         reverse: bool,
     ) -> Option<Path> {
+        let limit = rules.expansions.min(self.remaining);
+        if limit == 0 {
+            return None;
+        }
         self.heap.clear();
         for i in self.touched.drain(..) {
             self.cost[i as usize] = u32::MAX;
@@ -370,10 +388,10 @@ impl Search {
             {
                 return None;
             }
-            expanded += 1;
-            if expanded > rules.expansions {
+            if expanded == limit {
                 break;
             }
+            expanded += 1;
             let xy = id % area;
             let layer = id / area;
             let (x, y) = (xy % nx, xy / nx);
@@ -510,6 +528,7 @@ impl Search {
                 );
             }
         }
+        self.remaining -= expanded;
         let (mut id, plane) = end?;
         let mut path = Path::default();
         if plane {

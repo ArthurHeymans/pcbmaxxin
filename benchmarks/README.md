@@ -78,7 +78,15 @@ ORIN="$ORIN" cargo test -p pcbmaxxin-pnr orin_class_clearances -- --ignored
 
 Negotiated `ocean` reads the project's `.kicad_dru` for a final spacing pass. It handles positive `clearance` minima in mm between two named classes and the board's uncoupled track-to-track class rules, including `layer inner` and `layer outer`. Names and simple leading or trailing `*` patterns select class members. Pair exclusions use the inspector's name matching plus trailing `+` and `-`, not KiCad's electrical model. Unsupported netclass patterns or legacy class member lists disable this pass. It tries both search directions on affected branches, preserves shared drills, and skips recognized pair members when `--pair-gap` was requested. It keeps existing routes when a replacement would drop a branch. It does not interpret arbitrary expressions, area selectors, rule precedence, optimum widths or impedance constraints. Inspect `[clearance]` in `ocean.log` and the independent KiCad report. The pass is not used by the classic router, `plan` or `preview`.
 
-In the same one-round test with the custom pass, KiCad reported 200 opens and eight new clearance errors, seven on USB SuperSpeed and one on PoE. This is not a clean layout. The rule pass only addresses spacing, not missing routes.
+At `166ad456` the custom pass left 200 opens. The default KiCad report listed eight new clearance errors. KiCad can choose different representatives when tracks have multiple errors. Compare two `check.py --output` directories with a fresh refill and `--all-track-errors` on both exports:
+
+```sh
+python3 -B benchmarks/compare_orin.py "$BEFORE" "$AFTER"
+```
+
+This comparison requires fewer opens, no net with more opens, and no new finding by severity, type, item description and location. It measures progress, not a clean layout. Use `check.py` for the pass/fail result against the original design.
+
+For large conflicts, Ocean compares legalization orders before it tries to rescue missing connections. Set `RAYON_NUM_THREADS=1` to run the same comparison serially with less memory. A standalone solve retries missing branches after the spacing pass. It can move up to four blocking nets, keeps unrelated branches and refuses a change if any edited net would still violate a modeled class rule. Automatic refill trials skip this extra pass.
 
 ## Agent routing loop
 

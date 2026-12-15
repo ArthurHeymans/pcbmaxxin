@@ -17,7 +17,7 @@ use pcbmaxxin_core::{
     metrics::{PairMetrics, differential_pairs},
 };
 use search::{Mode, ProbeCosts, ProbePolicy, Search};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::time::Instant;
 
 type Point = (f64, f64);
@@ -787,6 +787,44 @@ impl NetRoute {
     fn used(&self) -> impl Iterator<Item = usize> + '_ {
         self.paths.iter().flat_map(Path::used)
     }
+    // A branch may cross layers on a barrel drilled by another branch.
+    // Move its dependents too, including any barrels they own in turn.
+    fn partition(&self, grid: &Grid, affected: impl Fn(&Path) -> bool) -> (Vec<usize>, Vec<Path>) {
+        let mut replace: BTreeSet<_> = self
+            .paths
+            .iter()
+            .filter(|p| affected(p))
+            .map(|p| p.task)
+            .collect();
+        loop {
+            let holes: HashSet<_> = self
+                .paths
+                .iter()
+                .filter(|p| replace.contains(&p.task))
+                .flat_map(|p| p.drills.iter().map(|d| d - grid.holes))
+                .collect();
+            let count = replace.len();
+            if holes.is_empty() {
+                break;
+            }
+            for path in &self.paths {
+                if path.nodes.iter().any(|i| holes.contains(&(i % grid.area))) {
+                    replace.insert(path.task);
+                }
+            }
+            if count == replace.len() {
+                break;
+            }
+        }
+        let kept = self
+            .paths
+            .iter()
+            .filter(|p| !replace.contains(&p.task))
+            .cloned()
+            .collect();
+        (replace.into_iter().collect(), kept)
+    }
+
     fn occupy(&self, grid: &mut Grid, add: bool) {
         for (cells, halo) in grid.banks_mut().zip(&self.halos) {
             for &id in halo {
@@ -1074,13 +1112,25 @@ impl<'a> Solver<'a> {
     }
 
     fn propose(&mut self, net: &Net, mode: Mode, reverse: bool) -> NetRoute {
+        let paths = self.route_tasks(net, &net.routable, mode, reverse, self.rules);
+        self.stamp_paths(net.id, paths)
+    }
+
+    fn route_tasks(
+        &mut self,
+        net: &Net,
+        tasks: &[usize],
+        mode: Mode,
+        reverse: bool,
+        rules: &Rules,
+    ) -> Vec<Path> {
         let grid = self.grid.for_net(net.id);
         let mut paths = Vec::new();
-        for &index in &net.routable {
+        for &index in tasks {
             let mut task = net.tasks[index];
             let mut attempt = |job: &Job| {
                 self.search
-                    .route(grid, self.board, self.rules, job, mode, reverse)
+                    .route(grid, self.board, rules, job, mode, reverse)
             };
             let path = attempt(&task).or_else(|| {
                 task.crossover.take()?;
@@ -1097,7 +1147,33 @@ impl<'a> Solver<'a> {
         for p in &paths {
             self.search.reserve(&self.grid, p, false);
         }
-        self.stamp_paths(net.id, paths)
+        paths
+    }
+
+    // The old route is off the grid. Retain the drill reservations of
+    // every untouched branch until the complete replacement is known.
+    fn replace_branches(
+        &mut self,
+        net: &Net,
+        tasks: &[usize],
+        kept: &[Path],
+        mode: Mode,
+        reverse: bool,
+        rules: &Rules,
+    ) -> Option<NetRoute> {
+        for p in kept {
+            self.search.reserve(&self.grid, p, true);
+        }
+        let mut paths = self.route_tasks(net, tasks, mode, reverse, rules);
+        for p in kept {
+            self.search.reserve(&self.grid, p, false);
+        }
+        if paths.len() != tasks.len() {
+            return None;
+        }
+        paths.extend_from_slice(kept);
+        paths.sort_by_key(|p| p.task);
+        Some(self.stamp_paths(net.id, paths))
     }
 
     fn stamp_paths(&mut self, net: u32, paths: Vec<Path>) -> NetRoute {
@@ -1666,8 +1742,7 @@ impl<'a> Solver<'a> {
         let mut orders = vec![forward];
         if competing > 1 {
             // Greedy legalization depends on which competing net moves first.
-            // Try contested-first and reversed orders, running rescue on each
-            // before comparing, and stop at the first complete legal candidate.
+            // Try contested-first and reversed orders as well as input order.
             let mut contested: Vec<_> = (0..nets.len()).collect();
             contested.sort_by_cached_key(|&i| {
                 let net = &nets[i];
@@ -1681,8 +1756,20 @@ impl<'a> Solver<'a> {
                 }
             }
         }
-        let connected =
-            |routes: &[NetRoute]| routes.iter().map(|r| r.paths.len()).sum::<usize>();
+        // With hundreds of contenders, rescue dominates the cost of each
+        // order. Rank the independent legal topologies first, then spend
+        // the rescue budget once. Keep bounded previews on their own grid.
+        const LARGE_CONTEST: usize = 128;
+        let defer_rescue = competing >= LARGE_CONTEST && self.search.deadline.is_none();
+        let cells = self.grid.views().map(|g| g.cells.len()).sum::<usize>();
+        // Match the multibank grid limit. Each worker copies cells,
+        // directed steps and search scratch, roughly 33 bytes per cell.
+        if defer_rescue && cells <= 16_000_000 && rayon::current_num_threads() > 1 {
+            self.select_parallel(nets, &orders);
+            self.rescue(nets);
+            return;
+        }
+        let connected = |routes: &[NetRoute]| routes.iter().map(|r| r.paths.len()).sum::<usize>();
         let mut best: Option<(usize, Vec<NetRoute>)> = None;
         for (pass, order) in orders.iter().enumerate() {
             if self
@@ -1696,7 +1783,9 @@ impl<'a> Solver<'a> {
                 self.restore(nets, saved);
             }
             self.legalize(nets, order);
-            self.rescue(nets);
+            if !defer_rescue {
+                self.rescue(nets);
+            }
             if complete(nets, &self.grid) {
                 return;
             }
@@ -1708,69 +1797,197 @@ impl<'a> Solver<'a> {
         }
         if let Some((_, routes)) = best {
             self.restore(nets, &routes);
+            if defer_rescue {
+                self.rescue(nets);
+            }
         } else {
             self.restore(nets, saved);
         }
     }
 
-    // Legalization can strand a pin behind a single movable wire. Try an
-    // entire replacement path, then reroute every net it displaced. Keep
-    // the exchange only if all affected nets are complete and conflict free.
+    // Workers own the grid they modify. Break ties in the same order as
+    // serial legalization, independent of which worker finishes first.
+    fn select_parallel(&mut self, nets: &mut [Net], orders: &[Vec<usize>]) {
+        use rayon::prelude::*;
+        let (_, _, routes) = orders
+            .par_iter()
+            .enumerate()
+            .map(|(index, order)| {
+                let mut worker = Solver {
+                    grid: self.grid.clone(),
+                    search: self.search.fork(&self.grid),
+                    stamp: vec![false; self.grid.cells.len()],
+                    board: self.board,
+                    rules: self.rules,
+                };
+                let mut trial = nets.to_vec();
+                worker.legalize(&mut trial, order);
+                let count = trial.iter().map(|n| n.route.paths.len()).sum::<usize>();
+                let routes = trial.into_iter().map(|n| n.route).collect::<Vec<_>>();
+                (std::cmp::Reverse(count), index, routes)
+            })
+            .min_by_key(|(count, index, _)| (*count, *index))
+            .unwrap();
+        self.restore(nets, &routes);
+    }
+
     fn rescue(&mut self, nets: &mut [Net]) {
         for idx in 0..nets.len() {
-            if nets[idx].route.paths.len() == nets[idx].routable.len() {
+            if nets[idx].route.paths.len() < nets[idx].routable.len() {
+                self.exchange(nets, idx, Exchange::Whole);
+            }
+        }
+    }
+
+    fn rescue_branches(&mut self, nets: &mut [Net], spacing: &custom::Spacing) {
+        let fitted: HashSet<_> = if self.rules.pair_gap.is_some() {
+            differential_pairs(self.board)
+                .into_iter()
+                .flat_map(|(a, b)| [a, b])
+                .collect()
+        } else {
+            HashSet::new()
+        };
+        // Bound the entire tail, not just individual attempts. An expansion
+        // budget keeps the selected copper independent of machine load.
+        const MAX_EXPANSIONS: usize = 128_000_000;
+        let previous = self.search.remaining;
+        let budget = previous.min(MAX_EXPANSIONS);
+        self.search.remaining = budget;
+        let before: usize = nets.iter().map(|n| n.route.paths.len()).sum();
+        'nets: for idx in 0..nets.len() {
+            let net = &nets[idx];
+            if fitted.contains(&net.id) || net.route.paths.len() == net.routable.len() {
                 continue;
             }
-            for reverse in [false, true] {
-                nets[idx].route.occupy(&mut self.grid, false);
-                let trial = self.propose(&nets[idx], Mode::Rescue(150), reverse);
-                if trial.paths.len() < nets[idx].routable.len() {
-                    nets[idx].route.occupy(&mut self.grid, true);
-                    continue;
+            let missing: Vec<_> = net
+                .routable
+                .iter()
+                .copied()
+                .filter(|&task| !net.route.paths.iter().any(|p| p.task == task))
+                .collect();
+            for task in missing {
+                if self.search.remaining == 0
+                    || self.search.deadline.is_some_and(|d| Instant::now() >= d)
+                {
+                    break 'nets;
                 }
-                trial.occupy(&mut self.grid, true);
-                let mut undo = vec![(idx, std::mem::replace(&mut nets[idx].route, trial))];
-                let blockers: Vec<_> = nets
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, n)| {
-                        (i != idx && n.conflicts(&self.grid).next().is_some()).then_some(i)
-                    })
-                    .collect();
-                let mut ok = blockers.len() <= 4;
-                if ok {
-                    for i in blockers {
-                        let net = &mut nets[i];
-                        net.route.occupy(&mut self.grid, false);
-                        let replacement = self.propose(net, Mode::Legal, reverse);
-                        replacement.occupy(&mut self.grid, true);
-                        undo.push((i, std::mem::replace(&mut net.route, replacement)));
-                        if net.route.paths.len() != net.routable.len() {
-                            ok = false;
-                            break;
+                self.exchange(
+                    nets,
+                    idx,
+                    Exchange::Branch {
+                        task,
+                        spacing,
+                        fitted: &fitted,
+                    },
+                );
+            }
+        }
+        let spent = budget - self.search.remaining;
+        self.search.remaining = previous - spent;
+        if spent != 0 {
+            let after: usize = nets.iter().map(|n| n.route.paths.len()).sum();
+            eprintln!(
+                "[negotiate] added {} branches in {spent} expansions",
+                after - before
+            );
+        }
+    }
+
+    // A speculative path can displace several neighbors. Both demand
+    // and routes must roll back together if any replacement fails.
+    fn exchange(&mut self, nets: &mut [Net], idx: usize, policy: Exchange<'_>) {
+        let mut rules = *self.rules;
+        let attempts: &[_] = match policy {
+            Exchange::Whole => &[(false, 150), (true, 150)],
+            Exchange::Branch { .. } => {
+                // Split one search budget across two prices and directions.
+                rules.expansions = rules.expansions.div_ceil(4);
+                &[(false, 60), (true, 60), (false, 150), (true, 150)]
+            }
+        };
+        for &(reverse, price) in attempts {
+            if self.search.remaining == 0
+                || self.search.deadline.is_some_and(|d| Instant::now() >= d)
+            {
+                return;
+            }
+            let target = &nets[idx];
+            target.route.occupy(&mut self.grid, false);
+            let (tasks, kept): (&[_], &[_]) = match &policy {
+                Exchange::Whole => (&target.routable, &[]),
+                Exchange::Branch { task, .. } => (std::slice::from_ref(task), &target.route.paths),
+            };
+            let Some(trial) =
+                self.replace_branches(target, tasks, kept, Mode::Rescue(price), reverse, &rules)
+            else {
+                target.route.occupy(&mut self.grid, true);
+                continue;
+            };
+            trial.occupy(&mut self.grid, true);
+            let mut undo = vec![(idx, std::mem::replace(&mut nets[idx].route, trial))];
+            let blockers: Vec<_> = nets
+                .iter()
+                .enumerate()
+                .filter_map(|(i, n)| {
+                    (i != idx && n.conflicts(&self.grid).next().is_some()).then_some(i)
+                })
+                .collect();
+            let mut ok = blockers.len() <= 4
+                && match policy {
+                    Exchange::Whole => true,
+                    Exchange::Branch { fitted, .. } => {
+                        blockers.iter().all(|&i| !fitted.contains(&nets[i].id))
+                    }
+                };
+            if ok {
+                for i in blockers {
+                    let net = &mut nets[i];
+                    net.route.occupy(&mut self.grid, false);
+                    let (tasks, kept) = match policy {
+                        Exchange::Whole => (net.routable.clone(), vec![]),
+                        Exchange::Branch { .. } => {
+                            let grid = self.grid.for_net(net.id);
+                            net.route
+                                .partition(grid, |p| p.used().any(|id| grid.cells[id].demand != 0))
                         }
+                    };
+                    let Some(replacement) =
+                        self.replace_branches(net, &tasks, &kept, Mode::Legal, reverse, self.rules)
+                    else {
+                        net.route.occupy(&mut self.grid, true);
+                        ok = false;
+                        break;
+                    };
+                    replacement.occupy(&mut self.grid, true);
+                    undo.push((i, std::mem::replace(&mut net.route, replacement)));
+                }
+            }
+            if ok
+                && undo.iter().all(|&(i, _)| {
+                    nets[i]
+                        .route
+                        .used()
+                        .all(|id| self.grid.for_net(nets[i].id).cells[id].demand == 1)
+                })
+                && match policy {
+                    Exchange::Whole => true,
+                    Exchange::Branch { spacing, .. } => {
+                        spacing.permits(self, nets, undo.iter().map(|&(i, _)| nets[i].id))
                     }
                 }
-                if ok
-                    && undo.iter().all(|&(i, _)| {
-                        nets[i]
-                            .route
-                            .used()
-                            .all(|id| self.grid.for_net(nets[i].id).cells[id].demand == 1)
-                    })
-                {
-                    eprintln!(
-                        "[negotiate] rescued {} with {} reroutes",
-                        self.board.net_name_by_id[&nets[idx].id],
-                        undo.len() - 1
-                    );
-                    break;
-                }
-                for (i, old) in undo {
-                    nets[i].route.occupy(&mut self.grid, false);
-                    old.occupy(&mut self.grid, true);
-                    nets[i].route = old;
-                }
+            {
+                eprintln!(
+                    "[negotiate] rescued {} with {} reroutes",
+                    self.board.net_name_by_id[&nets[idx].id],
+                    undo.len() - 1
+                );
+                break;
+            }
+            for (i, old) in undo {
+                nets[i].route.occupy(&mut self.grid, false);
+                old.occupy(&mut self.grid, true);
+                nets[i].route = old;
             }
         }
     }
@@ -1810,6 +2027,15 @@ impl<'a> Solver<'a> {
 }
 
 const RESTART: usize = 160;
+
+enum Exchange<'a> {
+    Whole,
+    Branch {
+        task: usize,
+        spacing: &'a custom::Spacing,
+        fitted: &'a HashSet<u32>,
+    },
+}
 
 enum Phase {
     Initial,
@@ -2124,6 +2350,11 @@ fn solve(
         return None;
     }
     custom.legalize(&mut solver, &mut nets);
+    // Automatic refill trials share a seed and already run a separate
+    // feedback loop. Only run this final search on standalone solves.
+    if seed.is_none() {
+        solver.rescue_branches(&mut nets, custom);
+    }
     // Each path stamps its own clearance once. Anything above one is a
     // contested wire or drill. Fail closed instead of exporting a short.
     if nets
