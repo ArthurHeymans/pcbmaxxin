@@ -943,6 +943,14 @@ impl Grid {
             self.freeze_copper(rules, chunk, &[], std::convert::identity);
         }
         self.freeze_copper(rules, &[], &board.vias, std::convert::identity);
+        self.restrict_region(rules, rect);
+        self.wider
+            .iter_mut()
+            .all(|grid| grid.freeze_region(board, rules, rect, deadline))
+            && std::time::Instant::now() < deadline
+    }
+
+    pub(super) fn restrict_region(&mut self, rules: &Rules, rect: Rect) {
         for xy in 0..self.area {
             let (x, y) = self.xy(xy);
             let margin = (x - rect.x0)
@@ -956,10 +964,6 @@ impl Grid {
                 self.cells[self.holes + xy].block(0);
             }
         }
-        self.wider
-            .iter_mut()
-            .all(|grid| grid.freeze_region(board, rules, rect, deadline))
-            && std::time::Instant::now() < deadline
     }
 
     pub(super) fn freeze_repairs(&mut self, rules: &Rules, repairs: &super::islands::Bridge) {

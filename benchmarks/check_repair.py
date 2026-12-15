@@ -51,17 +51,42 @@ def check_repair(binary, solved):
         except ValueError as error:
             raise RuntimeError('invalid repair response') from error
 
+    explore = {'op': 'explore', 'net': target, 'region_mm': rect, 'max_movable_nets': 1,
+               'candidates': 4, 'budget_ms': 3000}
+    scratch, probes = run(source, 'explore', [dict(explore, allowed_nets=[]),
+                                            dict(explore, max_movable_nets=0), explore,
+                                            {'op': 'diff'}, {'op': 'commit', 'revision': 0},
+                                            dict(explore, region_mm=[141, 118.75, 154.2, 131.25],
+                                                 allowed_nets=[neighbor])])
+    require(not scratch.exists() and not probes[4]['ok'] and not probes[3]['changed_nets'], probes)
+    require(all(p['revision'] == 0 and not p['verified'] for p in probes), probes)
+    require(all(p['ok'] and not p['candidates'] for p in probes[:2]), probes)
+    # The larger box allows either a fixed-copper detour or displacing
+    # the neighbor. The fixed route must rank first even though it is longer.
+    ranked = probes[5]['candidates']
+    require(len(ranked) >= 2 and len({c['geometry_id'] for c in ranked}) == len(ranked), probes[5])
+    require(not ranked[0]['request']['movable_nets'] and ranked[0]['diff']['removed'] == 0 and
+            any(c['diff']['removed'] > 0 for c in ranked[1:]), ranked)
+    require(probes[2]['candidates'], 'missing ECC83 repair')
+    option = probes[2]['candidates'][0]
+    require(option['request']['movable_nets'] == [neighbor], option)
     commands = [dict(repair, movable_nets=[]), dict(repair, preserve_outside=False),
                 dict(repair, region_mm=[145, 123.1, 150, 126]), dict(repair, budget_ms=1),
-                repair, {'op': 'diff'}, repair, {'op': 'rollback'}, {'op': 'diff'}, repair,
+                option['request'], {'op': 'diff'}, repair, {'op': 'rollback'}, {'op': 'diff'}, repair,
                 {'op': 'commit', 'revision': 1}, {'op': 'commit', 'revision': 3},
                 {'remaining': 'keep', 'tasks': [{'route': {'kind': 'signal', 'net': target}}]},
-                {'op': 'diff'}]
+                {'op': 'diff'}, explore, dict(explore, budget_ms=1), option['request'], {'op': 'diff'}]
     dest, replies = run(source, 'fixed', commands)
     require(all(not r['ok'] and r['revision'] == 0 for r in replies[:4]), replies[:4])
     require('budget' in replies[3]['error'], 'missing deadline rejection')
     trial = replies[4]
     require(trial['ok'] and not trial['verified'] and trial['missing_after'] == 0, trial)
+    require(trial['geometry_id'] == option['geometry_id'] and trial['diff'] == option['diff'],
+            'exploration and repair disagree')
+    require(not replies[14]['ok'] and 'no explicit target gap' in replies[14]['error'], replies[14])
+    require(not replies[15]['ok'] or replies[15]['timed_out'], replies[15])
+    require(not replies[16]['ok'] and 'stale' in replies[16]['error'], 'accepted stale repair')
+    require(replies[17] == replies[13], 'exploration changed a prior preview')
     require(not replies[6]['ok'] and replies[6]['revision'] == 1, 'repaired an already closed branch')
     require(replies[7]['revision'] == 2 and not replies[8]['changed_nets'], 'rollback lost original')
     require(not replies[10]['ok'] and replies[11]['verified'], 'revision guard failed')

@@ -396,6 +396,7 @@ fn staged_file(path: &std::path::Path) -> std::io::Result<tempfile::NamedTempFil
 enum Request {
     Apply { plan: serde_json::Value },
     Repair(pcbmaxxin_pnr::ocean::negotiated::plan::Repair),
+    Explore(pcbmaxxin_pnr::ocean::negotiated::plan::Explore),
     Score,
     Diff,
     Explain { net: String, #[serde(default)] layers: Vec<String> },
@@ -417,6 +418,7 @@ fn request(
     let mut report = match serde_json::from_str(line)? {
         Request::Apply { plan } => session.preview(&plan.to_string())?,
         Request::Repair(request) => session.repair(request)?,
+        Request::Explore(request) => session.explore(request)?,
         Request::Score => session.score()?,
         Request::Diff => session.diff()?,
         Request::Explain { net, layers } => session.explain(&net, &layers)?,
