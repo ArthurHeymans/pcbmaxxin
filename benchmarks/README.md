@@ -86,7 +86,13 @@ python3 -B benchmarks/compare_orin.py "$BEFORE" "$AFTER"
 
 This comparison requires fewer opens, no net with more opens, and no new finding by severity, type, item description and location. It measures progress, not a clean layout. Use `check.py` for the pass/fail result against the original design.
 
-For large conflicts, Ocean compares legalization orders before it tries to rescue missing connections. Set `RAYON_NUM_THREADS=1` to run the same comparison serially with less memory. A standalone solve retries missing branches after the spacing pass. It can move up to four blocking nets, keeps unrelated branches and refuses a change if any edited net would still violate a modeled class rule. Automatic refill trials skip this extra pass.
+For large conflicts, Ocean compares legalization orders before it tries to rescue missing connections. Workers share the table of fixed obstacles between grid points. Set `RAYON_NUM_THREADS=1` to run the same comparison serially with less memory.
+
+A standalone solve retries missing branches after the spacing pass. On boards with one clearance grid, a free inner layer and a split supply layer, Ocean tries up to four more passes. It avoids crossing split planes, gives failed exits a temporary penalty and can move up to eight blocking nets. It can retry spacing on the edited nets before accepting the exchange. If a displaced branch cannot be restored or an edited net still violates a modeled class rule, the exchange rolls back. Automatic refill trials skip branch rescue.
+
+The rescue budget covers 300 million search expansions, including replacement branches. The extra passes share a separate limit of 512 whole-board spacing scans. These are work limits, not wall-clock deadlines. Inspect `[negotiate]` and `[clearance]` in `ocean.log`.
+
+Compare `--quality` reports as well as opens. The detours favor connectivity and can add vias or increase length mismatch on unfitted pairs. A board that passes `compare_orin.py` can still have severe signal-integrity problems.
 
 ## Agent routing loop
 

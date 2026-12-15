@@ -12,6 +12,44 @@ use std::{
 
 type Nets = BTreeSet<u32>;
 
+// Maze expansions do not account for a whole-board spatial scan. Give
+// detour attempts a separate allowance and reuse their grid-sized mask.
+#[derive(Default)]
+pub(super) struct Checks {
+    scans: usize,
+    limit: Option<usize>,
+    elapsed: std::time::Duration,
+    mask: Option<ProbeCosts>,
+}
+
+impl Checks {
+    pub(super) fn bounded(limit: usize) -> Self {
+        Self {
+            limit: Some(limit),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn available(&self) -> bool {
+        self.limit.is_none_or(|limit| self.scans < limit)
+    }
+
+    pub(super) fn report(&self) {
+        if self.scans > 0 {
+            eprintln!(
+                "[clearance] {} detour scans and repairs in {:.3}s",
+                self.scans,
+                self.elapsed.as_secs_f64()
+            );
+        }
+    }
+}
+
+pub(super) struct Retry {
+    pub(super) rules: Rules,
+    pub(super) reverse: bool,
+}
+
 #[derive(Default)]
 pub(super) struct Spacing {
     rules: Vec<(Selector, f64)>,
@@ -278,21 +316,50 @@ impl Spacing {
     // Only affected nets pay for a mask. Neither this pass nor a failed
     // replacement can discard a branch of the legal input topology.
     pub(super) fn legalize(&self, solver: &mut Solver<'_>, nets: &mut [Net]) {
+        let (initial, changed, remaining) = self.sweep(
+            solver,
+            nets,
+            0..nets.len(),
+            solver.rules,
+            false,
+            &mut Checks::default(),
+        );
+        if initial > 0 {
+            eprintln!(
+                "[clearance] {initial} affected nets, {changed} replaced, {} still in conflict",
+                remaining.len()
+            );
+        }
+    }
+
+    // Rescue may change several nets at once. Only those in the undo log
+    // can move during its spacing retry, so rollback remains exact.
+    fn sweep(
+        &self,
+        solver: &mut Solver<'_>,
+        nets: &mut [Net],
+        indices: impl Iterator<Item = usize>,
+        rules: &Rules,
+        reverse: bool,
+        checks: &mut Checks,
+    ) -> (usize, usize, Nets) {
         if self.rules.is_empty() {
-            return;
+            return (0, 0, Nets::new());
         }
         let grid = &solver.grid;
         let layers = grid.layers.clone();
         let circuit = Circuit::new(solver.board, &layers, &[], &Default::default(), &[], &[]);
         let mut routes: Vec<_> = nets.iter().map(|n| emit(n, grid, solver.rules)).collect();
+        checks.scans += 1;
         let mut remaining = self.conflicts(&circuit, &routes);
-        if remaining.is_empty() {
-            return;
+        let mut indices = indices.peekable();
+        if remaining.is_empty() || indices.peek().is_none() {
+            return (remaining.len(), 0, remaining);
         }
         let initial = remaining.len();
-        let mut mask = ProbeCosts::new(grid);
         let mut changed = 0;
-        for (idx, net) in nets.iter_mut().enumerate() {
+        for idx in indices {
+            let net = &mut nets[idx];
             // An independent replacement must not undo explicit pair fitting.
             if !remaining.contains(&net.id)
                 || (solver.rules.pair_gap.is_some() && self.pairs.contains_key(&net.id))
@@ -300,7 +367,8 @@ impl Spacing {
                 continue;
             }
             let grid = solver.grid.for_net(net.id);
-            self.mask(grid, solver.rules, solver.board, &routes, net.id, &mut mask);
+            let mask = checks.mask.get_or_insert_with(|| ProbeCosts::new(grid));
+            self.mask(grid, rules, solver.board, &routes, net.id, mask);
             let (replace, kept) = net
                 .route
                 .partition(grid, |p| p.resources(grid).any(|r| mask.contains(r)));
@@ -308,19 +376,23 @@ impl Spacing {
                 continue;
             }
             net.route.occupy(&mut solver.grid, false);
-            for reverse in [false, true] {
+            for reverse in [reverse, !reverse] {
+                if checks.limit.is_some_and(|limit| checks.scans >= limit) {
+                    break;
+                }
                 let Some(trial) = solver.replace_branches(
                     net,
                     &replace,
                     &kept,
-                    Mode::Restricted(&mask),
+                    Mode::Restricted(mask),
                     reverse,
-                    solver.rules,
+                    rules,
                 ) else {
                     continue;
                 };
                 let prior = std::mem::replace(&mut net.route, trial);
                 routes[idx] = emit(net, &solver.grid, solver.rules);
+                checks.scans += 1;
                 let next = self.conflicts(&circuit, &routes);
                 if !next.contains(&net.id) && next.is_subset(&remaining) {
                     remaining = next;
@@ -332,39 +404,43 @@ impl Spacing {
             }
             net.route.occupy(&mut solver.grid, true);
         }
-        eprintln!(
-            "[clearance] {} affected nets, {changed} replaced, {} still in conflict",
-            initial,
-            remaining.len()
-        );
+        (initial, changed, remaining)
     }
 
     // A set of net IDs cannot distinguish two violations on the same
     // pair. Check all edited participants, not just the target net, and
     // reject the entire exchange if any still violate a class rule.
-    pub(super) fn permits(
+    pub(super) fn check_exchange(
         &self,
-        solver: &Solver<'_>,
-        nets: &[Net],
-        mut edited: impl Iterator<Item = u32>,
+        solver: &mut Solver<'_>,
+        nets: &mut [Net],
+        mut edited: impl Iterator<Item = usize> + Clone,
+        retry: Option<Retry>,
+        checks: &mut Checks,
     ) -> bool {
         if self.rules.is_empty() {
             return true;
         }
-        let circuit = Circuit::new(
-            solver.board,
-            &solver.grid.layers,
-            &[],
-            &Default::default(),
-            &[],
-            &[],
-        );
-        let routes: Vec<_> = nets
-            .iter()
-            .map(|n| emit(n, &solver.grid, solver.rules))
-            .collect();
-        let conflicts = self.conflicts(&circuit, &routes);
-        edited.all(|id| !conflicts.contains(&id))
+        let (_, _, conflicts) = match retry {
+            Some(Retry { rules, reverse }) => {
+                if !checks.available() {
+                    return false;
+                }
+                let start = std::time::Instant::now();
+                let result = self.sweep(solver, nets, edited.clone(), &rules, reverse, checks);
+                checks.elapsed += start.elapsed();
+                result
+            }
+            None => self.sweep(
+                solver,
+                nets,
+                std::iter::empty(),
+                solver.rules,
+                false,
+                &mut Checks::default(),
+            ),
+        };
+        edited.all(|i| !conflicts.contains(&nets[i].id))
     }
 
     fn mask(

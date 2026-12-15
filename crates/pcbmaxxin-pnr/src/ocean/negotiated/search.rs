@@ -356,10 +356,15 @@ impl Search {
             Goal::Pin(p) => Some((p.cell % nx, p.cell / nx)),
             Goal::Plane => None,
         };
+        // Late proposals trade optimality for reach. Keep the legal
+        // reroute of a displaced neighbor less directional than the probe.
+        let weight = rules.search.weight;
+        let via_penalty = rules.search.via_pressure;
+        let blocked = |layer: usize| rules.search.blocked_layers & (1 << layer) != 0;
         let estimate = |x: usize, y: usize| {
             target.map_or(0, |(tx, ty)| {
                 let (dx, dy) = (tx.abs_diff(x) as u32, ty.abs_diff(y) as u32);
-                (10 * dx.max(dy) + 4 * dx.min(dy)) * 6 / 5
+                (10 * dx.max(dy) + 4 * dx.min(dy)) * weight / 10
             })
         };
         for layer in 0..grid.layers.len() {
@@ -416,7 +421,7 @@ impl Search {
                 Some(0)
             } else if self.own_holes[xy] == 0 {
                 mode.price(grid.holes + xy, grid.cells[grid.holes + xy], net)
-                    .map(|p| p * 10)
+                    .map(|p| p * via_penalty)
             } else {
                 None
             };
@@ -448,7 +453,7 @@ impl Search {
                             rules.via_steps
                         };
                         for other in 0..grid.layers.len() {
-                            if other == layer {
+                            if other == layer || blocked(other) {
                                 continue;
                             }
                             let v = other * area + xy;
@@ -461,6 +466,9 @@ impl Search {
                         }
                     }
                 }
+            }
+            if blocked(layer) {
+                continue;
             }
             let layer_cost = g + grid.plane_cost[layer];
             let mut candidates = if x > 0 && x + 1 < nx && y > 0 && y + 1 < grid.ny {

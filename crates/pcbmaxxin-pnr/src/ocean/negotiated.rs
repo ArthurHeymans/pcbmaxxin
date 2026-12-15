@@ -134,8 +134,124 @@ impl ClearanceClasses {
     }
 }
 
+// Retry increasingly direct escapes through the remaining signal layers.
+// Weights are in tenths. Via costs are equivalent wire lengths in mm.
+// These are search prices, never changes to copper dimensions or spacing.
+#[derive(Debug)]
+struct Detour {
+    target_weight: u32,
+    neighbor_weight: u32,
+    via_mm: f64,
+    via_pressure: u32,
+    prices: &'static [u32],
+    max_blockers: usize,
+    expansions: [usize; 2],
+    budget: usize,
+    layers: Channels,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Channels {
+    AvoidSplitPlanes,
+    AvoidLargePlanes,
+}
+
+// A small local pour does not turn an otherwise usable signal layer into
+// a plane. Sample the outline at coarse pitch only to choose search lanes;
+// the ordinary grid still decides whether each step and drill is legal.
+fn detour_channels(grid: &Grid, board: &Board) -> Option<(u32, u32)> {
+    if grid.views().count() != 1 {
+        return None;
+    }
+    let mut free = false;
+    let mut split = 0;
+    let mut large = 0;
+    for (i, layer) in grid.layers.iter().enumerate() {
+        if matches!(layer.as_str(), "F.Cu" | "B.Cu") {
+            continue;
+        }
+        let mut owners = board
+            .zone_layers_by_net
+            .values()
+            .filter(|ls| ls.contains(layer));
+        if owners.next().is_none() {
+            free = true;
+        } else if owners.next().is_some() {
+            split |= 1 << i;
+        } else {
+            let pitch = board.outline.width().max(board.outline.height()) / 64.;
+            let width = (board.outline.width() / pitch).ceil() as usize;
+            let height = (board.outline.height() / pitch).ceil() as usize;
+            let origin = (board.outline.x0 + pitch / 2., board.outline.y0 + pitch / 2.);
+            let mut cells = vec![false; width * height];
+            for pour in board.pours.values().flatten().filter(|p| p.layer == *layer) {
+                pour.rasterize(origin, pitch, width, &mut cells);
+            }
+            if cells.iter().filter(|&&b| b).count() * 2 >= cells.len() {
+                large |= 1 << i;
+            }
+        }
+    }
+    (free && split != 0).then_some((split, split | large))
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SearchCosts {
+    weight: u32,
+    via_pressure: u32,
+    blocked_layers: u32,
+}
+
+const DETOURS: &[Detour] = &[
+    Detour {
+        target_weight: 18,
+        neighbor_weight: 15,
+        via_mm: 1.235,
+        via_pressure: 3,
+        prices: &[35, 100, 170],
+        max_blockers: 4,
+        expansions: [100_000, 80_000],
+        budget: 80_000_000,
+        layers: Channels::AvoidSplitPlanes,
+    },
+    Detour {
+        target_weight: 30,
+        neighbor_weight: 24,
+        via_mm: 2.0,
+        via_pressure: 10,
+        prices: &[110, 250, 450],
+        max_blockers: 4,
+        expansions: [85_000, 60_000],
+        budget: 48_000_000,
+        layers: Channels::AvoidSplitPlanes,
+    },
+    Detour {
+        target_weight: 40,
+        neighbor_weight: 25,
+        via_mm: 0.71,
+        via_pressure: 2,
+        prices: &[35, 80, 170, 290, 450],
+        max_blockers: 6,
+        expansions: [65_000, 70_000],
+        budget: 60_000_000,
+        layers: Channels::AvoidSplitPlanes,
+    },
+    Detour {
+        target_weight: 50,
+        neighbor_weight: 30,
+        via_mm: 0.475,
+        via_pressure: 1,
+        prices: &[20, 50, 100, 200, 400, 700],
+        max_blockers: 8,
+        expansions: [50_000, 55_000],
+        budget: 44_000_000,
+        layers: Channels::AvoidLargePlanes,
+    },
+];
+
 #[derive(Clone, Copy, Debug)]
 pub struct Rules {
+    search: SearchCosts,
     classes: Option<ClearanceClasses>,
     pad_floor: f64,
     lead_phase: [Option<f64>; 2],
@@ -410,6 +526,11 @@ impl Rules {
             }),
             drill_spacing: min("min_hole_to_hole", 0.25),
             pitch,
+            search: SearchCosts {
+                weight: 12,
+                via_pressure: 10,
+                blocked_layers: 0,
+            },
             via_steps: (20. / pitch).round() as u32,
             expansions: 400_000,
         })
@@ -1850,9 +1971,34 @@ impl<'a> Solver<'a> {
         };
         // Bound the entire tail, not just individual attempts. An expansion
         // budget keeps the selected copper independent of machine load.
-        const MAX_EXPANSIONS: usize = 128_000_000;
         let previous = self.search.remaining;
-        let budget = previous.min(MAX_EXPANSIONS);
+        let budget = previous.min(300_000_000);
+        self.search.remaining = budget;
+        let mut checks = custom::Checks::bounded(512);
+        self.retry_missing(nets, spacing, &fitted, None, &mut checks);
+        if let Some((split, planes)) = detour_channels(&self.grid, self.board) {
+            for pass in DETOURS {
+                let blocked = match pass.layers {
+                    Channels::AvoidSplitPlanes => split,
+                    Channels::AvoidLargePlanes => planes,
+                };
+                self.retry_missing(nets, spacing, &fitted, Some((pass, blocked)), &mut checks);
+            }
+        }
+        checks.report();
+        self.search.remaining = previous - (budget - self.search.remaining);
+    }
+
+    fn retry_missing(
+        &mut self,
+        nets: &mut [Net],
+        spacing: &custom::Spacing,
+        fitted: &HashSet<u32>,
+        detour: Option<(&Detour, u32)>,
+        checks: &mut custom::Checks,
+    ) {
+        let previous = self.search.remaining;
+        let budget = previous.min(detour.map_or(128_000_000, |(pass, _)| pass.budget));
         self.search.remaining = budget;
         let before: usize = nets.iter().map(|n| n.route.paths.len()).sum();
         'nets: for idx in 0..nets.len() {
@@ -1868,6 +2014,7 @@ impl<'a> Solver<'a> {
                 .collect();
             for task in missing {
                 if self.search.remaining == 0
+                    || !checks.available()
                     || self.search.deadline.is_some_and(|d| Instant::now() >= d)
                 {
                     break 'nets;
@@ -1878,7 +2025,9 @@ impl<'a> Solver<'a> {
                     Exchange::Branch {
                         task,
                         spacing,
-                        fitted: &fitted,
+                        fitted,
+                        detour,
+                        checks,
                     },
                 );
             }
@@ -1896,21 +2045,50 @@ impl<'a> Solver<'a> {
 
     // A speculative path can displace several neighbors. Both demand
     // and routes must roll back together if any replacement fails.
-    fn exchange(&mut self, nets: &mut [Net], idx: usize, policy: Exchange<'_>) {
+    fn exchange(&mut self, nets: &mut [Net], idx: usize, mut policy: Exchange<'_>) {
         let mut rules = *self.rules;
-        let attempts: &[_] = match policy {
-            Exchange::Whole => &[(false, 150), (true, 150)],
-            Exchange::Branch { .. } => {
-                // Split one search budget across two prices and directions.
+        let mut blocker = rules;
+        let mut max_blockers = 4;
+        let prices: &[u32] = match policy {
+            Exchange::Whole => &[150],
+            Exchange::Branch { detour: None, .. } => {
                 rules.expansions = rules.expansions.div_ceil(4);
-                &[(false, 60), (true, 60), (false, 150), (true, 150)]
+                &[60, 150]
+            }
+            Exchange::Branch {
+                detour: Some((pass, blocked_layers)),
+                ..
+            } => {
+                rules.search = SearchCosts {
+                    weight: pass.target_weight,
+                    via_pressure: pass.via_pressure,
+                    blocked_layers,
+                };
+                rules.via_steps = (10. * pass.via_mm / rules.pitch).round().max(1.) as u32;
+                rules.expansions = pass.expansions[0];
+                blocker = rules;
+                blocker.search.weight = pass.neighbor_weight;
+                blocker.expansions = pass.expansions[1];
+                max_blockers = pass.max_blockers;
+                pass.prices
             }
         };
-        for &(reverse, price) in attempts {
+        let late = matches!(
+            policy,
+            Exchange::Branch {
+                detour: Some(_),
+                ..
+            }
+        );
+        let mut history = Vec::new();
+        for (price, reverse) in prices
+            .iter()
+            .flat_map(|&price| [(price, false), (price, true)])
+        {
             if self.search.remaining == 0
                 || self.search.deadline.is_some_and(|d| Instant::now() >= d)
             {
-                return;
+                break;
             }
             let target = &nets[idx];
             target.route.occupy(&mut self.grid, false);
@@ -1933,7 +2111,8 @@ impl<'a> Solver<'a> {
                     (i != idx && n.conflicts(&self.grid).next().is_some()).then_some(i)
                 })
                 .collect();
-            let mut ok = blockers.len() <= 4
+            let mut failed = None;
+            let mut ok = blockers.len() <= max_blockers
                 && match policy {
                     Exchange::Whole => true,
                     Exchange::Branch { fitted, .. } => {
@@ -1952,9 +2131,26 @@ impl<'a> Solver<'a> {
                                 .partition(grid, |p| p.used().any(|id| grid.cells[id].demand != 0))
                         }
                     };
-                    let Some(replacement) =
-                        self.replace_branches(net, &tasks, &kept, Mode::Legal, reverse, self.rules)
-                    else {
+                    let start = self.search.remaining;
+                    let mut replacement =
+                        self.replace_branches(net, &tasks, &kept, Mode::Legal, reverse, &blocker);
+                    // A long approach can exhaust its budget before it
+                    // reaches a narrow exit. Search out of that exit first.
+                    if replacement.is_none()
+                        && late
+                        && start - self.search.remaining >= blocker.expansions
+                    {
+                        replacement = self.replace_branches(
+                            net,
+                            &tasks,
+                            &kept,
+                            Mode::Legal,
+                            !reverse,
+                            &blocker,
+                        );
+                    }
+                    let Some(replacement) = replacement else {
+                        failed = Some(i);
                         net.route.occupy(&mut self.grid, true);
                         ok = false;
                         break;
@@ -1970,10 +2166,25 @@ impl<'a> Solver<'a> {
                         .used()
                         .all(|id| self.grid.for_net(nets[i].id).cells[id].demand == 1)
                 })
-                && match policy {
+                && match &mut policy {
                     Exchange::Whole => true,
-                    Exchange::Branch { spacing, .. } => {
-                        spacing.permits(self, nets, undo.iter().map(|&(i, _)| nets[i].id))
+                    Exchange::Branch {
+                        spacing, checks, ..
+                    } => {
+                        let repair = late.then_some(custom::Retry {
+                            rules: Rules {
+                                expansions: 80_000,
+                                ..rules
+                            },
+                            reverse,
+                        });
+                        spacing.check_exchange(
+                            self,
+                            nets,
+                            undo.iter().map(|&(i, _)| i),
+                            repair,
+                            checks,
+                        )
                     }
                 }
             {
@@ -1984,11 +2195,58 @@ impl<'a> Solver<'a> {
                 );
                 break;
             }
+            // Do not repeatedly choose the same blocked pin exit. Charge
+            // only the speculative branch where it met the failed blocker.
+            if let Exchange::Branch {
+                task,
+                detour: Some(_),
+                ..
+            } = policy
+            {
+                self.charge_exit(
+                    &nets[idx].route,
+                    task,
+                    failed.map(|i| &nets[i].route),
+                    &mut history,
+                );
+            }
             for (i, old) in undo {
                 nets[i].route.occupy(&mut self.grid, false);
                 old.occupy(&mut self.grid, true);
                 nets[i].route = old;
             }
+        }
+        for (id, prior) in history.into_iter().rev() {
+            self.grid.cells[id].history = prior;
+        }
+    }
+
+    fn charge_exit(
+        &mut self,
+        route: &NetRoute,
+        task: usize,
+        failed: Option<&NetRoute>,
+        history: &mut Vec<(usize, u16)>,
+    ) {
+        debug_assert_eq!(self.grid.views().count(), 1);
+        let halo = failed.map(|n| n.halos[0].as_slice()).unwrap_or_default();
+        for &id in halo {
+            self.stamp[id as usize] = true;
+        }
+        for id in route
+            .paths
+            .iter()
+            .filter(|p| p.task == task)
+            .flat_map(Path::used)
+        {
+            let cell = &mut self.grid.cells[id];
+            if cell.demand > 1 && (failed.is_none() || self.stamp[id]) {
+                history.push((id, cell.history));
+                cell.history = cell.history.saturating_add(300);
+            }
+        }
+        for &id in halo {
+            self.stamp[id as usize] = false;
         }
     }
 
@@ -2034,6 +2292,8 @@ enum Exchange<'a> {
         task: usize,
         spacing: &'a custom::Spacing,
         fitted: &'a HashSet<u32>,
+        detour: Option<(&'a Detour, u32)>,
+        checks: &'a mut custom::Checks,
     },
 }
 
