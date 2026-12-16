@@ -10,7 +10,7 @@ fn nm(v: f64) -> i64 {
     (v * 1e6).round() as i64
 }
 
-#[derive(Ord, PartialOrd, Eq, PartialEq)]
+#[derive(Ord, PartialOrd, Eq, PartialEq, Serialize)]
 enum Record {
     Track(String, Point, Point, i64),
     Via(Point, i64, i64, Option<String>, Vec<String>),
@@ -96,8 +96,40 @@ pub fn score(board: &Board) -> Value {
 }
 
 pub fn diff(before: &Board, after: &Board) -> Value {
+    compare(&inventory(before), &inventory(after)).1
+}
+
+pub(super) struct Assessment {
+    pub geometry: blake3::Hash,
+    pub removed: usize,
+    pub vias: usize,
+    pub length_nm: i64,
+    pub diff: Value,
+}
+
+pub(super) fn assess(before: &Board, after: &Board) -> Assessment {
     let (a, b) = (inventory(before), inventory(after));
-    let (old, new) = (total(&a), total(&b));
+    let totals = total(&b);
+    let (removed, diff) = compare(&a, &b);
+    // Hash canonical records, not metrics: two detours can have the same
+    // length and bend count but put their copper in different places.
+    let mut hasher = blake3::Hasher::new();
+    for (name, copper) in &b {
+        for (record, count) in &copper.records {
+            serde_json::to_writer(&mut hasher, &(name, record, count)).expect("copper record");
+        }
+    }
+    Assessment {
+        geometry: hasher.finalize(),
+        removed,
+        vias: totals.vias,
+        length_nm: nm(totals.track_mm),
+        diff,
+    }
+}
+
+fn compare(a: &Inventory, b: &Inventory) -> (usize, Value) {
+    let (old, new) = (total(a), total(b));
     let mut changed = BTreeMap::new();
     let mut removed = 0;
     let mut added = 0;
@@ -121,8 +153,9 @@ pub fn diff(before: &Board, after: &Board) -> Value {
             json!({"before":x,"after":y,"removed":lost,"added":gained}),
         );
     }
-    json!({"verified":false,"scope":"segments_and_vias","before":old,"after":new,
+    let report = json!({"verified":false,"scope":"segments_and_vias","before":old,"after":new,
         "delta":{"track_mm":new.track_mm-old.track_mm,"vias":new.vias as i64-old.vias as i64,
         "bends":new.bends as i64-old.bends as i64,"segments":new.segments as i64-old.segments as i64},
-        "removed":removed,"added":added,"unchanged":old.segments+old.vias-removed,"changed_nets":changed})
+        "removed":removed,"added":added,"unchanged":old.segments+old.vias-removed,"changed_nets":changed});
+    (removed, report)
 }

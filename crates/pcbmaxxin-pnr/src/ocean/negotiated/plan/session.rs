@@ -129,31 +129,52 @@ impl PreviewSession {
         Ok(report)
     }
 
-    pub fn repair(&mut self, request: super::Repair) -> Result<serde_json::Value> {
-        let start = Instant::now();
-        let deadline = request.deadline(start)?;
+    fn check_source(&self) -> Result<()> {
         if rules(&self.input)? != self.rules
             || fs::read(&self.input)? != self.source.doc.cst().to_lossless_string().as_bytes()
         {
             return Err("board or rules changed; restart the preview session".into());
         }
+        Ok(())
+    }
+
+    pub fn explore(&self, request: super::Explore) -> Result<serde_json::Value> {
+        let start = Instant::now();
+        self.check_source()?;
+        let plan = self.last.as_ref().and_then(|old| old.origin.plan());
+        request.run(
+            &self.current()?,
+            &self.input,
+            self.rounds,
+            start,
+            self.revision,
+            plan.map(Arc::as_ref),
+        )
+    }
+
+    pub fn repair(&mut self, request: super::Repair) -> Result<serde_json::Value> {
+        let start = Instant::now();
+        if request.revision.is_some_and(|r| r != self.revision) {
+            return Err("stale preview revision".into());
+        }
+        let deadline = request.deadline(start)?;
+        self.check_source()?;
         let current = self.current()?;
         let super::repair::Candidate {
             board: actual,
             export,
             mut report,
+            ..
         } = request.run(&current, &self.input, self.rounds, deadline)?;
         let plan = self
             .last
             .as_ref()
             .and_then(|old| old.origin.plan())
             .cloned();
-        if let Some(active) = &plan {
-            for task in &active.tasks {
-                task.geometry(&actual)?;
-            }
-        }
-        report["diff"] = super::diff(&current, &actual);
+        super::repair::check_plan(plan.as_deref(), &actual)?;
+        let assessment = super::score::assess(&current, &actual);
+        report["diff"] = assessment.diff;
+        report["geometry_id"] = assessment.geometry.to_string().into();
         if Instant::now() >= deadline {
             return Err("repair budget exhausted".into());
         }

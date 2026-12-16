@@ -133,12 +133,23 @@ def main():
             raise RuntimeError('invalid failure response') from err
         require(reply['blocked']['missing_branches'] and reply['suggested_request']['net'] == '/A15'
                 and reply['revision'] == 0 and reply['blocked']['probe']['blockers'], 'missing failure context')
-        # The window needs three vias near SMD pads with 0.0508 mm local
-        # clearance. The project default of 0.20 mm would reject all three.
-        repair = {'op': 'repair', 'net': '/A15', 'region_mm': [118, 88, 162, 114],
-                  'movable_nets': ['/A14', r'/GPIO11\RW#', r'/GPIO27\SPI1_TX(MOSI)', '/A13',
-                                   r'/GPIO26\SPI1_SCK(CLK)', '/SWCLK', '/A12', '/GPIO1', '/GPIO7'],
-                  'preserve_outside': True, 'budget_ms': 60000}
+        # No supplied neighbors or coordinates. The winning window needs
+        # three vias near SMD pads with 0.0508 mm local clearance.
+        explore = {'op': 'explore', 'net': '/A15', 'max_movable_nets': 12,
+                   'candidates': 1, 'budget_ms': 60000}
+        search = subprocess.check_output([args.binary, 'preview', args.neo, '--stream', '--rounds', '110'],
+                                         input=json.dumps(explore)+'\n', text=True, timeout=100)
+        (root/'neo-explore.jsonl').write_text(search)
+        try:
+            report = json.loads(search)
+        except ValueError as err:
+            raise RuntimeError('invalid Neo6502 exploration response') from err
+        require(report['ok'] and report['revision'] == 0 and not report['verified'] and
+                len(report['candidates']) == 1, report)
+        candidate = report['candidates'][0]
+        repair = candidate['request']
+        require(repair['op'] == 'repair' and repair['preserve_outside'] and
+                len(repair['movable_nets']) <= explore['max_movable_nets'], repair)
         dest = root/'neo-rejected.kicad_pcb'
         commands = [repair, {'op': 'verify', 'revision': 1}, {'op': 'commit', 'revision': 1}]
         result = subprocess.check_output([args.binary, 'preview', args.neo, '--stream', '--rounds', '110',
@@ -150,6 +161,8 @@ def main():
         except ValueError as err:
             raise RuntimeError('invalid Neo6502 repair response') from err
         require(preview['ok'] and preview['missing_after'] == 0 and not preview['verified'], preview)
+        require(candidate['geometry_id'] == preview['geometry_id'] and candidate['diff'] == preview['diff'],
+                'replay changed Neo6502 copper')
         for reply in (verify, commit):
             require(not reply['ok'] and not reply['verified'] and reply['revision'] == 1 and
                     'isolated_copper' in reply['error'], reply)
