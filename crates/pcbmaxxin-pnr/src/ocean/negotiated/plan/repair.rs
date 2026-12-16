@@ -9,6 +9,7 @@ use super::{
     Board, Goal, Knobs, Net, Path, Result, Rules, Solver, Value, json, resolve, selected_requests,
 };
 mod explore;
+mod zones;
 pub use explore::Explore;
 
 use pcbmaxxin_core::{CopperSelection, Rect, TrackSegment};
@@ -38,7 +39,20 @@ pub(super) struct Candidate {
     pub export: tempfile::NamedTempFile,
     pub board: Board,
     pub report: Value,
+    pub patch: Patch,
     missing: usize,
+}
+
+// Keep the displaced records, not another copy of the input board. Undo
+// can discard the earlier preview without invalidating this repair.
+pub(super) struct Patch {
+    region: Rect,
+    rules: Rules,
+    goals: Vec<Pin2Pin>,
+    retained_tracks: usize,
+    retained_vias: usize,
+    old_tracks: Vec<TrackSegment>,
+    old_vias: Vec<super::super::Via>,
 }
 
 enum Trial {
@@ -466,6 +480,27 @@ impl Window<'_> {
                 board,
                 export,
                 missing: after.target_gaps(),
+                patch: Patch {
+                    region: self.region,
+                    rules: self.rules,
+                    goals: self.goals.clone(),
+                    retained_tracks: keep,
+                    retained_vias: keep_vias,
+                    old_tracks: fixed
+                        .segments
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| cut.segments.contains(i))
+                        .map(|(_, s)| s.clone())
+                        .collect(),
+                    old_vias: fixed
+                        .vias
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| cut.vias.contains(i))
+                        .map(|(_, v)| v.clone())
+                        .collect(),
+                },
                 report: json!({"verified":false,"net":self.original.net_name_by_id[&self.target],"preserve_outside":true,
                 "attempts":attempts,"missing_before":before.target_gaps(),"missing_after":after.target_gaps()}),
             });

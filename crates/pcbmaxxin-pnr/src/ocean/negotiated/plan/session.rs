@@ -30,14 +30,18 @@ enum Origin {
         selected: HashSet<u32>,
         groups: Prefix,
     },
-    Repaired(Option<Arc<Plan>>),
+    Repaired {
+        plan: Option<Arc<Plan>>,
+        patch: Box<super::repair::Patch>,
+    },
+    Refined(Option<Arc<Plan>>),
 }
 
 impl Origin {
     fn plan(&self) -> Option<&Arc<Plan>> {
         match self {
             Self::Planned { plan, .. } => Some(plan),
-            Self::Repaired(plan) => plan.as_ref(),
+            Self::Repaired { plan, .. } | Self::Refined(plan) => plan.as_ref(),
         }
     }
 }
@@ -80,7 +84,7 @@ impl PreviewSession {
         let start = Instant::now();
         if matches!(
             self.last.as_ref().map(|old| &old.origin),
-            Some(Origin::Repaired(_))
+            Some(Origin::Repaired { .. } | Origin::Refined(_))
         ) {
             return Err("apply starts over from the original board; roll back the repair or start a new session first".into());
         }
@@ -163,6 +167,7 @@ impl PreviewSession {
         let super::repair::Candidate {
             board: actual,
             export,
+            patch,
             mut report,
             ..
         } = request.run(&current, &self.input, self.rounds, deadline)?;
@@ -180,7 +185,10 @@ impl PreviewSession {
         }
         self.previous = self.last.replace(Accepted {
             export,
-            origin: Origin::Repaired(plan),
+            origin: Origin::Repaired {
+                plan,
+                patch: Box::new(patch),
+            },
         });
         self.revision += 1;
         report["preview_seconds"] = start.elapsed().as_secs_f64().into();
@@ -222,52 +230,102 @@ impl PreviewSession {
         super::explain::probe(&self.input, self.current()?, net, layers)
     }
 
+    fn baseline(&self, scratch: &Path) -> Result<crate::drc::Checked> {
+        self.check_source()?;
+        for (ext, bytes) in ["kicad_pro", "kicad_dru"].into_iter().zip(&self.rules) {
+            if let Some(data) = bytes {
+                fs::write(scratch.with_extension(ext), data)?;
+            }
+        }
+        fs::write(scratch, self.source.doc.cst().to_lossless_string())?;
+        Ok(crate::drc::check(scratch, false)?)
+    }
+
+    pub fn refine_zones(&mut self, revision: u64, budget_ms: u64) -> Result<serde_json::Value> {
+        let start = Instant::now();
+        if revision != self.revision {
+            return Err("stale preview revision".into());
+        }
+        if !(1..=60000).contains(&budget_ms) {
+            return Err("budget_ms must be 1..60000".into());
+        }
+        let deadline = start + std::time::Duration::from_millis(budget_ms);
+        let Some(Accepted {
+            export,
+            origin: Origin::Repaired { plan, patch },
+        }) = &self.last
+        else {
+            return Err("refine_zones requires a regional repair".into());
+        };
+        let time = || -> Result<()> {
+            if Instant::now() >= deadline {
+                return Err("zone refinement budget exhausted".into());
+            }
+            Ok(())
+        };
+        let current = Board::load(export.path())?;
+        let dir = tempfile::tempdir()?;
+        let scratch = dir.path().join("candidate.kicad_pcb");
+        time()?;
+        let before = self.baseline(&scratch)?;
+        time()?;
+        fs::copy(export.path(), &scratch)?;
+        let trial = crate::drc::refill_copy(&scratch)?;
+        time()?;
+        // Isolated copper can be an error in the project's rule severities.
+        // Let the edit address it. Validate every blocker on the final refill.
+        if trial.report.unconnected_count != 0 {
+            return Err("close all open connections before refining zones".into());
+        }
+        let filled = Board::load(&scratch)?;
+        let (export, attempts) = patch.refine(&current, &filled, &before, &trial, deadline)?;
+        time()?;
+        let actual = Board::load(export.path())?;
+        super::repair::check_plan(plan.as_deref(), &actual)?;
+        let assessment = super::score::assess(&current, &actual);
+        fs::copy(export.path(), &scratch)?;
+        time()?;
+        let checked = crate::drc::refill_copy(&scratch)?;
+        time()?;
+        checked.validate_against(&before)?;
+        reject_new_findings(&checked, &before)?;
+        let refilled = Board::load(&scratch)?;
+        for task in plan.iter().flat_map(|plan| &plan.tasks) {
+            task.measure(&refilled)?;
+        }
+        actual.with_checked_fills(&refilled)?;
+        self.check_source()?;
+        time()?;
+        let origin = Origin::Refined(plan.clone());
+        self.previous = self.last.replace(Accepted { export, origin });
+        self.revision += 1;
+        Ok(
+            serde_json::json!({"verified":false,"refined_islands":attempts.len(),"attempts":attempts,"drc":checked.report,
+            "diff":assessment.diff,"geometry_id":assessment.geometry.to_string(),
+            "preview_seconds":start.elapsed().as_secs_f64()}),
+        )
+    }
+
     pub fn verify(&self, revision: u64) -> Result<Verified<'_>> {
         let start = Instant::now();
         let candidate = self.last.as_ref().ok_or("apply a plan or repair first")?;
         if revision != self.revision {
             return Err("stale preview revision".into());
         }
-        let source = self.source.doc.cst().to_lossless_string();
-        let unchanged = || -> Result<()> {
-            if rules(&self.input)? != self.rules || fs::read(&self.input)? != source.as_bytes() {
-                return Err("board or rules changed; restart the preview session".into());
-            }
-            Ok(())
-        };
-        unchanged()?;
         let dir = tempfile::tempdir()?;
         let scratch = dir.path().join("candidate.kicad_pcb");
-        for (ext, bytes) in ["kicad_pro", "kicad_dru"].into_iter().zip(&self.rules) {
-            if let Some(data) = bytes {
-                fs::write(scratch.with_extension(ext), data)?;
-            }
-        }
-        fs::write(&scratch, source.as_bytes())?;
-        let before = crate::drc::check(&scratch, false)?;
+        let before = self.baseline(&scratch)?;
         let copper = fs::read(candidate.export.path())?;
         fs::write(&scratch, &copper)?;
         let checked = crate::drc::refill_copy(&scratch)?;
         checked.validate_against(&before)?;
-        if matches!(candidate.origin, Origin::Repaired(_)) {
-            let findings: Vec<_> = checked
-                .new_findings(&before)
-                .take(8)
-                .map(|(kind, items)| format!("{kind}: {}", items.join(", ")))
-                .collect();
-            if !findings.is_empty() {
-                return Err(format!(
-                    "regional repair introduced new KiCad findings: {}",
-                    findings.join("; ")
-                )
-                .into());
-            }
-        }
         let refilled = Board::load(&scratch)?;
-        let copper = if matches!(candidate.origin, Origin::Repaired(_)) {
-            Board::load(candidate.export.path())?.with_checked_fills(&refilled)?
-        } else {
-            copper
+        let copper = match &candidate.origin {
+            Origin::Planned { .. } => copper,
+            Origin::Repaired { .. } | Origin::Refined(_) => {
+                reject_new_findings(&checked, &before)?;
+                Board::load(candidate.export.path())?.with_checked_fills(&refilled)?
+            }
         };
         let tasks = candidate
             .origin
@@ -276,13 +334,29 @@ impl PreviewSession {
             .flat_map(|plan| &plan.tasks)
             .map(|t| t.measure(&refilled))
             .collect::<Result<Vec<_>>>()?;
-        unchanged()?;
+        self.check_source()?;
         Ok(Verified {
             copper,
             rules: &self.rules,
             report: serde_json::json!({"verified":true,"revision":revision,"tasks":tasks,"drc":checked.report,"verified_seconds":start.elapsed().as_secs_f64()}),
         })
     }
+}
+
+fn reject_new_findings(checked: &crate::drc::Checked, before: &crate::drc::Checked) -> Result<()> {
+    let findings: Vec<_> = checked
+        .new_findings(before)
+        .take(8)
+        .map(|(kind, items)| format!("{kind}: {}", items.join(", ")))
+        .collect();
+    if findings.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "regional repair introduced new KiCad findings: {}",
+        findings.join("; ")
+    )
+    .into())
 }
 
 pub struct Verified<'a> {

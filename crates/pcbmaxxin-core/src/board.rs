@@ -797,6 +797,35 @@ impl Board {
         fills
     }
 
+    /// Match a KiCad isolated-copper finding on a freshly refilled board.
+    /// Its position is the first outline vertex, not a point in the fill.
+    /// Skip ambiguous, multilayer and multi-contour zones.
+    pub fn zone_remnant(&self, name: &str, layer: &str, anchor: (f64, f64)) -> Option<ZoneRemnant> {
+        let Node::List { items, .. } = self.doc.cst().nodes.first()? else { return None };
+        let mut matches = children(items, "zone").filter(|zone| {
+            let net = children(zone, "net_name").chain(children(zone, "net"))
+                .find_map(|args| args.get(1).and_then(atom_str));
+            let side = children(zone, "layer").find_map(|args| args.get(1).and_then(atom_str));
+            net == Some(name) && side == Some(layer) && children(zone, "keepout").next().is_none()
+                && children(zone, "polygon").flat_map(|p| children(p, "pts"))
+                    .filter_map(|pts| pts.iter().find_map(node_xy)).any(|p| {
+                        (anchor.0 - p.0).hypot(anchor.1 - p.1) <= 1e-6
+                    })
+        });
+        let zone = matches.next()?;
+        if matches.next().is_some() { return None; }
+        fn ring(nodes: &[Node]) -> Option<Vec<(f64, f64)>> {
+            let mut rings = children(nodes, "pts");
+            let points = rings.next()?.iter().skip(1).map(node_xy).collect::<Option<Vec<_>>>()?;
+            (rings.next().is_none() && points.len() >= 3).then_some(points)
+        }
+        let mut outlines = children(zone, "polygon");
+        let outline = ring(outlines.next()?)?;
+        let mut fills = children(zone, "filled_polygon");
+        let fill = ring(fills.next()?)?;
+        (outlines.next().is_none() && fills.next().is_none()).then_some(ZoneRemnant {outline, fill})
+    }
+
     /// Refresh the fill marker and polygons from KiCad's checked copy of this
     /// exact export. Keep the source version, tracks, rule areas and outlines.
     pub fn with_checked_fills(&self, checked: &Board) -> Result<Vec<u8>, CoreError> {
@@ -1361,6 +1390,11 @@ fn is_teardrop_zone(node: &Node) -> bool {
         list_head(c) == Some("attr")
             && matches!(c, Node::List { items: ai, .. } if ai.iter().any(|a| list_head(a) == Some("teardrop")))
     })
+}
+
+pub struct ZoneRemnant {
+    pub outline: Vec<(f64, f64)>,
+    pub fill: Vec<(f64, f64)>,
 }
 
 #[derive(Clone, Debug)]
