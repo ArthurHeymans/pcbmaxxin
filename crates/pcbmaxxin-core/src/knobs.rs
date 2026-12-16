@@ -331,15 +331,17 @@ impl Knobs {
                 .get("net_settings")
                 .and_then(|ns| ns.get("classes"))
                 .and_then(|c| c.as_array())
-                .and_then(|a| a.first())
+                .and_then(|a| a.iter().find(|c| c["name"] == "Default").or(a.first()))
         {
+            // Fine-pitch projects legitimately use widths and gaps below
+            // 0.09 mm. Rules::resolve still applies the board minima.
             if let Some(tw) = cls.get("track_width").and_then(|x| x.as_f64())
-                && (0.09..=0.35).contains(&tw)
+                && (0.025..=0.35).contains(&tw)
             {
                 self.route.trace_width_mm = tw;
             }
             if let Some(clr) = cls.get("clearance").and_then(|x| x.as_f64())
-                && (0.09..=0.35).contains(&clr)
+                && (0.025..=0.35).contains(&clr)
             {
                 self.route.clearance_mm = clr;
             }
