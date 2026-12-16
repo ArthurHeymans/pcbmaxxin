@@ -36,12 +36,12 @@ enum SearchOrder {
     EscapeDenseArray,
 }
 
-// Bound the exception list so Rules remains copyable without allocation. Projects
-// outside this subset retain the maximum clearance for every interaction.
-#[derive(Clone, Copy)]
+// Nets whose class clearance exceeds Default's, sorted by net ID. Shared
+// rather than copied with Rules.
+#[derive(Clone)]
 struct ClearanceClasses {
     normal: f64,
-    exceptions: [(u32, f64); 32],
+    exceptions: std::sync::Arc<[(u32, f64)]>,
 }
 
 impl std::fmt::Debug for ClearanceClasses {
@@ -53,9 +53,50 @@ impl std::fmt::Debug for ClearanceClasses {
     }
 }
 
+/// The regexes that together match at least every net KiCad 9 assigns
+/// with `pattern`. KiCad tries an anchored regex and an anchored wildcard
+/// (EDA_COMBINED_MATCHER, CTX_NETCLASS). `None` when KiCad could match
+/// more than these can show: it expands bus vectors and groups first, and
+/// its Tcl regex syntax reads escapes, braces, bracket expressions and
+/// lookaround differently from this crate.
+fn net_selector(pattern: &str) -> Option<Vec<String>> {
+    if pattern.is_empty() || pattern.contains(['\\', '{', '}', '[', ']']) || pattern.contains("(?")
+    {
+        return None;
+    }
+    let mut wildcard = String::from("^");
+    for c in pattern.chars() {
+        match c {
+            '?' => wildcard.push('.'),
+            '*' => wildcard.push_str(".*"),
+            c => wildcard.push_str(&regex::escape(&c.to_string())),
+        }
+    }
+    wildcard.push('$');
+    let mut selector = vec![wildcard];
+    // Tcl rejects a leading quantifier ('+5V'), so only the wildcard
+    // applies there. Any other regex this crate cannot read is refused.
+    if !pattern.starts_with(['*', '+', '?']) {
+        let head = if pattern.starts_with('^') { "" } else { "^" };
+        let tail = if pattern.ends_with('$') { "" } else { "$" };
+        let anchored = format!("{head}{pattern}{tail}");
+        regex::Regex::new(&anchored).ok()?;
+        selector.push(anchored);
+    }
+    Some(selector)
+}
+
 impl ClearanceClasses {
     fn assigned(&self) -> impl Iterator<Item = (u32, f64)> + '_ {
-        self.exceptions.iter().copied().filter(|&(id, _)| id != 0)
+        self.exceptions.iter().copied()
+    }
+
+    fn exception(&self, net: u32) -> Option<f64> {
+        let i = self
+            .exceptions
+            .binary_search_by_key(&net, |&(id, _)| id)
+            .ok()?;
+        Some(self.exceptions[i].1)
     }
 
     fn resolve(
@@ -67,70 +108,84 @@ impl ClearanceClasses {
         let classes = settings["classes"].as_array()?;
         let default = classes.iter().find(|c| c["name"] == "Default")?;
         let normal = floor.max(default["clearance"].as_f64()?);
-        if normal >= maximum
-            || classes
-                .iter()
-                .any(|c| !c["nets"].is_null() && !c["nets"].as_array().is_some_and(Vec::is_empty))
-        {
+        if normal >= maximum {
             return None;
         }
+        // KiCad gives an undefined class Default's rules.
+        let gap = |name: &serde_json::Value| {
+            classes
+                .iter()
+                .find(|c| c["name"] == *name)
+                .map_or(normal, |c| c["clearance"].as_f64().unwrap_or(maximum))
+        };
+        // Patterns, and legacy member lists, which KiCad migrates to
+        // patterns. Only classes stricter than Default matter.
+        let mut selectors = Vec::new();
+        let mut gaps = Vec::new();
+        let patterns = &settings["netclass_patterns"];
+        if !patterns.is_null() {
+            for entry in patterns.as_array()? {
+                let g = gap(&entry["netclass"]);
+                // KiCad saves empty rows from its pattern table unchanged.
+                if g > normal && entry["pattern"] != "" {
+                    for regex in net_selector(entry["pattern"].as_str()?)? {
+                        selectors.push(regex);
+                        gaps.push(g);
+                    }
+                }
+            }
+        }
+        for class in classes.iter().filter(|c| !c["nets"].is_null()) {
+            let g = gap(&class["name"]);
+            for name in class["nets"].as_array()? {
+                let name = name.as_str()?;
+                // Old schemas wrote overbars as ~X, which KiCad rewrites to
+                // ~{X} before matching. Leave that migration to KiCad.
+                if g > normal && name.contains('~') {
+                    return None;
+                }
+                if g > normal {
+                    for regex in net_selector(name)? {
+                        selectors.push(regex);
+                        gaps.push(g);
+                    }
+                }
+            }
+        }
+        let selectors = regex::RegexSet::new(&selectors).ok()?;
         let assignments = &settings["netclass_assignments"];
         if !assignments.is_null() && !assignments.is_object() {
             return None;
         }
-        // KiCad also supports regex and wildcard selectors. Never guess at
-        // their meaning. Only literal power names and single-character
-        // substitutions after a leading '+' are unambiguous here.
-        let mut selectors = Vec::new();
-        let patterns = &settings["netclass_patterns"];
-        if !patterns.is_null() {
-            for entry in patterns.as_array()? {
-                let class = classes.iter().find(|c| c["name"] == entry["netclass"])?;
-                let gap = class["clearance"].as_f64().unwrap_or(maximum);
-                if gap <= normal {
-                    continue;
-                }
-                let pattern = entry["pattern"].as_str()?;
-                let body = pattern.strip_prefix('+').unwrap_or(pattern);
-                if body.is_empty()
-                    || !body.bytes().all(|b| {
-                        b.is_ascii_alphanumeric()
-                            || b == b'_'
-                            || (b == b'?' && pattern.starts_with('+'))
-                    })
-                {
-                    return None;
-                }
-                selectors.push((pattern, gap));
-            }
+        // A bus net without its own class inherits one from its members
+        // (GetEffectiveNetClass). Not modelled here.
+        if board
+            .net_name_by_id
+            .values()
+            .any(|n| n.contains("..") && n.contains('[') || n.contains('{') && n.contains(' '))
+        {
+            return None;
         }
-        let mut exceptions = [(0, 0.); 32];
-        let mut slots = exceptions.iter_mut();
+        let mut exceptions = Vec::new();
         for (&id, name) in &board.net_name_by_id {
-            let mut gap = normal;
+            let mut g = normal;
             if let Some(assigned) = assignments.get(name) {
-                let names = assigned.as_array()?;
-                for name in names {
-                    let class = classes.iter().find(|c| c["name"] == *name)?;
-                    gap = gap.max(class["clearance"].as_f64().unwrap_or(maximum));
+                for class in assigned.as_array()? {
+                    g = g.max(gap(class));
                 }
             }
-            for &(pattern, clearance) in &selectors {
-                if name.chars().count() == pattern.len()
-                    && pattern
-                        .chars()
-                        .zip(name.chars())
-                        .all(|(a, b)| a == '?' || a == b)
-                {
-                    gap = gap.max(clearance);
-                }
+            for i in selectors.matches(name) {
+                g = g.max(gaps[i]);
             }
-            if id != 0 && gap > normal {
-                *slots.next()? = (id, gap);
+            if id != 0 && g > normal {
+                exceptions.push((id, g));
             }
         }
         exceptions.sort_unstable_by_key(|&(id, _)| id);
-        (exceptions.last()?.0 != 0).then_some(Self { normal, exceptions })
+        (!exceptions.is_empty()).then(|| Self {
+            normal,
+            exceptions: exceptions.into(),
+        })
     }
 }
 
@@ -249,7 +304,7 @@ const DETOURS: &[Detour] = &[
     },
 ];
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Rules {
     search: SearchCosts,
     classes: Option<ClearanceClasses>,
@@ -451,7 +506,7 @@ impl Rules {
         // Sample narrow lead escapes at least twice per trace width, but
         // preserve the pitch selected for dense ball arrays.
         let fine_leads = !dense
-            && classes.is_some_and(|c| {
+            && classes.as_ref().is_some_and(|c| {
                 board.footprints.iter().any(|fp| {
                     fp.pads
                         .iter()
@@ -2227,7 +2282,7 @@ impl<'a> Solver<'a> {
                 .map(|bit| split ^ bit),
         );
         let mut best: Option<([NetRoute; 2], PairScore)> = None;
-        let mut rules = *self.rules;
+        let mut rules = self.rules.clone();
         rules.expansions = rules.expansions.min(75_000);
         for blocked in channels {
             rules.search.blocked_layers = blocked;
@@ -2322,8 +2377,8 @@ impl<'a> Solver<'a> {
     // A speculative path can displace several neighbors. Both demand
     // and routes must roll back together if any replacement fails.
     fn exchange(&mut self, nets: &mut [Net], idx: usize, mut policy: Exchange<'_>) {
-        let mut rules = *self.rules;
-        let mut blocker = rules;
+        let mut rules = self.rules.clone();
+        let mut blocker = rules.clone();
         let mut max_blockers = 4;
         let prices: &[u32] = match policy {
             Exchange::Whole => &[150],
@@ -2342,7 +2397,7 @@ impl<'a> Solver<'a> {
                 };
                 rules.via_steps = (10. * pass.via_mm / rules.pitch).round().max(1.) as u32;
                 rules.expansions = pass.expansions[0];
-                blocker = rules;
+                blocker = rules.clone();
                 blocker.search.weight = pass.neighbor_weight;
                 blocker.expansions = pass.expansions[1];
                 max_blockers = pass.max_blockers;
@@ -2450,7 +2505,7 @@ impl<'a> Solver<'a> {
                         let repair = late.then_some(custom::Retry {
                             rules: Rules {
                                 expansions: 80_000,
-                                ..rules
+                                ..rules.clone()
                             },
                             reverse,
                         });
@@ -2990,5 +3045,42 @@ fn emit_routes(
         stage2_ms: total_ms,
         gpu_shove_ms: 0.,
         total_ms,
+    }
+}
+
+#[test]
+fn net_class_patterns_match_as_kicad_reads_them() {
+    // Patterns from PCBench projects. KiCad tries an anchored regex and an
+    // anchored wildcard. '+5V' is not a valid Tcl regex, so only the
+    // wildcard applies; 'D+' as a regex also takes 'D' and 'DD'. A bus
+    // vector expands before matching, so it is refused here.
+    let matches = |pattern: &str, net: &str| {
+        regex::RegexSet::new(net_selector(pattern).unwrap())
+            .unwrap()
+            .is_match(net)
+    };
+    let cases = [
+        ("+5V", "+5V", true),
+        ("+5V", "5V", false),
+        ("Net-(D1-Pad1)", "Net-(D1-Pad1)", true),
+        ("/PRU1_1", "/PRU1_10", false),
+        ("D+", "D", true),
+        ("D+", "DD", true),
+        ("+3V?", "+3V3", true),
+        ("/CPU/*", "/CPU/~{RESET}", true),
+        ("HT", "HT2", false),
+    ];
+    for (pattern, net, expected) in cases {
+        assert_eq!(matches(pattern, net), expected, "{pattern} against {net}");
+    }
+    for refused in [
+        "/IN[0..7]",
+        "X{A B}",
+        "USB_(D)\\1",
+        "(?=USB)USB.*",
+        "/CPU/~{RESET}",
+        "SIG[AB&&BC]",
+    ] {
+        assert!(net_selector(refused).is_none(), "{refused}");
     }
 }

@@ -13,6 +13,7 @@ kiutils_sexpr.workspace = true
 pcbmaxxin-core = { path = "../pcbmaxxin-core" }
 pcbmaxxin-gpu = { path = "../pcbmaxxin-gpu" }
 rayon.workspace = true
+regex.workspace = true
 rstar.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["float_roundtrip"] }

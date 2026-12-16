@@ -439,7 +439,7 @@ impl super::PlaneFeedback {
         if self.unlocated.is_empty() {
             return;
         }
-        let mut fine = *rules;
+        let mut fine = rules.clone();
         fine.pitch = 0.05;
         fine.lead_phase = [None; 2];
         let Some(grid) = Grid::new(snapshot, &fine) else {
