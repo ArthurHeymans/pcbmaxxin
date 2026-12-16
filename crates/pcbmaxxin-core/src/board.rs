@@ -1606,6 +1606,21 @@ fn custom_pad_bounds(root: Option<&Node>) -> HashMap<(usize, usize), [f64; 2]> {
             {
                 result.insert((fi, pi), [w / 2. + dx.abs(), h / 2. + dy.abs()]);
             }
+            // A trapezoid's delta widens one end of each axis by half its
+            // value (KiCad TransformTrapezoidToPolygon). Bound the corners.
+            if let Some((dx, dy)) = pad
+                .iter()
+                .find(|n| list_head(n) == Some("rect_delta"))
+                .and_then(node_xy)
+                && let Some((w, h)) = pad
+                    .iter()
+                    .find(|n| list_head(n) == Some("size"))
+                    .and_then(node_xy)
+            {
+                let size = result.entry((fi, pi)).or_insert([0.0_f64; 2]);
+                size[0] = size[0].max((w + dy.abs()) / 2.);
+                size[1] = size[1].max((h + dx.abs()) / 2.);
+            }
             // Custom QFN lands often extend a rectangular anchor with a
             // circular toe. Include the stroke and the off-center radius.
             for circle in children(pad, "primitives").flat_map(|p| children(p, "gr_circle")) {
