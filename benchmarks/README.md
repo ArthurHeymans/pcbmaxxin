@@ -34,6 +34,17 @@ python3 benchmarks/check.py --upgrade-copy --rounds 8 --solver negotiated hackrf
 
 `ulx3s.kicad_pro` reproduces the previous standalone 5 mil evaluation profile. It is not the upstream project file. The original boards are not equally clean: the reference STM32H7 already has two opens, and USB GbE and ULX3S have pre-existing electrical errors. The test still requires zero opens on the output.
 
+## Verified via reduction
+
+`check_quality.py` expects unrouted board and project pairs with matching stems. Use the same KiCad 10 build for routing and the independent refill. Pass a new directory. Without a list of stems it runs every `.kicad_pcb` in the input directory. To keep missing boards in the denominator, pass the full expected list.
+
+```sh
+python3 -B benchmarks/check_quality.py --boards "$D3" --output "$OUT" \
+  --binary target/release/pcbmaxxin 0396 0502 0541 0558 0592
+```
+
+This invokes `ocean --quality`, not the geometry-only `check.py --quality`. Each board gets one timeout covering ordinary routing and retries. The script reopens the export, checks physical via count and trace length, and refills with `--all-track-errors`. `progress.json` separates recovered boards, matched clean boards and failures. Only matched clean boards contribute to via and wire totals. The exit code is nonzero for any missing, failed or timed-out board. Retain `run.json`, the summaries, logs and reports. The ordinary baseline comes from the same process, not a second run with a separate time budget. This is a local KiCad check, not a score from the PCBWorld evaluator.
+
 ## External projects
 
 `olimex.sha256` pins ten board/project pairs by source revision and content digest. Download them into a fresh directory, not into the repository. The files retain the licenses of their upstream projects. No board data is distributed here.
