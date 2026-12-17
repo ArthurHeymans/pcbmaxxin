@@ -1,0 +1,334 @@
+//! Verified alternatives for fixed-placement, unrouted signal boards. A tree
+//! produced here is only valid for export, never for a checkpoint or repair.
+use super::*;
+use crate::drc::{Checked, DrcReport, check_routes};
+use std::path::Path as File;
+
+mod access;
+mod polish;
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+/// Cost of the ordinary route is only comparable when it passed the same checks.
+#[derive(serde::Serialize)]
+pub struct Comparison {
+    selected: Attempt,
+    baseline: Option<Geometry>,
+    result: Geometry,
+}
+
+#[derive(serde::Serialize)]
+struct Geometry {
+    vias: usize,
+    trace_mm: f64,
+}
+
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Attempt {
+    Original,
+    FewerVias,
+    PolishOriginal,
+    Aligned,
+    PadEnds,
+}
+
+struct Layout {
+    board: Board,
+    summary: OceanSummary,
+    checked: Checked,
+    mm: f64,
+    attempt: Attempt,
+}
+
+impl Layout {
+    fn geometry(&self) -> Geometry {
+        Geometry {
+            vias: self.board.vias.len(),
+            trace_mm: self.mm,
+        }
+    }
+}
+
+fn length(tracks: &[TrackSegment]) -> f64 {
+    tracks
+        .iter()
+        .map(|t| (t.x0 - t.x1).hypot(t.y0 - t.y1))
+        .sum()
+}
+
+// A higher via price can still add transitions to an individual clock or
+// pair. Name matching is a conservative fallback, not an electrical model.
+fn watched(board: &Board, protect: &[String]) -> HashSet<u32> {
+    let mut ids = HashSet::new();
+    for (a, b) in differential_pairs(board) {
+        ids.extend([a, b]);
+    }
+    for (&id, name) in &board.net_name_by_id {
+        let upper = name.to_ascii_uppercase();
+        if protect.contains(name)
+            || name.ends_with(['+', '-'])
+            || [
+                "CLK", "SCK", "USB", "XTAL", "HDMI", "DDR", "MCLK", "ETH", "PCIE", "CSI", "MIPI",
+            ]
+            .iter()
+            .any(|key| upper.contains(key))
+        {
+            ids.insert(id);
+        }
+    }
+    ids
+}
+
+fn via_growth(before: &Board, after: &Board, protected: &HashSet<u32>) -> bool {
+    let mut available = BTreeMap::<u32, usize>::new();
+    for via in &before.vias {
+        *available.entry(via.net_id).or_default() += 1;
+    }
+    for via in &after.vias {
+        if protected.contains(&via.net_id) {
+            let count = available.entry(via.net_id).or_default();
+            if *count == 0 {
+                return true;
+            }
+            *count -= 1;
+        }
+    }
+    false
+}
+
+struct Trials<'a> {
+    input: &'a Board,
+    project: &'a File,
+    watched: HashSet<u32>,
+    start: Instant,
+    rounds: usize,
+}
+
+impl Trials<'_> {
+    fn verify(
+        &self,
+        board: Board,
+        summary: OceanSummary,
+        attempt: Attempt,
+    ) -> Result<Option<Layout>> {
+        let scratch = tempfile::tempdir()?;
+        let path = scratch.path().join("trial.kicad_pcb");
+        let project = self.project.with_extension("kicad_pro");
+        if project.try_exists()? {
+            std::fs::copy(project, path.with_extension("kicad_pro"))?;
+        }
+        board.save(&path)?;
+        let checked = check_routes(&path)?;
+        let mm = length(&board.segments);
+        eprintln!(
+            "[quality] {attempt:?} clean={} opens={} vias={} mm={mm:.3}",
+            checked.clean_route(),
+            checked.report.unconnected_count,
+            board.vias.len()
+        );
+        Ok(checked.clean_route().then_some(Layout {
+            board,
+            summary,
+            checked,
+            mm,
+            attempt,
+        }))
+    }
+
+    fn alternative(
+        &self,
+        base: &Rules,
+        attempt: Attempt,
+        baseline: Option<&Layout>,
+    ) -> Result<Option<Layout>> {
+        let started = Instant::now();
+        let mut rules = base.clone();
+        if matches!(attempt, Attempt::Aligned) && !access::align(self.input, &mut rules) {
+            return Ok(None);
+        }
+        rules.via_steps = (40. / rules.pitch).round() as u32;
+        let Some(mut solver) = Solver::new(self.input, &rules) else {
+            return Ok(None);
+        };
+        let mut nets = requests(&solver.grid, self.input, &rules);
+        let leads = if matches!(attempt, Attempt::PadEnds) {
+            let leads = access::leads(&solver, &mut nets);
+            if leads.is_empty() {
+                return Ok(None);
+            }
+            solver.grid.freeze_leads(&rules, &leads);
+            leads
+        } else {
+            Vec::new()
+        };
+        solver.negotiate(&mut nets, self.rounds, &PlaneFeedback::default(), None);
+        solver.straighten(&mut nets);
+        solver.repair_forbidden_steps(&mut nets, None);
+        if nets.iter().any(|n| {
+            n.tasks.len() != n.route.paths.len() || n.conflicts(&solver.grid).next().is_some()
+        }) {
+            return Ok(None);
+        }
+        if matches!(attempt, Attempt::FewerVias) {
+            polish::optimize(&mut solver, &mut nets, &self.watched);
+        }
+        self.finish(solver, nets, leads, attempt, baseline, started)
+    }
+
+    // If the fresh route moved a protected net, try improving the legal
+    // baseline in place instead. Rebuild only the discarded demand stamps.
+    fn polish_original(
+        &self,
+        rules: &Rules,
+        mut nets: Vec<Net>,
+        baseline: &Layout,
+    ) -> Result<Option<Layout>> {
+        let started = Instant::now();
+        let Some(mut solver) = Solver::new(self.input, rules) else {
+            return Ok(None);
+        };
+        for n in &mut nets {
+            if n.route.paths.len() != n.tasks.len() {
+                return Ok(None);
+            }
+            n.route = solver.stamp_paths(n.id, std::mem::take(&mut n.route.paths));
+            n.route.occupy(&mut solver.grid, true);
+        }
+        polish::optimize(&mut solver, &mut nets, &self.watched);
+        self.finish(
+            solver,
+            nets,
+            Vec::new(),
+            Attempt::PolishOriginal,
+            Some(baseline),
+            started,
+        )
+    }
+
+    fn finish(
+        &self,
+        solver: Solver<'_>,
+        nets: Vec<Net>,
+        leads: Vec<TrackSegment>,
+        attempt: Attempt,
+        baseline: Option<&Layout>,
+        started: Instant,
+    ) -> Result<Option<Layout>> {
+        if nets
+            .iter()
+            .any(|n| n.conflicts(&solver.grid).next().is_some())
+        {
+            return Ok(None);
+        }
+        let mut board = self.input.clone();
+        let summary = emit_with_leads(
+            &mut board,
+            &solver.grid,
+            solver.rules,
+            &nets,
+            started,
+            leads,
+        );
+        drop(solver);
+        if let Some(old) = baseline
+            && (board.vias.len() >= old.board.vias.len()
+                || length(&board.segments) > 1.05 * old.mm
+                || via_growth(&old.board, &board, &self.watched))
+        {
+            eprintln!("[quality] rejected {attempt:?}: via or length budget");
+            return Ok(None);
+        }
+        let candidate = self.verify(board, summary, attempt)?;
+        if let (Some(old), Some(new)) = (baseline, &candidate)
+            && new.checked.new_findings(&old.checked).next().is_some()
+        {
+            eprintln!("[quality] rejected {attempt:?}: new KiCad finding");
+            return Ok(None);
+        }
+        Ok(candidate)
+    }
+}
+
+/// Produce a clean board or leave the caller's input untouched. Only try
+/// pad-access alternatives when ordinary negotiation could not close it.
+pub fn route(
+    board: &mut Board,
+    rules: &Rules,
+    project: &File,
+    rounds: usize,
+    protect: &[String],
+) -> Result<(OceanSummary, DrcReport, Comparison)> {
+    if !board.segments.is_empty()
+        || !board.vias.is_empty()
+        || !board.doc.ast().arcs.is_empty()
+        || !board.zone_layers_by_net.is_empty()
+        || project.with_extension("kicad_dru").try_exists()?
+        || rules.pair_gap.is_some()
+    {
+        return Err("quality routing requires an unrouted board without pours, custom rules or explicit pair fitting".into());
+    }
+    for name in protect {
+        if !board.net_name_by_id.values().any(|n| n == name) {
+            return Err(format!("unknown protected net {name}").into());
+        }
+    }
+    let trials = Trials {
+        input: board,
+        project,
+        start: Instant::now(),
+        rounds: rounds.clamp(1, 1000),
+        watched: watched(board, protect),
+    };
+    let mut original = board.clone();
+    let (summary, nets) = solve(
+        &mut original,
+        rules,
+        trials.rounds,
+        &PlaneFeedback::default(),
+        None,
+        &custom::Spacing::default(),
+    )
+    .ok_or("unsupported layer stack or grid too large")?;
+    let old = trials.verify(original, summary, Attempt::Original)?;
+    let baseline = old.as_ref().map(Layout::geometry);
+    let mut selected = if let Some(original) = old {
+        let alternative = if original.board.vias.is_empty() {
+            Ok(None)
+        } else {
+            trials
+                .alternative(rules, Attempt::FewerVias, Some(&original))
+                .and_then(|candidate| match candidate {
+                    Some(layout) => Ok(Some(layout)),
+                    None => trials.polish_original(rules, nets, &original),
+                })
+        };
+        match alternative {
+            Ok(Some(layout)) => layout,
+            Ok(None) => original,
+            Err(err) => {
+                eprintln!("[quality] keeping verified original: {err}");
+                original
+            }
+        }
+    } else {
+        drop(nets);
+        let mut recovered = None;
+        for attempt in [Attempt::FewerVias, Attempt::Aligned, Attempt::PadEnds] {
+            if let Some(layout) = trials.alternative(rules, attempt, None)? {
+                recovered = Some(layout);
+                break;
+            }
+        }
+        recovered.ok_or("no quality candidate passed KiCad verification")?
+    };
+    eprintln!("[quality] selected {:?}", selected.attempt);
+    selected.summary.total_ms = trials.start.elapsed().as_secs_f64() * 1000.;
+    let comparison = Comparison {
+        selected: selected.attempt,
+        baseline,
+        result: selected.geometry(),
+    };
+    *board = selected.board;
+    Ok((selected.summary, selected.checked.report, comparison))
+}

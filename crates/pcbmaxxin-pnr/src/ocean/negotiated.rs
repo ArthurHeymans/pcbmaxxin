@@ -8,6 +8,7 @@ mod grid;
 pub(super) mod islands;
 mod local;
 pub mod plan;
+pub mod quality;
 mod search;
 use super::{Board, Circuit, Knobs, OceanSummary, Pin2Pin, TrackSegment, Via};
 pub use escape::shift_passives;
@@ -3079,7 +3080,17 @@ fn emit_routes(
     nets: &[Net],
     start: Instant,
 ) -> OceanSummary {
-    let mut tracks = vec![];
+    emit_with_leads(board, grid, rules, nets, start, Vec::new())
+}
+
+fn emit_with_leads(
+    board: &mut Board,
+    grid: &Grid,
+    rules: &Rules,
+    nets: &[Net],
+    start: Instant,
+    mut tracks: Vec<TrackSegment>,
+) -> OceanSummary {
     let mut vias = vec![];
     let mut total = 0;
     let mut goals = Vec::new();

@@ -1004,6 +1004,14 @@ impl Grid {
         }
     }
 
+    // A lead is fixed even for nets routed in another width/clearance bank.
+    pub(super) fn freeze_leads(&mut self, rules: &Rules, leads: &[super::TrackSegment]) {
+        self.freeze_copper(rules, leads, &[], std::convert::identity);
+        for view in &mut self.wider {
+            view.freeze_leads(rules, leads);
+        }
+    }
+
     pub(super) fn freeze_repairs(&mut self, rules: &Rules, repairs: &super::islands::Bridge) {
         self.freeze_copper(
             rules,

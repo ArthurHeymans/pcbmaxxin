@@ -161,6 +161,11 @@ impl Checked {
         Ok(())
     }
 
+    pub(crate) fn clean_route(&self) -> bool {
+        self.report.unconnected_count == 0 && self.blocking.is_empty()
+            && !self.report.by_type.contains_key("net_conflict")
+    }
+
     pub fn improves(&self, before: &Self) -> bool {
         (self.report.unconnected_count < before.report.unconnected_count
             || (self.report.unconnected_count == before.report.unconnected_count
@@ -234,6 +239,14 @@ pub(crate) fn refill_copy(path: &Path) -> Result<Checked, PnrError> {
 }
 
 pub(crate) fn check(board_path: &Path, save: bool) -> Result<Checked, PnrError> {
+    run_check(board_path, save, false)
+}
+
+pub(crate) fn check_routes(board_path: &Path) -> Result<Checked, PnrError> {
+    run_check(board_path, false, true)
+}
+
+fn run_check(board_path: &Path, save: bool, all_tracks: bool) -> Result<Checked, PnrError> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let tmp = std::env::temp_dir().join(format!(
@@ -252,6 +265,7 @@ pub(crate) fn check(board_path: &Path, save: bool) -> Result<Checked, PnrError> 
             "--severity-all",
             "--refill-zones",
         ])
+        .args(all_tracks.then_some("--all-track-errors"))
         .args(save.then_some("--save-board"))
         .arg("-o")
         .arg(&tmp)

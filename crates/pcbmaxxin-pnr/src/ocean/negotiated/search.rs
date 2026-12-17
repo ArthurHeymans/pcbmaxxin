@@ -328,6 +328,16 @@ impl Search {
         mode: Mode,
         reverse: bool,
     ) -> Option<Path> {
+        self.route_from(grid, board, rules, job, mode, reverse, &[])
+    }
+
+    // Additional starts must already belong to the same connected net.
+    // The caller reserves its drills and owns the entire tree until export.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn route_from(
+        &mut self, grid: &Grid, board: &Board, rules: &Rules, job: &Job,
+        mode: Mode, reverse: bool, connected: &[usize],
+    ) -> Option<Path> {
         let limit = rules.expansions.min(self.remaining);
         if limit == 0 {
             return None;
@@ -374,6 +384,12 @@ impl Search {
                 && mode.price(id, grid.cells[id], net).is_some()
             {
                 self.step(u32::MAX as usize, id, 0, 0);
+            }
+        }
+        for &id in connected {
+            let xy = id % area;
+            if !blocked(id / area) && mode.price(id, grid.cells[id], net).is_some() {
+                self.step(u32::MAX as usize, id, 0, estimate(xy % nx, xy / nx));
             }
         }
         let mut end = None;
