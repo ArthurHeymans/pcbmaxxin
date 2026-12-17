@@ -25,7 +25,7 @@ struct Cli {
 
 #[derive(Clone, Copy, clap::ValueEnum, PartialEq, Eq)]
 enum Solver {
-    /// Prefer negotiated routing on multilayer boards, including power planes.
+    /// Negotiated routing, or classic where the negotiated grid cannot be built.
     Auto,
     /// Negotiate trace and drill clearance across the entire board.
     Negotiated,
@@ -906,20 +906,22 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 Solver::Auto if auto_feedback || pair_gap.is_some() => true,
                 Solver::Classic if pair_gap.is_some() => return Err("--pair-gap requires negotiated routing".into()),
                 Solver::Classic if auto_feedback => return Err("--auto-feedback requires negotiated routing".into()),
-                Solver::Auto => !gpu_wave && board.copper_layers.iter().any(|l| {
-                    l.name.starts_with("In") && matches!(l.kind.as_str(), "signal" | "power")
-                }),
+                Solver::Auto => !gpu_wave,
                 Solver::Classic => false,
                 Solver::Negotiated if gpu_wave => return Err("--gpu-wave requires the classic engine".into()),
                 Solver::Negotiated => true,
             };
-            let summary: OceanSummary = if negotiated {
-                use pcbmaxxin_pnr::ocean::negotiated::{PlaneFeedback, Rules, route_project};
+            use pcbmaxxin_pnr::ocean::negotiated::{PlaneFeedback, Rules, route_project};
+            // The classic engine ignores net classes, so a project the
+            // negotiated engine cannot read is an error, not a fallback.
+            let resolved = negotiated
+                .then(|| Rules::for_project(&board,&knobs,&board_path,pitch,knobs_path.is_some()))
+                .transpose()?;
+            let summary: OceanSummary = if let Some(mut rules) = resolved {
                 let mut feedback = PlaneFeedback::default();
                 for report in &plane_feedback {
                     feedback.add_report(&std::fs::read_to_string(report)?)?;
                 }
-                let mut rules=Rules::for_project(&board,&knobs,&board_path,pitch,knobs_path.is_some())?;
                 if let Some(gap) = pair_gap {rules.refine_pairs(gap)?;}
                 if let Some(snapshot) = plane_snapshot {
                     feedback.locate_islands(&Board::load(&snapshot)?, &rules);

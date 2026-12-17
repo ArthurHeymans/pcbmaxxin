@@ -26,7 +26,6 @@ impl SkewMetric<'_> {
             path.emit(
                 n.id,
                 &solver.grid,
-                solver.rules,
                 &mut tracks,
                 &mut vias,
                 &mut edges,

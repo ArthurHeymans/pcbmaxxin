@@ -333,26 +333,20 @@ impl Knobs {
                 .and_then(|c| c.as_array())
                 .and_then(|a| a.iter().find(|c| c["name"] == "Default").or(a.first()))
         {
-            // Fine-pitch projects legitimately use widths and gaps below
-            // 0.09 mm. Rules::resolve still applies the board minima.
-            if let Some(tw) = cls.get("track_width").and_then(|x| x.as_f64())
-                && (0.025..=0.35).contains(&tw)
-            {
+            // The project's Default class is the design's own rule, fine
+            // pitch or heavy copper alike. Rules::resolve still applies the
+            // board minima and rejects dimensions it cannot build.
+            let rule = |key: &str| cls.get(key).and_then(|x| x.as_f64()).filter(|&v| v > 0.);
+            if let Some(tw) = rule("track_width") {
                 self.route.trace_width_mm = tw;
             }
-            if let Some(clr) = cls.get("clearance").and_then(|x| x.as_f64())
-                && (0.025..=0.35).contains(&clr)
-            {
+            if let Some(clr) = rule("clearance") {
                 self.route.clearance_mm = clr;
             }
-            if let Some(vd) = cls.get("via_diameter").and_then(|x| x.as_f64())
-                && (0.35..=0.80).contains(&vd)
-            {
+            if let Some(vd) = rule("via_diameter") {
                 self.route.via_diameter_mm = vd;
             }
-            if let Some(dr) = cls.get("via_drill").and_then(|x| x.as_f64())
-                && (0.15..=0.45).contains(&dr)
-            {
+            if let Some(dr) = rule("via_drill") {
                 self.route.via_drill_mm = dr;
             }
             return;

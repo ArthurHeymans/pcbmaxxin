@@ -296,7 +296,6 @@ impl Fronts {
         grid: &mut Grid,
         copper: &Copper,
         net: u32,
-        rules: &Rules,
         reach_mm: f64,
     ) -> Vec<Bridge> {
         if self.count < 2 {
@@ -405,7 +404,6 @@ impl Fronts {
             path.emit(
                 net,
                 grid,
-                rules,
                 &mut bridge.tracks,
                 &mut bridge.vias,
                 &mut edges,
@@ -527,7 +525,6 @@ pub(in crate::ocean) fn stitch(
             &mut grid,
             &copper,
             net,
-            rules,
             if split_pour { 80. } else { 30. },
         ));
     }

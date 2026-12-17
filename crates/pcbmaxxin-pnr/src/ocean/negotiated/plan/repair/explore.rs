@@ -355,7 +355,7 @@ impl Window<'_> {
                         s.net_id == id
                             && &s.layer == layer
                             && pt_seg_dist(p, (s.x0, s.y0), (s.x1, s.y1))
-                                <= (v.size + s.width) * 0.5 + grid.gap + grid.pitch
+                                <= (v.size + s.width) * 0.5 + grid.profile.gap + grid.pitch
                     }) {
                         owners.insert(v.net_id);
                     }
@@ -398,7 +398,7 @@ impl Window<'_> {
 
     fn crossings(&self, gaps: &[Pin2Pin]) -> Result<Vec<u32>> {
         let mut bounded = self.base.for_net(self.target).clone();
-        bounded.restrict_region(&self.rules, self.region);
+        bounded.restrict_region(self.region);
         let grid = &bounded;
         let board = self.original;
         let visit = |record: &mut dyn FnMut(Resource, u32)| -> Result<()> {

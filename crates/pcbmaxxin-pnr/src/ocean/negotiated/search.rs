@@ -556,7 +556,7 @@ impl Search {
                     // A small annulus can make the drill-spacing rule
                     // stricter than separation of same-net copper lands.
                     (p.0 - q.0).hypot(p.1 - q.1) + 1e-7
-                        < rules.diameter.max(rules.drill + rules.drill_spacing)
+                        < grid.profile.diameter.max(grid.profile.drill + rules.drill_spacing)
                 }) {
                     return None;
                 }

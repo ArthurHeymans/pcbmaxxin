@@ -173,16 +173,19 @@ pub struct KeepoutZone {
 impl KeepoutZone {
     /// A disk must be entirely outside a keepout. Interior cutouts are
     /// usable; a board-wide guard ring is not a board-wide obstacle.
-    pub fn intersects_disk(&self,x:f64,y:f64,radius:f64)->bool {
+    pub fn intersects_disk(&self, x: f64, y: f64, radius: f64) -> bool {
         if self.contours.is_empty() {
-            let dx=(self.rect.x0-x).max(x-self.rect.x1).max(0.);
-            let dy=(self.rect.y0-y).max(y-self.rect.y1).max(0.);
-            return dx.hypot(dy)<=radius;
+            let dx = (self.rect.x0 - x).max(x - self.rect.x1).max(0.);
+            let dy = (self.rect.y0 - y).max(y - self.rect.y1).max(0.);
+            return dx.hypot(dy) <= radius;
         }
-        !matches!(disk_location(&self.contours,x,y,radius),DiskLocation::Outside)
+        !matches!(
+            disk_location(&self.contours, x, y, radius),
+            DiskLocation::Outside
+        )
     }
 
-    pub fn matches_layer(&self,layer:&str)->bool {
+    pub fn matches_layer(&self, layer: &str) -> bool {
         self.layers.is_empty()
             || self.layers.iter().any(|s| {
                 s == layer || s == "*.Cu" || (s == "F&B.Cu" && matches!(layer, "F.Cu" | "B.Cu"))
@@ -191,21 +194,36 @@ impl KeepoutZone {
 
     /// A swept track or via must stay outside a keepout. Testing only the
     /// endpoints misses a diagonal step that clips a corner between cells.
-    pub fn intersects_segment(&self,a:(f64,f64),b:(f64,f64),radius:f64)->bool {
+    pub fn intersects_segment(&self, a: (f64, f64), b: (f64, f64), radius: f64) -> bool {
         if self.contours.is_empty() {
-            let r=&self.rect;
-            let inside=|p:(f64,f64)|p.0>=r.x0&&p.0<=r.x1&&p.1>=r.y0&&p.1<=r.y1;
-            if inside(a)||inside(b) {return true;}
-            return [((r.x0,r.y0),(r.x1,r.y0)),((r.x1,r.y0),(r.x1,r.y1)),
-                    ((r.x1,r.y1),(r.x0,r.y1)),((r.x0,r.y1),(r.x0,r.y0))]
-                .into_iter().any(|(c,d)|segment_segment_distance(a,b,c,d)<=radius);
+            let r = &self.rect;
+            let inside = |p: (f64, f64)| p.0 >= r.x0 && p.0 <= r.x1 && p.1 >= r.y0 && p.1 <= r.y1;
+            if inside(a) || inside(b) {
+                return true;
+            }
+            return [
+                ((r.x0, r.y0), (r.x1, r.y0)),
+                ((r.x1, r.y0), (r.x1, r.y1)),
+                ((r.x1, r.y1), (r.x0, r.y1)),
+                ((r.x0, r.y1), (r.x0, r.y0)),
+            ]
+            .into_iter()
+            .any(|(c, d)| segment_segment_distance(a, b, c, d) <= radius);
         }
-        if matches!(disk_location(&self.contours,a.0,a.1,0.),DiskLocation::Inside)
-            || matches!(disk_location(&self.contours,b.0,b.1,0.),DiskLocation::Inside) {
+        if matches!(
+            disk_location(&self.contours, a.0, a.1, 0.),
+            DiskLocation::Inside
+        ) || matches!(
+            disk_location(&self.contours, b.0, b.1, 0.),
+            DiskLocation::Inside
+        ) {
             return true;
         }
-        self.contours.iter().any(|ring|ring.iter().zip(ring.iter().cycle().skip(1)).any(
-            |(&c,&d)|segment_segment_distance(a,b,c,d)<=radius))
+        self.contours.iter().any(|ring| {
+            ring.iter()
+                .zip(ring.iter().cycle().skip(1))
+                .any(|(&c, &d)| segment_segment_distance(a, b, c, d) <= radius)
+        })
     }
 }
 
@@ -288,9 +306,12 @@ impl Board {
 
     pub fn from_doc(doc: PcbDocument) -> Result<Self, CoreError> {
         let ast = doc.ast();
-        if let Some(Node::List {items, ..})=doc.cst().nodes.first()
-            && items.iter().any(|n| list_head(n)==Some("module")) {
-            return Err(CoreError::Board("legacy KiCad module syntax: save a copy in KiCad 8 or later before routing".into()));
+        if let Some(Node::List { items, .. }) = doc.cst().nodes.first()
+            && items.iter().any(|n| list_head(n) == Some("module"))
+        {
+            return Err(CoreError::Board(
+                "legacy KiCad module syntax: save a copy in KiCad 8 or later before routing".into(),
+            ));
         }
 
         let copper_layers: Vec<CopperLayer> = ast
@@ -378,8 +399,11 @@ impl Board {
                     .enumerate()
                     // Paste stencil apertures inside exposed pads have no copper.
                     // Keep the original CST index and retain mechanical drills.
-                    .filter(|(_, p)| p.drill.is_some() || p.layers.is_empty()
-                        || p.layers.iter().any(|layer| layer.ends_with(".Cu")))
+                    .filter(|(_, p)| {
+                        p.drill.is_some()
+                            || p.layers.is_empty()
+                            || p.layers.iter().any(|layer| layer.ends_with(".Cu"))
+                    })
                     .map(|(pad_idx, p)| {
                         let [local_x, local_y] = p.at.unwrap_or([0.0, 0.0]);
                         let [size_x, size_y] = p.size.unwrap_or([0.5, 0.5]);
@@ -405,11 +429,14 @@ impl Board {
                             local_y,
                             size_x,
                             size_y,
-                            corner_radius: size_x.min(size_y) * match p.shape.as_deref() {
-                                Some("circle" | "oval") => 0.5,
-                                Some("roundrect") => p.roundrect_rratio.unwrap_or(0.0).clamp(0.0, 0.5),
-                                _ => 0.0,
-                            },
+                            corner_radius: size_x.min(size_y)
+                                * match p.shape.as_deref() {
+                                    Some("circle" | "oval") => 0.5,
+                                    Some("roundrect") => {
+                                        p.roundrect_rratio.unwrap_or(0.0).clamp(0.0, 0.5)
+                                    }
+                                    _ => 0.0,
+                                },
                             heatsink: p.property.as_deref() == Some("pad_prop_heatsink"),
                             mask_margin: p.solder_mask_margin.unwrap_or_default(),
                             copper_side: p.layers.iter().find_map(|l| match l.as_str() {
@@ -418,7 +445,10 @@ impl Board {
                                 _ => None,
                             }),
                             clearance: p.clearance.or(fp_clearance).unwrap_or_default(),
-                            polygon_half_size: custom.get(&(index, pad_idx)).copied().unwrap_or_default(),
+                            polygon_half_size: custom
+                                .get(&(index, pad_idx))
+                                .copied()
+                                .unwrap_or_default(),
                             rot_deg: pad_rot,
                             net_id,
                             thru_hole,
@@ -458,12 +488,17 @@ impl Board {
             let Some(Node::List { items, .. }) = doc.cst().nodes.first() else {
                 return Vec::new();
             };
-            children(items, kind).map(|object| {
-                match children(object, "net").next().and_then(|n| n.get(1)) {
-                    Some(Node::Atom { atom: Atom::Quoted(name), .. }) => Some(intern_net(name)),
-                    _ => None,
-                }
-            }).collect::<Vec<_>>()
+            children(items, kind)
+                .map(
+                    |object| match children(object, "net").next().and_then(|n| n.get(1)) {
+                        Some(Node::Atom {
+                            atom: Atom::Quoted(name),
+                            ..
+                        }) => Some(intern_net(name)),
+                        _ => None,
+                    },
+                )
+                .collect::<Vec<_>>()
         };
         let segment_nets = route_nets("segment");
         let via_nets = route_nets("via");
@@ -487,7 +522,11 @@ impl Board {
                     y1,
                     width: s.width.unwrap_or(0.15),
                     layer: s.layer.clone().unwrap_or_else(|| "F.Cu".into()),
-                    net_id: segment_nets.get(i).copied().flatten().unwrap_or(s.net.unwrap_or(0) as u32),
+                    net_id: segment_nets
+                        .get(i)
+                        .copied()
+                        .flatten()
+                        .unwrap_or(s.net.unwrap_or(0) as u32),
                 })
             })
             .collect();
@@ -503,40 +542,60 @@ impl Board {
                     y,
                     size: v.size.unwrap_or(0.5),
                     drill: v.drill.unwrap_or(0.25),
-                    net_id: via_nets.get(i).copied().flatten().unwrap_or(v.net.unwrap_or(0) as u32),
+                    net_id: via_nets
+                        .get(i)
+                        .copied()
+                        .flatten()
+                        .unwrap_or(v.net.unwrap_or(0) as u32),
                 })
             })
             .collect();
 
         let mut edge_cuts = Vec::new();
-        for g in ast.graphics.iter().filter(|g| g.layer.as_deref() == Some("Edge.Cuts")) {
-            let (Some([x, y]), Some([u, v])) = (g.start, g.end) else { continue };
+        for g in ast
+            .graphics
+            .iter()
+            .filter(|g| g.layer.as_deref() == Some("Edge.Cuts"))
+        {
+            let (Some([x, y]), Some([u, v])) = (g.start, g.end) else {
+                continue;
+            };
             // gr_rect stores opposite corners. The diagonal is not a cut.
             if g.token == "gr_rect" {
-                edge_cuts.extend([(x,y,u,y), (u,y,u,v), (u,v,x,v), (x,v,x,y)]);
+                edge_cuts.extend([(x, y, u, y), (u, y, u, v), (u, v, x, v), (x, v, x, y)]);
             } else if g.token != "gr_arc" {
-                edge_cuts.push((x,y,u,v));
+                edge_cuts.push((x, y, u, v));
             }
         }
         // PcbGraphic exposes start/end but not the midpoint of a KiCad arc.
         if let Some(Node::List { items, .. }) = doc.cst().nodes.first() {
             // Board-edge connectors can supply part of the actual outline
             // as footprint-local lines and arcs, e.g. a recessed USB port.
-            let local = footprints.iter().zip(children(items, "footprint")).flat_map(|(fp, nodes)| {
-                children(nodes, "fp_line").chain(children(nodes, "fp_arc"))
-                    .map(move |line| (Some(fp), line))
-            });
+            let local = footprints
+                .iter()
+                .zip(children(items, "footprint"))
+                .flat_map(|(fp, nodes)| {
+                    children(nodes, "fp_line")
+                        .chain(children(nodes, "fp_arc"))
+                        .map(move |line| (Some(fp), line))
+                });
             let global = children(items, "gr_arc").map(|arc| (None, arc));
             for (part, arc) in global.chain(local) {
-                let layer = children(arc, "layer").next().and_then(|n| n.get(1)).and_then(atom_str);
+                let layer = children(arc, "layer")
+                    .next()
+                    .and_then(|n| n.get(1))
+                    .and_then(atom_str);
                 if layer != Some("Edge.Cuts") {
                     continue;
                 }
                 let point = |key| {
-                    let (x, y) = arc.iter().find(|c| list_head(c) == Some(key)).and_then(node_xy)?;
+                    let (x, y) = arc
+                        .iter()
+                        .find(|c| list_head(c) == Some(key))
+                        .and_then(node_xy)?;
                     Some(part.map_or((x, y), |fp| {
                         let (s, c) = fp.rot_deg.to_radians().sin_cos();
-                        (fp.x + x*c + y*s, fp.y - x*s + y*c)
+                        (fp.x + x * c + y * s, fp.y - x * s + y * c)
                     }))
                 };
                 if let (Some(a), Some(b)) = (point("start"), point("end")) {
@@ -584,39 +643,66 @@ impl Board {
             return vec![];
         };
         let mut result = Vec::new();
-        // The parser turns an escaped newline into a plain letter, so the
-        // text alone hides extra lines. Count every escape in the source
-        // token as a possible line break.
-        let escapes: HashMap<&str, usize> = children(items, "gr_text")
-            .filter_map(|text| match text.get(1)? {
+        // The parser keeps only the letter of an escape, so `\n` reads as
+        // `n`. Decode each label and its justification from its source;
+        // both lists hold the top-level gr_text items in file order.
+        let raw = &self.doc.cst().raw;
+        let labels = children(items, "gr_text").map(|item| {
+            // KiCad 9 also writes `gr_text locked "..."` and bare words.
+            let text = item.iter().skip(1).find_map(|n| match n {
                 Node::Atom {
-                    atom: Atom::Quoted(s),
+                    atom: Atom::Quoted(_),
                     span,
-                } => Some((
-                    s.as_str(),
-                    (span.end - span.start).saturating_sub(s.len() + 2),
-                )),
+                } => Some(unescape(&raw[span.start + 1..span.end - 1])),
+                Node::Atom {
+                    atom: Atom::Symbol(s),
+                    ..
+                } if s != "locked" => Some(s.clone()),
                 _ => None,
-            })
-            .collect();
+            });
+            let justify: Vec<&str> = children(item, "effects")
+                .flat_map(|e| children(e, "justify"))
+                .flat_map(|j| j.iter().skip(1).filter_map(atom_str))
+                .collect();
+            (text, justify)
+        });
+        let texts = self
+            .doc
+            .ast()
+            .graphics
+            .iter()
+            .filter(|g| g.token == "gr_text");
         // Copper labels are obstacles too. KiCad's stroke font is
         // proportional; use a conservative rotated box, not text outlines.
-        for g in &self.doc.ast().graphics {
+        for (g, (text, justify)) in texts.zip(labels) {
             let (Some(layer), Some(text), Some([x, y]), Some([h, w])) =
-                (&g.layer, &g.text, g.at, g.font_size)
+                (&g.layer, text, g.at, g.font_size)
             else {
                 continue;
             };
-            if !layer.ends_with(".Cu") || g.token != "gr_text" {
+            if !layer.ends_with(".Cu") {
                 continue;
             }
-            // Extra lines stack around the anchor at KiCad's 1.62 spacing.
-            let breaks =
-                text.matches('\n').count() + escapes.get(text.as_str()).copied().unwrap_or(0);
+            // Extra lines stack at KiCad's 1.62 spacing.
+            let lines = text.lines().count().max(1);
+            let longest = text.lines().map(|l| l.chars().count()).max().unwrap_or(0);
             let stroke = g.font_thickness.unwrap_or_default();
-            let a = 0.7 * w * text.chars().count() as f64 + stroke;
-            let b = 0.7 * h + 0.81 * h * breaks as f64 + stroke;
+            let a = 0.7 * w * longest as f64 + stroke;
+            let b = 0.7 * h + 0.81 * h * (lines - 1) as f64 + stroke;
+            // A justified block starts at the anchor and extends away from
+            // it along the text axes; mirrored text runs the other way.
+            let has = |word| justify.contains(&word);
+            let mut along = (has("left") as i8 - has("right") as i8) as f64;
+            if has("mirror") {
+                along = -along;
+            }
+            let down = (has("top") as i8 - has("bottom") as i8) as f64;
+            // Strokes and descenders reach past the anchor on its own side.
+            let (a_shift, b_shift) = (a - stroke, b - 0.3 * h - stroke);
             let (s, c) = g.angle.unwrap_or_default().to_radians().sin_cos();
+            // On screen, y points down and KiCad angles turn counterclockwise.
+            let x = x + along * a_shift * c + down * b_shift * s;
+            let y = y - along * a_shift * s + down * b_shift * c;
             let (dx, dy) = (a * c.abs() + b * s.abs(), a * s.abs() + b * c.abs());
             result.push((
                 layer.clone(),
@@ -771,44 +857,83 @@ impl Board {
     /// Stackup of an outer trace and its immediately adjacent copper layer.
     /// Reject composite substrates instead of silently choosing one ply.
     pub fn microstrip(&self, layer: &str) -> Option<crate::electrical::Microstrip> {
-        let Some(Node::List {items, ..})=self.doc.cst().nodes.first() else {return None;};
-        let setup=children(items,"setup").next()?;
-        let stack=children(setup,"stackup").next()?;
-        let mut layers:Vec<_>=children(stack,"layer").collect();
-        match layer {"F.Cu"=>{},"B.Cu"=>layers.reverse(),_=>return None}
-        let start=layers.iter().position(|row|row.get(1).and_then(atom_str)==Some(layer))?;
-        let [trace,substrate,plane]=layers.get(start..start+3)? else {return None;};
-        let field=|row,key| {
-            let mut fields=children(row,key);
-            let value=fields.next()?.get(1).and_then(atom_str)?;
+        let Some(Node::List { items, .. }) = self.doc.cst().nodes.first() else {
+            return None;
+        };
+        let setup = children(items, "setup").next()?;
+        let stack = children(setup, "stackup").next()?;
+        let mut layers: Vec<_> = children(stack, "layer").collect();
+        match layer {
+            "F.Cu" => {}
+            "B.Cu" => layers.reverse(),
+            _ => return None,
+        }
+        let start = layers
+            .iter()
+            .position(|row| row.get(1).and_then(atom_str) == Some(layer))?;
+        let [trace, substrate, plane] = layers.get(start..start + 3)? else {
+            return None;
+        };
+        let field = |row, key| {
+            let mut fields = children(row, key);
+            let value = fields.next()?.get(1).and_then(atom_str)?;
             fields.next().is_none().then_some(value)
         };
-        if field(trace,"type")? != "copper" || field(plane,"type")? != "copper" || !matches!(field(substrate,"type")?,"core"|"prepreg") {return None;}
+        if field(trace, "type")? != "copper"
+            || field(plane, "type")? != "copper"
+            || !matches!(field(substrate, "type")?, "core" | "prepreg")
+        {
+            return None;
+        }
         Some(crate::electrical::Microstrip {
-            layer:layer.into(), adjacent:atom_str(plane.get(1)?)?.into(),
-            thickness_mm:field(trace,"thickness")?.parse().ok()?,
-            height_mm:field(substrate,"thickness")?.parse().ok()?,
-            epsilon_r:field(substrate,"epsilon_r")?.parse().ok()?,
+            layer: layer.into(),
+            adjacent: atom_str(plane.get(1)?)?.into(),
+            thickness_mm: field(trace, "thickness")?.parse().ok()?,
+            height_mm: field(substrate, "thickness")?.parse().ok()?,
+            epsilon_r: field(substrate, "epsilon_r")?.parse().ok()?,
         })
     }
 
     /// Read individual copper islands, not the zone outline. These polygons are
     /// valid only for the board as last refilled and saved by KiCad.
     pub fn saved_fills(&self) -> Vec<(String, Pour)> {
-        let Some(Node::List {items, ..}) = self.doc.cst().nodes.first() else { return vec![]; };
+        let Some(Node::List { items, .. }) = self.doc.cst().nodes.first() else {
+            return vec![];
+        };
         let mut fills = vec![];
         for zone in children(items, "zone") {
-            let Some(name) = children(zone, "net_name").chain(children(zone, "net"))
-                .find_map(|args| args.get(1).and_then(atom_str)) else { continue; };
+            let Some(name) = children(zone, "net_name")
+                .chain(children(zone, "net"))
+                .find_map(|args| args.get(1).and_then(atom_str))
+            else {
+                continue;
+            };
             for polygon in children(zone, "filled_polygon") {
-                let layer = children(polygon, "layer").chain(children(zone, "layer"))
+                let layer = children(polygon, "layer")
+                    .chain(children(zone, "layer"))
                     .find_map(|args| args.get(1).and_then(atom_str));
-                let Some(layer) = layer else { continue; };
-                let contours: Vec<_> = children(polygon, "pts").map(|nodes| {
-                    nodes.iter().filter(|n| list_head(n) == Some("xy")).filter_map(node_xy).collect::<Vec<_>>()
-                }).filter(|ring| ring.len() >= 3).collect();
+                let Some(layer) = layer else {
+                    continue;
+                };
+                let contours: Vec<_> = children(polygon, "pts")
+                    .map(|nodes| {
+                        nodes
+                            .iter()
+                            .filter(|n| list_head(n) == Some("xy"))
+                            .filter_map(node_xy)
+                            .collect::<Vec<_>>()
+                    })
+                    .filter(|ring| ring.len() >= 3)
+                    .collect();
                 if !contours.is_empty() {
-                    fills.push((name.to_owned(), Pour {layer: layer.to_owned(), priority: 0, contours}));
+                    fills.push((
+                        name.to_owned(),
+                        Pour {
+                            layer: layer.to_owned(),
+                            priority: 0,
+                            contours,
+                        },
+                    ));
                 }
             }
         }
@@ -819,29 +944,42 @@ impl Board {
     /// Its position is the first outline vertex, not a point in the fill.
     /// Skip ambiguous, multilayer and multi-contour zones.
     pub fn zone_remnant(&self, name: &str, layer: &str, anchor: (f64, f64)) -> Option<ZoneRemnant> {
-        let Node::List { items, .. } = self.doc.cst().nodes.first()? else { return None };
+        let Node::List { items, .. } = self.doc.cst().nodes.first()? else {
+            return None;
+        };
         let mut matches = children(items, "zone").filter(|zone| {
-            let net = children(zone, "net_name").chain(children(zone, "net"))
+            let net = children(zone, "net_name")
+                .chain(children(zone, "net"))
                 .find_map(|args| args.get(1).and_then(atom_str));
             let side = children(zone, "layer").find_map(|args| args.get(1).and_then(atom_str));
-            net == Some(name) && side == Some(layer) && children(zone, "keepout").next().is_none()
-                && children(zone, "polygon").flat_map(|p| children(p, "pts"))
-                    .filter_map(|pts| pts.iter().find_map(node_xy)).any(|p| {
-                        (anchor.0 - p.0).hypot(anchor.1 - p.1) <= 1e-6
-                    })
+            net == Some(name)
+                && side == Some(layer)
+                && children(zone, "keepout").next().is_none()
+                && children(zone, "polygon")
+                    .flat_map(|p| children(p, "pts"))
+                    .filter_map(|pts| pts.iter().find_map(node_xy))
+                    .any(|p| (anchor.0 - p.0).hypot(anchor.1 - p.1) <= 1e-6)
         });
         let zone = matches.next()?;
-        if matches.next().is_some() { return None; }
+        if matches.next().is_some() {
+            return None;
+        }
         fn ring(nodes: &[Node]) -> Option<Vec<(f64, f64)>> {
             let mut rings = children(nodes, "pts");
-            let points = rings.next()?.iter().skip(1).map(node_xy).collect::<Option<Vec<_>>>()?;
+            let points = rings
+                .next()?
+                .iter()
+                .skip(1)
+                .map(node_xy)
+                .collect::<Option<Vec<_>>>()?;
             (rings.next().is_none() && points.len() >= 3).then_some(points)
         }
         let mut outlines = children(zone, "polygon");
         let outline = ring(outlines.next()?)?;
         let mut fills = children(zone, "filled_polygon");
         let fill = ring(fills.next()?)?;
-        (outlines.next().is_none() && fills.next().is_none()).then_some(ZoneRemnant {outline, fill})
+        (outlines.next().is_none() && fills.next().is_none())
+            .then_some(ZoneRemnant { outline, fill })
     }
 
     /// Refresh the fill marker and polygons from KiCad's checked copy of this
@@ -849,17 +987,26 @@ impl Board {
     pub fn with_checked_fills(&self, checked: &Board) -> Result<Vec<u8>, CoreError> {
         fn zones(board: &Board) -> Result<HashMap<&str, &Node>, CoreError> {
             let mut zones = HashMap::new();
-            let Some(Node::List {items, ..}) = board.doc.cst().nodes.first() else {
+            let Some(Node::List { items, .. }) = board.doc.cst().nodes.first() else {
                 return Err(CoreError::Board("missing board".into()));
             };
-            if children(items, "footprint").flat_map(|fp| children(fp, "zone"))
-                .any(|zone| children(zone, "keepout").next().is_none()) {
-                return Err(CoreError::Board("regional export cannot refresh footprint copper zones".into()));
+            if children(items, "footprint")
+                .flat_map(|fp| children(fp, "zone"))
+                .any(|zone| children(zone, "keepout").next().is_none())
+            {
+                return Err(CoreError::Board(
+                    "regional export cannot refresh footprint copper zones".into(),
+                ));
             }
             for zone in items.iter().filter(|n| list_head(n) == Some("zone")) {
-                let Node::List {items, ..} = zone else {unreachable!()};
-                if children(items, "keepout").next().is_some() {continue;}
-                let id = children(items, "uuid").chain(children(items, "tstamp"))
+                let Node::List { items, .. } = zone else {
+                    unreachable!()
+                };
+                if children(items, "keepout").next().is_some() {
+                    continue;
+                }
+                let id = children(items, "uuid")
+                    .chain(children(items, "tstamp"))
                     .find_map(|args| args.get(1).and_then(atom_str))
                     .ok_or_else(|| CoreError::Board("missing zone identity".into()))?;
                 if zones.insert(id, zone).is_some() {
@@ -868,29 +1015,59 @@ impl Board {
             }
             Ok(zones)
         }
-        fn polygons(zone: &Node) -> impl Iterator<Item=Span> {
-            let Node::List {items, ..} = zone else {unreachable!()};
-            items.iter().filter(|n| list_head(n) == Some("filled_polygon")).map(node_span)
+        fn polygons(zone: &Node) -> impl Iterator<Item = Span> {
+            let Node::List { items, .. } = zone else {
+                unreachable!()
+            };
+            items
+                .iter()
+                .filter(|n| list_head(n) == Some("filled_polygon"))
+                .map(node_span)
         }
         let source = self.doc.cst().to_lossless_string();
         let filled = checked.doc.cst().to_lossless_string();
         let mut refreshed = zones(checked)?;
         let mut edits = Vec::new();
         for (id, zone) in zones(self)? {
-            let replacement = refreshed.remove(id).ok_or_else(|| CoreError::Board("unmatched refilled zone".into()))?;
-            for span in polygons(zone) { edits.push((span.start, span.end, String::new())); }
+            let replacement = refreshed
+                .remove(id)
+                .ok_or_else(|| CoreError::Board("unmatched refilled zone".into()))?;
+            for span in polygons(zone) {
+                edits.push((span.start, span.end, String::new()));
+            }
             let mut insert = String::new();
             // KiCad stores IsFilled separately from the cached polygons.
             // Keep the original thermal, hatch and island settings intact.
-            let Node::List {items: fresh, ..} = replacement else {unreachable!()};
-            let Node::List {items: original, ..} = zone else {unreachable!()};
-            let filled_now = children(fresh, "fill").next().and_then(|f| f.get(1)).and_then(atom_str) == Some("yes");
+            let Node::List { items: fresh, .. } = replacement else {
+                unreachable!()
+            };
+            let Node::List {
+                items: original, ..
+            } = zone
+            else {
+                unreachable!()
+            };
+            let filled_now = children(fresh, "fill")
+                .next()
+                .and_then(|f| f.get(1))
+                .and_then(atom_str)
+                == Some("yes");
             if let Some(fields) = children(original, "fill").next() {
-                let marker = fields.get(1).filter(|n| matches!(atom_str(n), Some("yes" | "no")));
+                let marker = fields
+                    .get(1)
+                    .filter(|n| matches!(atom_str(n), Some("yes" | "no")));
                 if filled_now != (marker.and_then(atom_str) == Some("yes")) {
                     if let Some(node) = marker {
                         let span = node_span(node);
-                        edits.push((span.start, span.end, if filled_now { "yes".to_owned() } else { String::new() }));
+                        edits.push((
+                            span.start,
+                            span.end,
+                            if filled_now {
+                                "yes".to_owned()
+                            } else {
+                                String::new()
+                            },
+                        ));
                     } else {
                         let at = node_span(&fields[0]).end;
                         edits.push((at, at, " yes".to_owned()));
@@ -903,17 +1080,19 @@ impl Board {
                 insert.push_str("\n\t\t");
                 insert.push_str(&filled[span.start..span.end]);
             }
-            let at = node_span(zone).end-1;
+            let at = node_span(zone).end - 1;
             edits.push((at, at, insert));
         }
-        if !refreshed.is_empty() {return Err(CoreError::Board("unexpected refilled zone".into()));}
-        edits.sort_by_key(|e|e.0);
-        let mut out=Vec::new();
-        let mut from=0;
-        for (start,end,replace) in edits {
+        if !refreshed.is_empty() {
+            return Err(CoreError::Board("unexpected refilled zone".into()));
+        }
+        edits.sort_by_key(|e| e.0);
+        let mut out = Vec::new();
+        let mut from = 0;
+        for (start, end, replace) in edits {
             out.extend_from_slice(&source.as_bytes()[from..start]);
             out.extend_from_slice(replace.as_bytes());
-            from=end;
+            from = end;
         }
         out.extend_from_slice(&source.as_bytes()[from..]);
         Ok(out)
@@ -940,16 +1119,24 @@ impl Board {
 
     /// Locks are not part of TrackSegment. Use the same CST check as removal.
     pub fn locked_segments(&self) -> std::collections::HashSet<usize> {
-        let Some(Node::List {items,..}) = self.doc.cst().nodes.first() else { return Default::default() };
-        children(items, "segment").enumerate()
-            .filter_map(|(i, fields)| copper_locked(fields).then_some(i)).collect()
+        let Some(Node::List { items, .. }) = self.doc.cst().nodes.first() else {
+            return Default::default();
+        };
+        children(items, "segment")
+            .enumerate()
+            .filter_map(|(i, fields)| copper_locked(fields).then_some(i))
+            .collect()
     }
 
     /// Locks are not part of Via. Use the same CST check as removal.
     pub fn locked_vias(&self) -> std::collections::HashSet<usize> {
-        let Some(Node::List {items,..}) = self.doc.cst().nodes.first() else { return Default::default() };
-        children(items, "via").enumerate()
-            .filter_map(|(i, fields)| copper_locked(fields).then_some(i)).collect()
+        let Some(Node::List { items, .. }) = self.doc.cst().nodes.first() else {
+            return Default::default();
+        };
+        children(items, "via")
+            .enumerate()
+            .filter_map(|(i, fields)| copper_locked(fields).then_some(i))
+            .collect()
     }
 
     /// Remove only these original straight tracks and vias. All other records,
@@ -975,7 +1162,8 @@ impl Board {
         strip_arcs: &std::collections::HashSet<u32>,
     ) -> Result<(), CoreError> {
         if !matches!(self.copper_edit, CopperEdit::Keep)
-            || !self.appended_segments.is_empty() || !self.appended_vias.is_empty()
+            || !self.appended_segments.is_empty()
+            || !self.appended_vias.is_empty()
         {
             return Err(CoreError::Board("select nets before editing copper".into()));
         }
@@ -991,43 +1179,68 @@ impl Board {
         for node in items {
             let id = match list_head(node) {
                 Some("segment") => {
-                    let (i,s) = segments.next().ok_or_else(mismatch)?;
-                    if !select_seg(i, s) { continue; }
+                    let (i, s) = segments.next().ok_or_else(mismatch)?;
+                    if !select_seg(i, s) {
+                        continue;
+                    }
                     s.net_id
                 }
                 Some("via") => {
                     let (i, v) = vias.next().ok_or_else(mismatch)?;
-                    if !select_via(i, v) { continue; }
+                    if !select_via(i, v) {
+                        continue;
+                    }
                     v.net_id
-                },
+                }
                 Some("arc") => {
-                    let Node::List { items, .. } = node else { return Err(mismatch()); };
+                    let Node::List { items, .. } = node else {
+                        return Err(mismatch());
+                    };
                     let child = |key| items.iter().find(|c| list_head(c) == Some(key));
                     let field = |key| match child(key)? {
                         Node::List { items, .. } => items.get(1),
                         _ => None,
                     };
                     let id = match field("net") {
-                        Some(Node::Atom { atom: Atom::Quoted(name), .. }) => names.get(name.as_str()).copied(),
+                        Some(Node::Atom {
+                            atom: Atom::Quoted(name),
+                            ..
+                        }) => names.get(name.as_str()).copied(),
                         Some(n) => atom_str(n).and_then(|s| s.parse().ok()),
                         None => Some(0),
-                    }.ok_or_else(mismatch)?;
+                    }
+                    .ok_or_else(mismatch)?;
                     if !strip_arcs.contains(&id) {
                         let point = |key| child(key).and_then(node_xy).ok_or_else(mismatch);
-                        let width: f64 = field("width").and_then(atom_str).and_then(|s| s.parse().ok()).ok_or_else(mismatch)?;
+                        let width: f64 = field("width")
+                            .and_then(atom_str)
+                            .and_then(|s| s.parse().ok())
+                            .ok_or_else(mismatch)?;
                         let layer = field("layer").and_then(atom_str).ok_or_else(mismatch)?;
                         let mut chords = Vec::new();
                         append_edge_arc(&mut chords, point("start")?, point("mid")?, point("end")?);
                         // Inflate by the chord error on both sides. These are
                         // search obstacles only; save keeps the original arc.
-                        arc_obstacles.extend(chords.into_iter().map(|(x0,y0,x1,y1)| TrackSegment {
-                            x0,y0,x1,y1,width: width + 0.002,layer: layer.into(),net_id: id,
+                        arc_obstacles.extend(chords.into_iter().map(|(x0, y0, x1, y1)| {
+                            TrackSegment {
+                                x0,
+                                y0,
+                                x1,
+                                y1,
+                                width: width + 0.002,
+                                layer: layer.into(),
+                                net_id: id,
+                            }
                         }));
                         continue;
                     }
                     id
                 }
-                Some("zone") if is_teardrop_zone(node) => return Err(CoreError::Board("remove teardrops before incremental routing".into())),
+                Some("zone") if is_teardrop_zone(node) => {
+                    return Err(CoreError::Board(
+                        "remove teardrops before incremental routing".into(),
+                    ));
+                }
                 _ => continue,
             };
             if let Node::List { items, .. } = node
@@ -1072,7 +1285,11 @@ impl Board {
         let Some(root) = self.doc.cst().nodes.first() else {
             return Err(CoreError::Board("empty CST document".into()));
         };
-        let Node::List { items, span: root_span } = root else {
+        let Node::List {
+            items,
+            span: root_span,
+        } = root
+        else {
             return Err(CoreError::Board("root CST node is not a list".into()));
         };
 
@@ -1084,9 +1301,11 @@ impl Board {
             match list_head(node) {
                 Some("footprint") => {
                     if let Some(fp) = self.footprints.get(fp_idx)
-                        && (!matches!(self.copper_edit, CopperEdit::Selected(_)) || self.doc.ast().footprints.get(fp_idx).is_none_or(|src| {
-                            src.at != Some([fp.x,fp.y]) || src.rotation.unwrap_or_default() != fp.rot_deg
-                        }))
+                        && (!matches!(self.copper_edit, CopperEdit::Selected(_))
+                            || self.doc.ast().footprints.get(fp_idx).is_none_or(|src| {
+                                src.at != Some([fp.x, fp.y])
+                                    || src.rotation.unwrap_or_default() != fp.rot_deg
+                            }))
                         && let Some(at_span) = find_child_span(node, "at")
                     {
                         let replacement = if fp.rot_deg.abs() > 1e-6 {
@@ -1107,7 +1326,9 @@ impl Board {
                     let s = node_span(node);
                     edits.push((s.start, s.end, String::new()));
                 }
-                Some("zone") if matches!(self.copper_edit, CopperEdit::Strip) && is_teardrop_zone(node) => {
+                Some("zone")
+                    if matches!(self.copper_edit, CopperEdit::Strip) && is_teardrop_zone(node) =>
+                {
                     let s = node_span(node);
                     edits.push((s.start, s.end, String::new()));
                 }
@@ -1130,12 +1351,13 @@ impl Board {
 
             let kicad10_string_nets = self.doc.ast().version.unwrap_or(0) >= 2026_0000;
             let fmt_net = |net_id: u32| -> String {
-                if kicad10_string_nets
-                    && let Some(name) = self.net_name_by_id.get(&net_id)
-                {
+                if kicad10_string_nets && let Some(name) = self.net_name_by_id.get(&net_id) {
                     // A single backslash would escape the following character
                     // on reload, separating emitted copper from its pad net.
-                    format!("(net \"{}\")", name.replace('\\', "\\\\").replace('"', "\\\""))
+                    format!(
+                        "(net \"{}\")",
+                        name.replace('\\', "\\\\").replace('"', "\\\"")
+                    )
                 } else {
                     format!("(net {net_id})")
                 }
@@ -1301,7 +1523,10 @@ fn parse_keepout_zone(node: &Node) -> Option<KeepoutZone> {
         return None;
     };
     let ko_node = z_items.iter().find(|c| list_head(c) == Some("keepout"))?;
-    let Node::List { items: ko_items, .. } = ko_node else {
+    let Node::List {
+        items: ko_items, ..
+    } = ko_node
+    else {
         return None;
     };
     let mut no_tracks = false;
@@ -1374,7 +1599,9 @@ fn parse_keepout_zone(node: &Node) -> Option<KeepoutZone> {
                     y1 = y1.max(wy);
                 }
             }
-            if contour.len()>=3 {contours.push(contour);}
+            if contour.len() >= 3 {
+                contours.push(contour);
+            }
         }
     }
 
@@ -1393,7 +1620,9 @@ fn extract_keepouts_from_cst(root: Option<&Node>) -> Vec<KeepoutZone> {
         return out;
     };
     for node in items.iter().chain(children(items, "footprint").flatten()) {
-        if list_head(node) == Some("zone") && let Some(zone) = parse_keepout_zone(node) {
+        if list_head(node) == Some("zone")
+            && let Some(zone) = parse_keepout_zone(node)
+        {
             out.push(zone);
         }
     }
@@ -1426,14 +1655,18 @@ impl Pour {
     /// Rasterize filled copper using the same even-odd rule as disk queries.
     /// Only edges crossing a scanline contribute, including those of cutouts.
     pub fn rasterize(&self, origin: (f64, f64), pitch: f64, width: usize, pixels: &mut [bool]) {
-        if width == 0 || !pitch.is_finite() || pitch <= 0. {return;}
+        if width == 0 || !pitch.is_finite() || pitch <= 0. {
+            return;
+        }
         let (x0, y0) = origin;
         let height = pixels.len() / width;
         let mut rows = vec![Vec::new(); height];
         for ring in &self.contours {
             for (&(a, b), &(u, v)) in ring.iter().zip(ring.iter().cycle().skip(1)) {
                 let lo = (((b.min(v) - y0) / pitch).floor() as usize).min(height);
-                let hi = (((b.max(v) - y0) / pitch).ceil() as usize).saturating_add(1).min(height);
+                let hi = (((b.max(v) - y0) / pitch).ceil() as usize)
+                    .saturating_add(1)
+                    .min(height);
                 for (offset, row) in rows[lo..hi].iter_mut().enumerate() {
                     let y = y0 + (lo + offset) as f64 * pitch;
                     if (b > y) != (v > y) {
@@ -1454,52 +1687,73 @@ impl Pour {
     /// Even-odd containment handles concavity and interior cutouts. Require the
     /// whole annulus to fit, not just its center.
     pub fn contains_disk(&self, x: f64, y: f64, radius: f64) -> bool {
-        matches!(disk_location(&self.contours,x,y,radius),DiskLocation::Inside)
+        matches!(
+            disk_location(&self.contours, x, y, radius),
+            DiskLocation::Inside
+        )
     }
 }
 
-fn point_segment_distance(p:(f64,f64),a:(f64,f64),b:(f64,f64))->f64 {
-    let (vx,vy)=(b.0-a.0,b.1-a.1);
-    let l2=vx*vx+vy*vy;
-    let t=if l2>1e-12 {(((p.0-a.0)*vx+(p.1-a.1)*vy)/l2).clamp(0.,1.)} else {0.};
-    (p.0-(a.0+t*vx)).hypot(p.1-(a.1+t*vy))
+fn point_segment_distance(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
+    let (vx, vy) = (b.0 - a.0, b.1 - a.1);
+    let l2 = vx * vx + vy * vy;
+    let t = if l2 > 1e-12 {
+        (((p.0 - a.0) * vx + (p.1 - a.1) * vy) / l2).clamp(0., 1.)
+    } else {
+        0.
+    };
+    (p.0 - (a.0 + t * vx)).hypot(p.1 - (a.1 + t * vy))
 }
 
-fn segment_segment_distance(a:(f64,f64),b:(f64,f64),c:(f64,f64),d:(f64,f64))->f64 {
-    let (rx,ry)=(b.0-a.0,b.1-a.1);
-    let (sx,sy)=(d.0-c.0,d.1-c.1);
-    let denom=rx*sy-ry*sx;
-    if denom.abs()>1e-12 {
-        let (qx,qy)=(c.0-a.0,c.1-a.1);
-        let t=(qx*sy-qy*sx)/denom;
-        let u=(qx*ry-qy*rx)/denom;
-        if (0.0..=1.0).contains(&t)&&(0.0..=1.0).contains(&u) {return 0.;}
+fn segment_segment_distance(a: (f64, f64), b: (f64, f64), c: (f64, f64), d: (f64, f64)) -> f64 {
+    let (rx, ry) = (b.0 - a.0, b.1 - a.1);
+    let (sx, sy) = (d.0 - c.0, d.1 - c.1);
+    let denom = rx * sy - ry * sx;
+    if denom.abs() > 1e-12 {
+        let (qx, qy) = (c.0 - a.0, c.1 - a.1);
+        let t = (qx * sy - qy * sx) / denom;
+        let u = (qx * ry - qy * rx) / denom;
+        if (0.0..=1.0).contains(&t) && (0.0..=1.0).contains(&u) {
+            return 0.;
+        }
     }
-    point_segment_distance(a,c,d).min(point_segment_distance(b,c,d))
-        .min(point_segment_distance(c,a,b)).min(point_segment_distance(d,a,b))
+    point_segment_distance(a, c, d)
+        .min(point_segment_distance(b, c, d))
+        .min(point_segment_distance(c, a, b))
+        .min(point_segment_distance(d, a, b))
 }
 
-enum DiskLocation { Inside, Outside, Crossing }
+enum DiskLocation {
+    Inside,
+    Outside,
+    Crossing,
+}
 
-fn disk_location(contours:&[Vec<(f64,f64)>], x:f64,y:f64,radius:f64)->DiskLocation {
-        let mut inside = false;
-        for ring in contours {
-            for (&(ax, ay), &(bx, by)) in ring.iter().zip(ring.iter().cycle().skip(1)) {
-                let (dx, dy) = (bx - ax, by - ay);
-                let length2 = dx * dx + dy * dy;
-                if length2 == 0.0 { continue; }
-                if radius > 0. && y >= ay.min(by) - radius && y <= ay.max(by) + radius {
-                    let t = (((x - ax) * dx + (y - ay) * dy) / length2).clamp(0.0, 1.0);
-                    if (x - ax - t * dx).hypot(y - ay - t * dy) < radius {
-                        return DiskLocation::Crossing;
-                    }
-                }
-                if (ay > y) != (by > y) && x < ax + dx * (y - ay) / dy {
-                    inside = !inside;
+fn disk_location(contours: &[Vec<(f64, f64)>], x: f64, y: f64, radius: f64) -> DiskLocation {
+    let mut inside = false;
+    for ring in contours {
+        for (&(ax, ay), &(bx, by)) in ring.iter().zip(ring.iter().cycle().skip(1)) {
+            let (dx, dy) = (bx - ax, by - ay);
+            let length2 = dx * dx + dy * dy;
+            if length2 == 0.0 {
+                continue;
+            }
+            if radius > 0. && y >= ay.min(by) - radius && y <= ay.max(by) + radius {
+                let t = (((x - ax) * dx + (y - ay) * dy) / length2).clamp(0.0, 1.0);
+                if (x - ax - t * dx).hypot(y - ay - t * dy) < radius {
+                    return DiskLocation::Crossing;
                 }
             }
+            if (ay > y) != (by > y) && x < ax + dx * (y - ay) / dy {
+                inside = !inside;
+            }
         }
-        if inside {DiskLocation::Inside} else {DiskLocation::Outside}
+    }
+    if inside {
+        DiskLocation::Inside
+    } else {
+        DiskLocation::Outside
+    }
 }
 
 fn children<'a>(nodes: &'a [Node], head: &'a str) -> impl Iterator<Item = &'a [Node]> {
@@ -1507,6 +1761,24 @@ fn children<'a>(nodes: &'a [Node], head: &'a str) -> impl Iterator<Item = &'a [N
         Node::List { items, .. } if list_head(n) == Some(head) => Some(items.as_slice()),
         _ => None,
     })
+}
+
+/// The body of a quoted KiCad token with `\n` decoded as a line break.
+/// Other escapes keep their next character, which can only widen a label.
+fn unescape(body: &str) -> String {
+    let mut out = String::with_capacity(body.len());
+    let mut chars = body.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.next() {
+                Some('n') => out.push('\n'),
+                Some(next) => out.push(next),
+                None => {}
+            },
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 type ZoneMap = (HashMap<u32, Vec<String>>, HashMap<u32, Vec<Pour>>);
@@ -1534,7 +1806,12 @@ fn extract_zone_layers_from_cst(
         // Skip tiny local copper islands (< 6mm x 6mm) so pad heatsinks aren't mistaken for power planes.
         let contours: Vec<Vec<_>> = children(z_items, "polygon")
             .flat_map(|poly| children(poly, "pts"))
-            .map(|pts| pts.iter().filter(|n| list_head(n) == Some("xy")).filter_map(node_xy).collect::<Vec<_>>())
+            .map(|pts| {
+                pts.iter()
+                    .filter(|n| list_head(n) == Some("xy"))
+                    .filter_map(node_xy)
+                    .collect::<Vec<_>>()
+            })
             .filter(|ring| ring.len() >= 3)
             .collect();
         let mut lo = [f64::INFINITY; 2];
@@ -1589,11 +1866,15 @@ fn extract_zone_layers_from_cst(
                     if !entry.iter().any(|l| l == lname) {
                         entry.push(lname.to_owned());
                     }
-                    let priority = children(z_items, "priority").next()
-                        .and_then(|items| items.get(1)).and_then(atom_str)
-                        .and_then(|s| s.parse().ok()).unwrap_or_default();
+                    let priority = children(z_items, "priority")
+                        .next()
+                        .and_then(|items| items.get(1))
+                        .and_then(atom_str)
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or_default();
                     pours.entry(net_id).or_default().push(Pour {
-                        layer: lname.to_owned(), priority,
+                        layer: lname.to_owned(),
+                        priority,
                         contours: contours.clone(),
                     });
                 }
@@ -1613,31 +1894,31 @@ fn custom_pad_bounds(root: Option<&Node>) -> HashMap<(usize, usize), [f64; 2]> {
             // An eccentric through-hole pad has its anchor at the drill,
             // not the center of the copper. Keep the drill as the terminal
             // and bound both sides of the shifted land in pad coordinates.
-            if let Some((dx, dy)) = children(pad, "drill")
-                .flatten()
-                .find(|n| list_head(n) == Some("offset"))
-                .and_then(node_xy)
-                && let Some((w, h)) = pad
-                    .iter()
-                    .find(|n| list_head(n) == Some("size"))
-                    .and_then(node_xy)
-            {
-                result.insert((fi, pi), [w / 2. + dx.abs(), h / 2. + dy.abs()]);
-            }
             // A trapezoid's delta widens one end of each axis by half its
             // value (KiCad TransformTrapezoidToPolygon). Bound the corners.
-            if let Some((dx, dy)) = pad
+            let offset = children(pad, "drill")
+                .flatten()
+                .find(|n| list_head(n) == Some("offset"))
+                .and_then(node_xy);
+            let delta = pad
                 .iter()
                 .find(|n| list_head(n) == Some("rect_delta"))
-                .and_then(node_xy)
+                .and_then(node_xy);
+            if (offset.is_some() || delta.is_some())
                 && let Some((w, h)) = pad
                     .iter()
                     .find(|n| list_head(n) == Some("size"))
                     .and_then(node_xy)
             {
-                let size = result.entry((fi, pi)).or_insert([0.0_f64; 2]);
-                size[0] = size[0].max((w + dy.abs()) / 2.);
-                size[1] = size[1].max((h + dx.abs()) / 2.);
+                let (ox, oy) = offset.unwrap_or_default();
+                let (dx, dy) = delta.unwrap_or_default();
+                result.insert(
+                    (fi, pi),
+                    [
+                        w / 2. + ox.abs() + dy.abs() / 2.,
+                        h / 2. + oy.abs() + dx.abs() / 2.,
+                    ],
+                );
             }
             // Custom QFN lands often extend a rectangular anchor with a
             // circular toe. Include the stroke and the off-center radius.
@@ -1688,7 +1969,10 @@ fn extract_pad_rots_from_cst(root: Option<&Node>) -> Vec<Vec<f64>> {
         .iter()
         .filter(|n| list_head(n) == Some("footprint"))
         .map(|fp_node| {
-            let Node::List { items: children, .. } = fp_node else {
+            let Node::List {
+                items: children, ..
+            } = fp_node
+            else {
                 return Vec::new();
             };
             children
@@ -1727,7 +2011,10 @@ fn extract_pad_nets_from_cst(root: Option<&Node>) -> Vec<Vec<Option<String>>> {
         .iter()
         .filter(|n| list_head(n) == Some("footprint"))
         .map(|fp_node| {
-            let Node::List { items: children, .. } = fp_node else {
+            let Node::List {
+                items: children, ..
+            } = fp_node
+            else {
                 return Vec::new();
             };
             children
@@ -1773,7 +2060,9 @@ fn pad_half_extents(pads: &[Pad]) -> (f64, f64) {
 /// Preserve exact endpoints so closed-contour parity still works.
 fn append_edge_arc(
     cuts: &mut Vec<(f64, f64, f64, f64)>,
-    a: (f64, f64), m: (f64, f64), b: (f64, f64),
+    a: (f64, f64),
+    m: (f64, f64),
+    b: (f64, f64),
 ) {
     use std::f64::consts::TAU;
     let (x, y) = (m.0 - a.0, m.1 - a.1);
@@ -1882,7 +2171,12 @@ fn fallback_outline(footprints: &[Footprint]) -> Rect {
         };
     }
     let (x0, y0, x1, y1) = footprints.iter().fold(
-        (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY),
+        (
+            f64::INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+        ),
         |(x0, y0, x1, y1), fp| {
             let b = fp.world_bbox(2.0);
             (x0.min(b.x0), y0.min(b.y0), x1.max(b.x1), y1.max(b.y1))
@@ -1891,12 +2185,11 @@ fn fallback_outline(footprints: &[Footprint]) -> Rect {
     Rect { x0, y0, x1, y1 }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn rect_zone(x0:f64,y0:f64,x1:f64,y1:f64)->KeepoutZone {
+    fn rect_zone(x0: f64, y0: f64, x1: f64, y1: f64) -> KeepoutZone {
         KeepoutZone {
             rect: Rect { x0, y0, x1, y1 },
             layers: vec!["F.Cu".into()],
@@ -1910,27 +2203,34 @@ mod tests {
     fn a_swept_segment_must_clear_a_keepout_corner() {
         // Reproduced from the Orin rejected export: both endpoints clear the
         // 0.0625 mm track radius, but the sweep passes the corner at 0.04384 mm.
-        let zone=rect_zone(123.5,94.3,125.1,95.2);
-        let a=(125.0903,95.2717);
-        let b=(125.1853,95.1767);
-        let radius=0.0625;
-        assert!(!zone.intersects_disk(a.0,a.1,radius));
-        assert!(!zone.intersects_disk(b.0,b.1,radius));
-        assert!(zone.intersects_segment(a,b,radius));
-        assert!(zone.intersects_segment((123.0,94.5),(126.0,94.5),0.01));
-        assert!(!zone.intersects_segment((120.0,95.0),(121.0,95.0),radius));
+        let zone = rect_zone(123.5, 94.3, 125.1, 95.2);
+        let a = (125.0903, 95.2717);
+        let b = (125.1853, 95.1767);
+        let radius = 0.0625;
+        assert!(!zone.intersects_disk(a.0, a.1, radius));
+        assert!(!zone.intersects_disk(b.0, b.1, radius));
+        assert!(zone.intersects_segment(a, b, radius));
+        assert!(zone.intersects_segment((123.0, 94.5), (126.0, 94.5), 0.01));
+        assert!(!zone.intersects_segment((120.0, 95.0), (121.0, 95.0), radius));
     }
 
     #[test]
     fn a_segment_inside_a_keepout_cutout_stays_usable() {
-        let mut zone=rect_zone(50.0,71.0,130.0,120.0);
-        zone.contours=vec![
-            vec![(50.0,71.0),(130.0,71.0),(130.0,120.0),(50.0,120.0)],
-            vec![(51.7,90.9),(51.7,100.1),(51.7,118.3),(77.6,118.3),
-                 (77.6,72.7),(51.7,72.7),(51.7,90.9)],
+        let mut zone = rect_zone(50.0, 71.0, 130.0, 120.0);
+        zone.contours = vec![
+            vec![(50.0, 71.0), (130.0, 71.0), (130.0, 120.0), (50.0, 120.0)],
+            vec![
+                (51.7, 90.9),
+                (51.7, 100.1),
+                (51.7, 118.3),
+                (77.6, 118.3),
+                (77.6, 72.7),
+                (51.7, 72.7),
+                (51.7, 90.9),
+            ],
         ];
-        assert!(!zone.intersects_segment((60.0,100.0),(70.0,105.0),0.1));
-        assert!(zone.intersects_segment((50.5,100.0),(60.0,100.0),0.1));
-        assert!(zone.intersects_segment((50.2,80.0),(50.3,80.5),0.01));
+        assert!(!zone.intersects_segment((60.0, 100.0), (70.0, 105.0), 0.1));
+        assert!(zone.intersects_segment((50.5, 100.0), (60.0, 100.0), 0.1));
+        assert!(zone.intersects_segment((50.2, 80.0), (50.3, 80.5), 0.01));
     }
 }

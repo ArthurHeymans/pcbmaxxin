@@ -140,12 +140,18 @@ fn resolve(board: &Board, name: &str) -> Result<u32> {
 
 impl Task {
     fn rules(&self, board: &Board, base: &Rules, project: &Path) -> Result<Rules> {
-        let mut knobs = Knobs::default();
-        let r = &mut knobs.route;
-        r.trace_width_mm = self.width_mm.unwrap_or(base.width);
-        r.clearance_mm = base.clearance;
-        [r.via_diameter_mm, r.via_drill_mm] = self.via.unwrap_or([base.diameter, base.drill]);
-        let mut rules = Rules::for_project(board, &knobs, project, base.pitch, true)?;
+        // Without an override every net keeps its class dimensions.
+        let mut rules = if self.width_mm.is_none() && self.via.is_none() {
+            base.clone()
+        } else {
+            let mut knobs = Knobs::default();
+            let r = &mut knobs.route;
+            r.trace_width_mm = self.width_mm.unwrap_or(base.width);
+            r.clearance_mm = base.clearance;
+            [r.via_diameter_mm, r.via_drill_mm] =
+                self.via.unwrap_or([base.diameter, base.drill]);
+            Rules::for_project(board, &knobs, project, base.pitch, true)?
+        };
         if let Some(cost) = self.via_cost {
             if !(1..=10_000).contains(&cost) {
                 return Err("via_cost must be 1..10000".into());
@@ -338,6 +344,8 @@ impl Blocked {
     fn new(n: &Net, group: &[Net], solver: Solver<'_>, task: Option<&Task>) -> Self {
         let board = solver.board;
         let rules = solver.rules;
+        // The copper this net tried, with its class dimensions.
+        let own = solver.grid.for_net(n.id).profile;
         let mut failure = Self {
             net: solver.board.net_name_by_id[&n.id].clone(),
             missing_branches: (0..n.tasks.len())
@@ -345,8 +353,8 @@ impl Blocked {
                 .collect(),
             conflicting_cells: n.conflicts(&solver.grid).collect::<HashSet<_>>().len(),
             layers: task.map_or_else(Vec::new, |t| t.layers.clone()),
-            width_mm: rules.width,
-            via: [rules.diameter, rules.drill],
+            width_mm: own.width,
+            via: [own.diameter, own.drill],
             probe: None,
         };
         if !failure.missing_branches.is_empty() {
@@ -359,7 +367,6 @@ impl Blocked {
                     path.emit(
                         other.id,
                         &solver.grid,
-                        rules,
                         &mut context.segments,
                         &mut context.vias,
                         &mut edges,
@@ -527,14 +534,7 @@ fn group(
         }
         let mut edges = super::Edges::new(&n.route.paths);
         for path in &n.route.paths {
-            path.emit(
-                n.id,
-                &solver.grid,
-                rules,
-                &mut tracks,
-                &mut vias,
-                &mut edges,
-            );
+            path.emit(n.id, &solver.grid, &mut tracks, &mut vias, &mut edges);
         }
     }
     if let Some(task) = task {

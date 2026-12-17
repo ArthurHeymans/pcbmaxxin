@@ -36,15 +36,39 @@ enum SearchOrder {
     EscapeDenseArray,
 }
 
-// Nets whose class clearance exceeds Default's, sorted by net ID. Shared
-// rather than copied with Rules.
-#[derive(Clone)]
-struct ClearanceClasses {
-    normal: f64,
-    exceptions: std::sync::Arc<[(u32, f64)]>,
+/// The copper one net is routed with and the clearance it keeps from
+/// other nets' copper. Two nets keep the larger of their two gaps.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Profile {
+    pub width: f64,
+    pub diameter: f64,
+    pub drill: f64,
+    pub gap: f64,
 }
 
-impl std::fmt::Debug for ClearanceClasses {
+impl Profile {
+    fn max(self, other: Self) -> Self {
+        Self {
+            width: self.width.max(other.width),
+            diameter: self.diameter.max(other.diameter),
+            drill: self.drill.max(other.drill),
+            gap: self.gap.max(other.gap),
+        }
+    }
+    fn dominates(self, other: Self) -> bool {
+        self.max(other) == self
+    }
+}
+
+// Nets whose class asks for more than Default, sorted by net ID. Shared
+// rather than copied with Rules.
+#[derive(Clone)]
+struct NetClasses {
+    normal: Profile,
+    exceptions: std::sync::Arc<[(u32, Profile)]>,
+}
+
+impl std::fmt::Debug for NetClasses {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_map()
             .entry(&"default", &self.normal)
@@ -86,12 +110,12 @@ fn net_selector(pattern: &str) -> Option<Vec<String>> {
     Some(selector)
 }
 
-impl ClearanceClasses {
-    fn assigned(&self) -> impl Iterator<Item = (u32, f64)> + '_ {
+impl NetClasses {
+    fn assigned(&self) -> impl Iterator<Item = (u32, Profile)> + '_ {
         self.exceptions.iter().copied()
     }
 
-    fn exception(&self, net: u32) -> Option<f64> {
+    fn exception(&self, net: u32) -> Option<Profile> {
         let i = self
             .exceptions
             .binary_search_by_key(&net, |&(id, _)| id)
@@ -99,57 +123,58 @@ impl ClearanceClasses {
         Some(self.exceptions[i].1)
     }
 
+    /// The nets whose classes ask for more than `normal`, the Default
+    /// class as routed. `class` gives a class's profile from the project.
+    /// `None` when KiCad could assign a class this router cannot see.
     fn resolve(
         board: &Board,
         settings: &serde_json::Value,
-        floor: f64,
-        maximum: f64,
-    ) -> Option<Self> {
+        normal: Profile,
+        class: impl Fn(&serde_json::Value) -> Profile,
+    ) -> Option<Vec<(u32, Profile)>> {
         let classes = settings["classes"].as_array()?;
-        let default = classes.iter().find(|c| c["name"] == "Default")?;
-        let normal = floor.max(default["clearance"].as_f64()?);
-        if normal >= maximum {
-            return None;
-        }
-        // KiCad gives an undefined class Default's rules.
-        let gap = |name: &serde_json::Value| {
+        // KiCad gives an undefined class Default's rules. A net never
+        // routes below Default, which only adds copper and spacing.
+        let profile = |name: &serde_json::Value| {
             classes
                 .iter()
                 .find(|c| c["name"] == *name)
-                .map_or(normal, |c| c["clearance"].as_f64().unwrap_or(maximum))
+                .map_or(normal, |c| normal.max(class(c)))
         };
-        // Patterns, and legacy member lists, which KiCad migrates to
-        // patterns. Only classes stricter than Default matter.
-        let mut selectors = Vec::new();
-        let mut gaps = Vec::new();
-        let patterns = &settings["netclass_patterns"];
-        if !patterns.is_null() {
-            for entry in patterns.as_array()? {
-                let g = gap(&entry["netclass"]);
-                // KiCad saves empty rows from its pattern table unchanged.
-                if g > normal && entry["pattern"] != "" {
-                    for regex in net_selector(entry["pattern"].as_str()?)? {
-                        selectors.push(regex);
-                        gaps.push(g);
-                    }
+        // Schema 3 replaced the classes' member lists with patterns.
+        // Older projects have only member lists, which KiCad migrates to
+        // patterns and which then replace any saved ones. Newer projects
+        // may still carry member lists, but KiCad ignores them.
+        let schema = settings["meta"]["version"].as_u64().unwrap_or(0);
+        let mut rows = Vec::new();
+        if schema < 3 {
+            for class in classes.iter().filter(|c| !c["nets"].is_null()) {
+                for name in class["nets"].as_array()? {
+                    rows.push((name.as_str()?, &class["name"]));
                 }
             }
+        } else if !settings["netclass_patterns"].is_null() {
+            for entry in settings["netclass_patterns"].as_array()? {
+                rows.push((entry["pattern"].as_str()?, &entry["netclass"]));
+            }
         }
-        for class in classes.iter().filter(|c| !c["nets"].is_null()) {
-            let g = gap(&class["name"]);
-            for name in class["nets"].as_array()? {
-                let name = name.as_str()?;
-                // Old schemas wrote overbars as ~X, which KiCad rewrites to
-                // ~{X} before matching. Leave that migration to KiCad.
-                if g > normal && name.contains('~') {
-                    return None;
-                }
-                if g > normal {
-                    for regex in net_selector(name)? {
-                        selectors.push(regex);
-                        gaps.push(g);
-                    }
-                }
+        // Only classes that ask for more than Default matter.
+        let mut selectors = Vec::new();
+        let mut profiles = Vec::new();
+        for (pattern, class) in rows {
+            let p = profile(class);
+            // KiCad saves empty rows from its pattern table unchanged.
+            if p == normal || pattern.is_empty() {
+                continue;
+            }
+            // Schema 0 wrote overbars as ~X, which KiCad rewrites to ~{X}
+            // before matching. Leave that migration to KiCad.
+            if schema == 0 && pattern.contains('~') {
+                return None;
+            }
+            for regex in net_selector(pattern)? {
+                selectors.push(regex);
+                profiles.push(p);
             }
         }
         let selectors = regex::RegexSet::new(&selectors).ok()?;
@@ -168,24 +193,21 @@ impl ClearanceClasses {
         }
         let mut exceptions = Vec::new();
         for (&id, name) in &board.net_name_by_id {
-            let mut g = normal;
+            let mut p = normal;
             if let Some(assigned) = assignments.get(name) {
                 for class in assigned.as_array()? {
-                    g = g.max(gap(class));
+                    p = p.max(profile(class));
                 }
             }
             for i in selectors.matches(name) {
-                g = g.max(gaps[i]);
+                p = p.max(profiles[i]);
             }
-            if id != 0 && g > normal {
-                exceptions.push((id, g));
+            if id != 0 && p != normal {
+                exceptions.push((id, p));
             }
         }
         exceptions.sort_unstable_by_key(|&(id, _)| id);
-        (!exceptions.is_empty()).then(|| Self {
-            normal,
-            exceptions: exceptions.into(),
-        })
+        Some(exceptions)
     }
 }
 
@@ -307,7 +329,7 @@ const DETOURS: &[Detour] = &[
 #[derive(Clone, Debug)]
 pub struct Rules {
     search: SearchCosts,
-    classes: Option<ClearanceClasses>,
+    classes: Option<NetClasses>,
     pad_floor: f64,
     lead_phase: [Option<f64>; 2],
     order: SearchOrder,
@@ -443,16 +465,102 @@ impl Rules {
                 min("min_track_width", 0.)
             ).into());
         }
-        // The maximum is also the fallback for unsupported class selectors.
-        let clearance = json["net_settings"]["classes"]
-            .as_array()
+        let floor = min("min_clearance", default_min);
+        let ring = if min_ring > 0. { min_ring } else { 0.1 };
+        let normal = Profile {
+            width,
+            diameter,
+            drill,
+            gap: k.clearance_mm.max(floor),
+        };
+        let classes = json["net_settings"]["classes"].as_array();
+        let widest = classes
             .into_iter()
             .flatten()
             .filter_map(|class| class["clearance"].as_f64())
-            .fold(
-                k.clearance_mm.max(min("min_clearance", default_min)),
-                f64::max,
-            );
+            .fold(normal.gap, f64::max);
+        // A field a class leaves unset comes from Default. Routing below
+        // the board minima is never allowed.
+        let class = |c: &serde_json::Value| {
+            let rule =
+                |key: &str, default: f64| c[key].as_f64().filter(|&v| v > 0.).unwrap_or(default);
+            let drill = rule("via_drill", drill).max(min_drill);
+            Profile {
+                width: rule("track_width", width),
+                diameter: rule("via_diameter", diameter)
+                    .max(min_dia)
+                    .max(drill + 2. * ring),
+                drill,
+                gap: rule("clearance", widest),
+            }
+        };
+        let resolved = match source {
+            Dimensions::FromBoard => {
+                NetClasses::resolve(board, &json["net_settings"], normal, class)
+            }
+            _ => None,
+        };
+        // Without per-net classes every net shares one profile. A project
+        // whose assignments this router cannot read routes every net with
+        // the largest class dimensions.
+        let (shared, classes) = match resolved {
+            Some(exceptions) if exceptions.is_empty() => (normal, None),
+            Some(exceptions) => {
+                let shared = exceptions.iter().fold(normal, |p, &(_, e)| p.max(e));
+                let classes = NetClasses {
+                    normal,
+                    exceptions: exceptions.into(),
+                };
+                (
+                    Profile {
+                        gap: shared.gap,
+                        ..normal
+                    },
+                    Some(classes),
+                )
+            }
+            // Plane repair bridges any net with one width, so it takes the
+            // largest too. Only a class some selector names can be assigned.
+            // Every class's clearance still bounds the gap, as before.
+            None if !matches!(source, Dimensions::Explicit) => {
+                let settings = &json["net_settings"];
+                let named = |c: &&serde_json::Value| {
+                    let name = &c["name"];
+                    let rows = settings["netclass_patterns"]
+                        .as_array()
+                        .into_iter()
+                        .flatten();
+                    let assigned = settings["netclass_assignments"].as_object().into_iter();
+                    rows.clone().any(|p| p["netclass"] == *name)
+                        || assigned.flatten().any(|(_, v)| {
+                            *v == *name || v.as_array().is_some_and(|a| a.contains(name))
+                        })
+                        || c["nets"].as_array().is_some_and(|n| !n.is_empty())
+                };
+                let used = classes.into_iter().flatten().filter(named);
+                let shared = used.fold(normal, |p, c| p.max(normal.max(class(c))));
+                (
+                    Profile {
+                        gap: widest,
+                        ..shared
+                    },
+                    None,
+                )
+            }
+            None => (
+                Profile {
+                    gap: widest,
+                    ..normal
+                },
+                None,
+            ),
+        };
+        let Profile {
+            width,
+            diameter,
+            drill,
+            gap: clearance,
+        } = shared;
         let dense = board.footprints.iter().any(|f| {
             f.pads
                 .iter()
@@ -483,18 +591,30 @@ impl Rules {
         let pitch = requested_pitch
             .min(if dense { 0.1 } else { 0.095 })
             .min(((diameter / samples) * 1e6).round() / 1e6)
-            .max(0.025);
-        let close = 0.5 * (diameter - drill) + 1e-7 < clearance;
-        let floor = min("min_clearance", default_min);
-        let classes = match source {
-            Dimensions::FromBoard => ClearanceClasses::resolve(
-                board,
-                &json["net_settings"],
-                k.clearance_mm.max(floor),
-                clearance,
-            ),
-            _ => None,
+            .max(0.025)
+            // Two diagonal steps cross between four cells. Keep the
+            // closest legal pair of centerlines more than a cell apart.
+            .min((normal.width + normal.gap) * 0.999);
+        // Parallel Default tracks pack at exactly their width plus gap only
+        // when that spacing is a whole number of cells. Dense ball arrays
+        // keep the lattice that centers their channels.
+        let spacing = normal.width + normal.gap;
+        // Round up: a lane just below the spacing costs a whole cell.
+        let aligned = (spacing / (spacing / pitch - 1e-9).ceil() * 1e6).ceil() / 1e6;
+        let aligned_cells = ((board.outline.width() / aligned).ceil() + 1.)
+            * ((board.outline.height() / aligned).ceil() + 1.)
+            * board.copper_layers.len() as f64;
+        let pitch = if matches!(source, Dimensions::FromBoard)
+            && !dense
+            && aligned >= 0.025
+            && aligned < spacing
+            && aligned_cells <= 8_000_000.
+        {
+            aligned
+        } else {
+            pitch
         };
+        let close = 0.5 * (diameter - drill) + 1e-7 < clearance;
         // Keep the conservative floor on unresolved class assignments.
         let pad_floor = if matches!(source, Dimensions::FromBoard)
             && (classes.is_some() || clearance <= k.clearance_mm.max(floor))
@@ -513,7 +633,7 @@ impl Rules {
                         .filter(|p| {
                             !p.thru_hole
                                 && p.clearance > 0.
-                                && p.clearance.max(pad_floor) < c.normal
+                                && p.clearance.max(pad_floor) < c.normal.gap
                                 && p.size_x.min(p.size_y) < width + pitch
                         })
                         .count()
@@ -573,12 +693,10 @@ impl Rules {
             clearance,
             diameter,
             drill,
-            edge: min("min_copper_edge_clearance", 0.5).max(0.5),
-            hole_clearance: min("min_hole_clearance", 0.25).max(if close {
-                clearance
-            } else {
-                0.25
-            }),
+            // Keep copper at least a clearance from the outline even when
+            // the project disables its edge check.
+            edge: min("min_copper_edge_clearance", 0.5).max(normal.gap),
+            hole_clearance: min("min_hole_clearance", 0.25).max(if close { clearance } else { 0. }),
             drill_spacing: min("min_hole_to_hole", 0.25),
             pitch,
             search: SearchCosts {
@@ -721,7 +839,8 @@ impl Crossover {
             }
             // With room behind the row the two links can fan out in
             // opposite directions. Do not prescribe vias in that case.
-            let rear = v - outward * (height * 0.5 + grid.gap + rules.width * 0.5);
+            let own = grid.profile;
+            let rear = v - outward * (height * 0.5 + own.gap + own.width * 0.5);
             if !grid.solid[grid.at(axes((mid, rear)))] {
                 continue;
             }
@@ -733,13 +852,13 @@ impl Crossover {
                     p
                 }
             };
-            let edge = height * 0.5 + grid.gap;
+            let edge = height * 0.5 + own.gap;
             let vias = [
                 drop(
-                    mid - direction * (rules.width * 0.5 + rules.diameter * 0.5 + grid.gap),
-                    edge + rules.diameter * 0.5,
+                    mid - direction * (own.width * 0.5 + own.diameter * 0.5 + own.gap),
+                    edge + own.diameter * 0.5,
                 ),
-                drop(mid + direction * span * 0.75, edge + rules.diameter),
+                drop(mid + direction * span * 0.75, edge + own.diameter),
             ];
             let axis = |cell| {
                 if vertical {
@@ -754,7 +873,7 @@ impl Crossover {
                 vias,
                 row,
                 middle: (start + end) / 2,
-                lane: ((rules.width + grid.gap) / grid.pitch).ceil() as usize,
+                lane: ((own.width + own.gap) / grid.pitch).ceil() as usize,
                 span: (span / grid.pitch).floor() as usize,
                 vertical,
                 layer: a.mask.trailing_zeros() as usize,
@@ -869,11 +988,11 @@ impl Path {
         self.nodes = out;
     }
 
+    /// Copper for this path with the dimensions of the net's view.
     fn emit(
         &self,
         net: u32,
         grid: &Grid,
-        rules: &Rules,
         tracks: &mut Vec<TrackSegment>,
         vias: &mut Vec<Via>,
         copper: &mut Edges,
@@ -884,14 +1003,15 @@ impl Path {
             let (a, b) = (self.nodes[i], self.nodes[i + 1]);
             copper.pending.remove(&(a.min(b), a.max(b)))
         };
+        let own = grid.for_net(net).profile;
         for &id in &self.drills {
             let (x, y) = grid.xy(id);
             vias.push(Via {
                 x,
                 y,
                 net_id: net,
-                size: rules.diameter,
-                drill: rules.drill,
+                size: own.diameter,
+                drill: own.drill,
             });
         }
         let mut i = 0;
@@ -918,7 +1038,7 @@ impl Path {
                 x1,
                 y1,
                 layer: grid.layers[layer].clone(),
-                width: rules.width,
+                width: own.width,
                 net_id: net,
             });
             i = j;
@@ -1314,14 +1434,14 @@ impl<'a> Solver<'a> {
             });
             if let Some(mut path) = path {
                 path.task = index;
-                // Within one net only drill separation matters. The base
-                // stencil already enforces it, regardless of net class.
-                self.search.reserve(&self.grid, &path, true);
+                // Within one net only drill separation matters, at the
+                // size of the net's own via.
+                self.search.reserve(grid, &path, true);
                 paths.push(path);
             }
         }
         for p in &paths {
-            self.search.reserve(&self.grid, p, false);
+            self.search.reserve(grid, p, false);
         }
         paths
     }
@@ -1338,11 +1458,11 @@ impl<'a> Solver<'a> {
         rules: &Rules,
     ) -> Option<NetRoute> {
         for p in kept {
-            self.search.reserve(&self.grid, p, true);
+            self.search.reserve(self.grid.for_net(net.id), p, true);
         }
         let mut paths = self.route_tasks(net, tasks, mode, reverse, rules);
         for p in kept {
-            self.search.reserve(&self.grid, p, false);
+            self.search.reserve(self.grid.for_net(net.id), p, false);
         }
         if paths.len() != tasks.len() {
             return None;
@@ -1353,29 +1473,23 @@ impl<'a> Solver<'a> {
     }
 
     fn stamp_paths(&mut self, net: u32, paths: Vec<Path>) -> NetRoute {
-        // Every observer sees max(source clearance, observer clearance).
-        let source = self.grid.for_net(net);
+        // Each observer sees the net's own width and via with the larger
+        // of the two clearances.
+        let source = self.grid.view_of(net);
         let halos = self
             .grid
             .views()
-            .map(|observer| {
-                let stencil = if observer.gap > source.gap {
-                    observer
-                } else {
-                    source
-                };
-                Self::stamp(stencil, &mut self.stamp, &paths)
-            })
+            .map(|observer| Self::stamp(observer, source, &mut self.stamp, &paths))
             .collect();
         NetRoute { paths, halos }
     }
 
-    fn stamp(grid: &Grid, stamp: &mut [bool], paths: &[Path]) -> Vec<u32> {
+    fn stamp(grid: &Grid, source: usize, stamp: &mut [bool], paths: &[Path]) -> Vec<u32> {
         let mut halo = Vec::new();
         for p in paths {
             let mut previous = None;
             for cell in p.used() {
-                grid.step_halo(cell, previous.replace(cell), |i| {
+                grid.source_halo(source, cell, previous.replace(cell), |i| {
                     if !stamp[i] {
                         stamp[i] = true;
                         halo.push(i as u32);
@@ -1392,7 +1506,7 @@ impl<'a> Solver<'a> {
     // Exact keepout and board-edge clipping is checked on the finalized
     // paths. Avoid changing the base search lattice for unrelated congestion.
     fn repair_forbidden_steps(&mut self, nets: &mut [Net], custom: Option<&custom::Spacing>) {
-        let mut routes = custom.map(|c| c.emit_routes(&self.grid, self.rules, nets));
+        let mut routes = custom.map(|c| c.emit_routes(&self.grid, nets));
         for (idx, net) in nets.iter_mut().enumerate() {
             loop {
                 let id = net.id;
@@ -1461,7 +1575,7 @@ impl<'a> Solver<'a> {
                 }
                 net.route.occupy(&mut self.grid, true);
                 if let (Some(spacing), Some(emitted)) = (custom, routes.as_mut()) {
-                    emitted[idx] = spacing.emit_one(&self.grid, self.rules, net);
+                    emitted[idx] = spacing.emit_one(&self.grid, net);
                 }
             }
         }
@@ -1497,14 +1611,7 @@ impl<'a> Solver<'a> {
         for (id, paths) in pair {
             let mut edges = Edges::new(paths);
             for path in paths {
-                path.emit(
-                    id,
-                    &self.grid,
-                    self.rules,
-                    &mut tracks,
-                    &mut vias,
-                    &mut edges,
-                );
+                path.emit(id, &self.grid, &mut tracks, &mut vias, &mut edges);
             }
         }
         PairScore::new(PairMetrics::measure(
@@ -2992,7 +3099,7 @@ fn emit_routes(
             if matches!(net.tasks[0].goal, Goal::Plane) {
                 power_vias += path.drills.len();
             }
-            path.emit(net.id, grid, rules, &mut tracks, &mut vias, &mut edges);
+            path.emit(net.id, grid, &mut tracks, &mut vias, &mut edges);
         }
         for (i, job) in net.tasks.iter().enumerate() {
             let (dst_xy, dst_layers) = match job.goal {

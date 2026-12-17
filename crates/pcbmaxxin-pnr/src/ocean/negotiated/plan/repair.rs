@@ -660,7 +660,6 @@ impl Window<'_> {
                 path.emit(
                     n.id,
                     &solver.grid,
-                    &self.rules,
                     &mut tracks,
                     &mut vias,
                     &mut edges,
