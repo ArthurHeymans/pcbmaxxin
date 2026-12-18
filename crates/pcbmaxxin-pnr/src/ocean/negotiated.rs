@@ -17,7 +17,7 @@ use pcbmaxxin_core::{
     Side,
     metrics::{PairMetrics, differential_pairs},
 };
-use search::{Mode, ProbeCosts, ProbePolicy, Search};
+use search::{Mode, ProbeCosts, ProbePolicy, RouteFailure, Search};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::time::Instant;
 
@@ -1206,6 +1206,7 @@ impl Edges {
 struct NetRoute {
     paths: Vec<Path>,
     halos: Vec<Vec<u32>>,
+    failures: Vec<(usize, RouteFailure)>,
 }
 impl NetRoute {
     fn used(&self) -> impl Iterator<Item = usize> + '_ {
@@ -1544,8 +1545,11 @@ impl<'a> Solver<'a> {
     }
 
     fn propose(&mut self, net: &Net, mode: Mode, reverse: bool) -> NetRoute {
-        let paths = self.route_tasks(net, &net.routable, mode, reverse, self.rules);
-        self.stamp_paths(net.id, paths)
+        let (paths, failures) =
+            self.route_tasks_checked(net, &net.routable, mode, reverse, self.rules);
+        let mut route = self.stamp_paths(net.id, paths);
+        route.failures = failures;
+        route
     }
 
     fn route_tasks(
@@ -1556,30 +1560,48 @@ impl<'a> Solver<'a> {
         reverse: bool,
         rules: &Rules,
     ) -> Vec<Path> {
+        self.route_tasks_checked(net, tasks, mode, reverse, rules).0
+    }
+
+    fn route_tasks_checked(
+        &mut self,
+        net: &Net,
+        tasks: &[usize],
+        mode: Mode,
+        reverse: bool,
+        rules: &Rules,
+    ) -> (Vec<Path>, Vec<(usize, RouteFailure)>) {
         let grid = self.grid.for_net(net.id);
         let mut paths = Vec::new();
+        let mut failures = Vec::new();
         for &index in tasks {
             let mut task = net.tasks[index];
             let mut attempt = |job: &Job| {
                 self.search
-                    .route(grid, self.board, rules, job, mode, reverse)
+                    .route_from_checked(grid, self.board, rules, job, mode, reverse, &[])
             };
-            let path = attempt(&task).or_else(|| {
-                task.crossover.take()?;
-                attempt(&task)
+            let result = attempt(&task).or_else(|err| {
+                if task.crossover.take().is_some() {
+                    attempt(&task)
+                } else {
+                    Err(err)
+                }
             });
-            if let Some(mut path) = path {
-                path.task = index;
-                // Within one net only drill separation matters, at the
-                // size of the net's own via.
-                self.search.reserve(grid, &path, true);
-                paths.push(path);
+            match result {
+                Ok(mut path) => {
+                    path.task = index;
+                    // Within one net only drill separation matters, at the
+                    // size of the net's own via.
+                    self.search.reserve(grid, &path, true);
+                    paths.push(path);
+                }
+                Err(err) => failures.push((index, err)),
             }
         }
         for p in &paths {
             self.search.reserve(grid, p, false);
         }
-        paths
+        (paths, failures)
     }
 
     // The old route is off the grid. Retain the drill reservations of
@@ -1617,7 +1639,11 @@ impl<'a> Solver<'a> {
             .views()
             .map(|observer| Self::stamp(observer, source, &mut self.stamp, &paths))
             .collect();
-        NetRoute { paths, halos }
+        NetRoute {
+            paths,
+            halos,
+            failures: Vec::new(),
+        }
     }
 
     fn stamp(grid: &Grid, source: usize, stamp: &mut [bool], paths: &[Path]) -> Vec<u32> {
@@ -3234,12 +3260,34 @@ fn emit_with_leads(
         total += net.tasks.len();
         let mut edges = Edges::new(&net.route.paths);
         if net.tasks.len() != net.route.paths.len() {
-            eprintln!(
-                "[negotiate] incomplete {}: {}/{}",
-                board.net_name_by_id[&net.id],
-                net.route.paths.len(),
-                net.tasks.len()
-            );
+            let mut counts: BTreeMap<&'static str, usize> = BTreeMap::new();
+            let trapped = net.tasks.len().saturating_sub(net.routable.len());
+            if trapped > 0 {
+                counts.insert("trapped", trapped);
+            }
+            for &(_, cause) in &net.route.failures {
+                *counts.entry(cause.label()).or_default() += 1;
+            }
+            let detail: Vec<String> = counts
+                .into_iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect();
+            if detail.is_empty() {
+                eprintln!(
+                    "[negotiate] incomplete {}: {}/{}",
+                    board.net_name_by_id[&net.id],
+                    net.route.paths.len(),
+                    net.tasks.len()
+                );
+            } else {
+                eprintln!(
+                    "[negotiate] incomplete {}: {}/{} ({})",
+                    board.net_name_by_id[&net.id],
+                    net.route.paths.len(),
+                    net.tasks.len(),
+                    detail.join(", ")
+                );
+            }
         }
         for path in &net.route.paths {
             if matches!(net.tasks[0].goal, Goal::Plane) {
