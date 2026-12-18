@@ -2,13 +2,23 @@
 //! dimensions. KiCad checks the final contact and spacing of every lead.
 use super::*;
 
+// Elongated lands, including SOT-23 (0.65 x 1.2 mm).
+const LAND: f64 = 1.5;
+
 // Fit the lattice to the tightest row instead of accumulating a fraction
 // of a cell of drift per terminal. Independent offsets preserve both axes.
 pub(super) fn align(board: &Board, rules: &mut Rules) -> bool {
+    let width = |net| {
+        rules
+            .classes
+            .as_ref()
+            .and_then(|c| c.exception(net))
+            .map_or(rules.width, |p| p.width)
+    };
     let mut rows = Vec::new();
     for fp in &board.footprints {
         for (i, p) in fp.pads.iter().enumerate() {
-            if p.thru_hole || p.net_id == 0 || p.size_x.max(p.size_y) < 1.9 * p.size_x.min(p.size_y)
+            if p.thru_hole || p.net_id == 0 || p.size_x.max(p.size_y) < LAND * p.size_x.min(p.size_y)
             {
                 continue;
             }
@@ -28,7 +38,7 @@ pub(super) fn align(board: &Board, rules: &mut Rules) -> bool {
                 let period = dx.max(dy);
                 if dx.min(dy) > 1e-5
                     || period < 0.1
-                    || period > rules.width + rules.clearance + rules.pitch
+                    || period > width(p.net_id).max(width(q.net_id)) + rules.clearance + rules.pitch
                 {
                     continue;
                 }
@@ -80,7 +90,7 @@ pub(super) fn leads(solver: &Solver, nets: &mut [Net]) -> Vec<TrackSegment> {
             } else {
                 (p.size_y, p.size_x)
             };
-            if w.max(h) < 1.9 * w.min(h) || width <= w.min(h) || width > w.max(h) * 0.5 {
+            if w.max(h) < LAND * w.min(h) || width <= w.min(h) {
                 continue;
             }
             let a = fp.pad_world_pos(p);
@@ -96,9 +106,6 @@ pub(super) fn leads(solver: &Solver, nets: &mut [Net]) -> Vec<TrackSegment> {
                 let span = (width + other.width) / 2. + g.profile.gap.max(other.gap);
                 (center - along).abs() < 1e-5 && (mid - across).abs() < span + g.pitch
             });
-            if !crowded {
-                continue;
-            }
             let Some(net) = nets.iter_mut().find(|n| n.id == id) else {
                 continue;
             };
@@ -107,9 +114,25 @@ pub(super) fn leads(solver: &Solver, nets: &mut [Net]) -> Vec<TrackSegment> {
             } else {
                 g.layers.len() - 1
             };
+            // A wide class can leave no legal cell inside the land at all.
+            let stranded = net.tasks.iter().any(|job| {
+                let goal = match job.goal {
+                    Goal::Pin(pin) => Some(pin),
+                    Goal::Plane => None,
+                };
+                [Some(job.start), goal].into_iter().flatten().any(|pin| {
+                    let owner = g.cells[layer * g.area + pin.cell].owner;
+                    pin.center == a && (g.solid[pin.cell] || (owner != 0 && owner != id))
+                })
+            });
+            if !crowded && !stranded {
+                continue;
+            }
             let dir = (center - swap((fp.x, fp.y)).0).signum();
             let edge = center + dir * w.max(h) / 2.;
-            let tip = swap((edge - dir * width * 0.75, mid));
+            // End at most at the land centre. A trace longer than the land
+            // overhangs its heel; KiCad then rejects the attempt.
+            let tip = swap((edge - dir * (width * 0.75).min(w.max(h) / 2.), mid));
             for i in 0..5 {
                 let dist = width * 0.5 + (1.5 + i as f64) * g.pitch;
                 let cell = g.at(swap((edge + dir * dist, mid)));

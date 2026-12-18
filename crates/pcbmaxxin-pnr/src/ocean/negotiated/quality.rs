@@ -31,6 +31,16 @@ enum Attempt {
     PolishOriginal,
     Aligned,
     PadEnds,
+    /// The same retries at the ordinary via price, for congested boards.
+    AlignedOrdinary,
+    PadEndsOrdinary,
+}
+
+impl Attempt {
+    /// Negotiation cost of a layer change in mm of travel, if not ordinary.
+    fn via_mm(self) -> Option<f64> {
+        matches!(self, Self::FewerVias | Self::Aligned | Self::PadEnds).then_some(4.)
+    }
 }
 
 struct Layout {
@@ -144,17 +154,27 @@ impl Trials<'_> {
     ) -> Result<Option<Layout>> {
         let started = Instant::now();
         let mut rules = base.clone();
-        if matches!(attempt, Attempt::Aligned) && !access::align(self.input, &mut rules) {
-            return Ok(None);
+        if matches!(attempt, Attempt::Aligned | Attempt::AlignedOrdinary) {
+            if !access::align(self.input, &mut rules) {
+                eprintln!("[quality] skipped {attempt:?}: no regular land rows");
+                return Ok(None);
+            }
+            eprintln!("[quality] {attempt:?} pitch {:.4} mm", rules.pitch);
         }
-        rules.via_steps = (40. / rules.pitch).round() as u32;
+        // Via cost is counted in grid steps. Keep its length when the
+        // aligned grid changes pitch.
+        rules.via_steps = match attempt.via_mm() {
+            Some(mm) => (10. * mm / rules.pitch).round() as u32,
+            None => (f64::from(base.via_steps) * base.pitch / rules.pitch).round() as u32,
+        };
         let Some(mut solver) = Solver::new(self.input, &rules) else {
             return Ok(None);
         };
         let mut nets = requests(&solver.grid, self.input, &rules);
-        let leads = if matches!(attempt, Attempt::PadEnds) {
+        let leads = if matches!(attempt, Attempt::PadEnds | Attempt::PadEndsOrdinary) {
             let leads = access::leads(&solver, &mut nets);
             if leads.is_empty() {
+                eprintln!("[quality] skipped {attempt:?}: no land needs a lead");
                 return Ok(None);
             }
             solver.grid.freeze_leads(&rules, &leads);
@@ -165,9 +185,14 @@ impl Trials<'_> {
         solver.negotiate(&mut nets, self.rounds, &PlaneFeedback::default(), None);
         solver.straighten(&mut nets);
         solver.repair_forbidden_steps(&mut nets, None);
-        if nets.iter().any(|n| {
-            n.tasks.len() != n.route.paths.len() || n.conflicts(&solver.grid).next().is_some()
-        }) {
+        let open = nets
+            .iter()
+            .filter(|n| {
+                n.tasks.len() != n.route.paths.len() || n.conflicts(&solver.grid).next().is_some()
+            })
+            .count();
+        if open > 0 {
+            eprintln!("[quality] rejected {attempt:?}: {open} nets open or in conflict");
             return Ok(None);
         }
         if matches!(attempt, Attempt::FewerVias) {
@@ -314,7 +339,14 @@ pub fn route(
     } else {
         drop(nets);
         let mut recovered = None;
-        for attempt in [Attempt::FewerVias, Attempt::Aligned, Attempt::PadEnds] {
+        // Dearer vias first, as they give fewer. Ordinary ones settle more
+        // congested boards.
+        for attempt in [
+            Attempt::Aligned,
+            Attempt::PadEnds,
+            Attempt::AlignedOrdinary,
+            Attempt::PadEndsOrdinary,
+        ] {
             if let Some(layout) = trials.alternative(rules, attempt, None)? {
                 recovered = Some(layout);
                 break;
