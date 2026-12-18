@@ -584,6 +584,21 @@ impl Board {
             return vec![];
         };
         let mut result = Vec::new();
+        // The parser turns an escaped newline into a plain letter, so the
+        // text alone hides extra lines. Count every escape in the source
+        // token as a possible line break.
+        let escapes: HashMap<&str, usize> = children(items, "gr_text")
+            .filter_map(|text| match text.get(1)? {
+                Node::Atom {
+                    atom: Atom::Quoted(s),
+                    span,
+                } => Some((
+                    s.as_str(),
+                    (span.end - span.start).saturating_sub(s.len() + 2),
+                )),
+                _ => None,
+            })
+            .collect();
         // Copper labels are obstacles too. KiCad's stroke font is
         // proportional; use a conservative rotated box, not text outlines.
         for g in &self.doc.ast().graphics {
@@ -595,9 +610,12 @@ impl Board {
             if !layer.ends_with(".Cu") || g.token != "gr_text" {
                 continue;
             }
+            // Extra lines stack around the anchor at KiCad's 1.62 spacing.
+            let breaks =
+                text.matches('\n').count() + escapes.get(text.as_str()).copied().unwrap_or(0);
             let stroke = g.font_thickness.unwrap_or_default();
             let a = 0.7 * w * text.chars().count() as f64 + stroke;
-            let b = 0.7 * h + stroke;
+            let b = 0.7 * h + 0.81 * h * breaks as f64 + stroke;
             let (s, c) = g.angle.unwrap_or_default().to_radians().sin_cos();
             let (dx, dy) = (a * c.abs() + b * s.abs(), a * s.abs() + b * c.abs());
             result.push((
@@ -1605,6 +1623,21 @@ fn custom_pad_bounds(root: Option<&Node>) -> HashMap<(usize, usize), [f64; 2]> {
                     .and_then(node_xy)
             {
                 result.insert((fi, pi), [w / 2. + dx.abs(), h / 2. + dy.abs()]);
+            }
+            // A trapezoid's delta widens one end of each axis by half its
+            // value (KiCad TransformTrapezoidToPolygon). Bound the corners.
+            if let Some((dx, dy)) = pad
+                .iter()
+                .find(|n| list_head(n) == Some("rect_delta"))
+                .and_then(node_xy)
+                && let Some((w, h)) = pad
+                    .iter()
+                    .find(|n| list_head(n) == Some("size"))
+                    .and_then(node_xy)
+            {
+                let size = result.entry((fi, pi)).or_insert([0.0_f64; 2]);
+                size[0] = size[0].max((w + dy.abs()) / 2.);
+                size[1] = size[1].max((h + dx.abs()) / 2.);
             }
             // Custom QFN lands often extend a rectangular anchor with a
             // circular toe. Include the stroke and the off-center radius.
