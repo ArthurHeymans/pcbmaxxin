@@ -1400,10 +1400,18 @@ fn selected_requests(
                 }
             }
             let pins = groups.entry(pad.net_id).or_default();
-            if !pins
-                .iter()
-                .any(|p| p.center == center && p.terminal_mask & mask != 0)
-            {
+            if let Some(existing) = pins.iter_mut().find(|p| {
+                (p.center.0 - center.0).hypot(p.center.1 - center.1) < 1e-6
+                    && p.terminal_mask & mask != 0
+            }) {
+                existing.terminal_mask |= mask;
+                if (access & !existing.mask) != 0 {
+                    if allowed(cell) {
+                        existing.cell = cell;
+                    }
+                    existing.mask |= access;
+                }
+            } else {
                 pins.push(Pin {
                     center,
                     terminal_mask: mask,

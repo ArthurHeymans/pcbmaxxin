@@ -712,12 +712,28 @@ impl Board {
             if !layer.ends_with(".Cu") {
                 continue;
             }
-            // Extra lines stack at KiCad's 1.62 spacing.
+            // Extra lines stack at KiCad's 1.62 spacing. Estimate conservative
+            // proportional NewStroke advances instead of 1.4*w for every glyph.
             let lines = text.lines().count().max(1);
-            let longest = text.lines().map(|l| l.chars().count()).max().unwrap_or(0);
+            let char_units = |ch: char| match ch {
+                'I' | 'i' | 'l' | '1' | '.' | ',' | '!' | '|' | '\'' | ':' | ';' => 0.60,
+                'W' | 'M' | 'm' | 'w' | '@' => 1.35,
+                c if c.is_ascii_lowercase() => 0.95,
+                c if c.is_ascii_uppercase() || c.is_ascii_digit() => 1.05,
+                _ => 1.15,
+            };
+            let max_units = text
+                .lines()
+                .map(|l| l.chars().map(char_units).sum::<f64>())
+                .fold(0.0_f64, f64::max);
+            let has_descender = text
+                .chars()
+                .any(|c| matches!(c, 'g' | 'j' | 'p' | 'q' | 'y' | '_' | ',' | ';'));
             let stroke = g.font_thickness.unwrap_or_default();
-            let a = 0.7 * w * longest as f64 + stroke;
-            let b = 0.7 * h + 0.81 * h * (lines - 1) as f64 + stroke;
+            let a = 0.5 * w * max_units + 0.70 * stroke;
+            let b = (if has_descender { 0.72 } else { 0.62 }) * h
+                + 0.81 * h * (lines - 1) as f64
+                + 0.70 * stroke;
             // A justified block starts at the anchor and extends away from
             // it along the text axes; mirrored text runs the other way.
             let has = |word| justify.contains(&word);
@@ -727,7 +743,10 @@ impl Board {
             }
             let down = (has("top") as i8 - has("bottom") as i8) as f64;
             // Strokes and descenders reach past the anchor on its own side.
-            let (a_shift, b_shift) = (a - stroke, b - 0.3 * h - stroke);
+            let (a_shift, b_shift) = (
+                (a - 0.70 * stroke).max(0.),
+                (b - 0.3 * h - 0.70 * stroke).max(0.),
+            );
             let (s, c) = g.angle.unwrap_or_default().to_radians().sin_cos();
             // On screen, y points down and KiCad angles turn counterclockwise.
             let x = x + along * a_shift * c + down * b_shift * s;
