@@ -161,9 +161,12 @@ impl Checked {
         Ok(())
     }
 
-    pub(crate) fn clean_route(&self) -> bool {
-        self.report.unconnected_count == 0 && self.blocking.is_empty()
+    /// Every connection closes and the copper adds no blocking finding
+    /// the unrouted input did not already have, such as a courtyard error.
+    pub(crate) fn clean_route_from(&self, input: &Self) -> bool {
+        self.report.unconnected_count == 0
             && !self.report.by_type.contains_key("net_conflict")
+            && self.blocking.iter().all(|(item, n)| *n <= input.blocking.get(item).copied().unwrap_or(0))
     }
 
     pub fn improves(&self, before: &Self) -> bool {
