@@ -527,10 +527,11 @@ impl Grid {
                 let clr = gap
                     .filter(|&g| {
                         pad.net_id != 0
-                            && !rules.classes.as_ref().is_some_and(|c| {
-                                c.assigned()
-                                    .any(|(id, clearance)| id == pad.net_id && clearance > g)
-                            })
+                            && !rules
+                                .classes
+                                .as_ref()
+                                .and_then(|c| c.exception(pad.net_id))
+                                .is_some_and(|clearance| clearance > g)
                     })
                     .unwrap_or(clr);
                 let gap = rules.pad_clearance(pad, clr);
@@ -833,7 +834,7 @@ impl Grid {
         let clr = grid.gap;
         let rules = Rules {
             clearance: clr,
-            ..*rules
+            ..rules.clone()
         };
         let tv = rules.trace_via();
         let vv = rules.via_via();

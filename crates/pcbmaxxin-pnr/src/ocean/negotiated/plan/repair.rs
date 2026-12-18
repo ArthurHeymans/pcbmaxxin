@@ -227,7 +227,7 @@ impl Site<'_> {
         if movable.len() > 32 {
             return Err("at most 32 movable neighbors".into());
         }
-        let mut rules = self.rules;
+        let mut rules = self.rules.clone();
         if let Some(cost) = request.via_cost {
             if !(1..=10000).contains(&cost) {
                 return Err("via_cost must be 1..10000".into());
@@ -482,7 +482,7 @@ impl Window<'_> {
                 missing: after.target_gaps(),
                 patch: Patch {
                     region: self.region,
-                    rules: self.rules,
+                    rules: self.rules.clone(),
                     goals: self.goals.clone(),
                     retained_tracks: keep,
                     retained_vias: keep_vias,
