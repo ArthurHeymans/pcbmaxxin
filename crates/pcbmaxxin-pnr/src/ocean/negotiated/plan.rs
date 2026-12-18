@@ -139,19 +139,10 @@ fn resolve(board: &Board, name: &str) -> Result<u32> {
 }
 
 impl Task {
-    fn rules(&self, board: &Board, base: &Rules, project: &Path) -> Result<Rules> {
-        // Without an override every net keeps its class dimensions.
-        let mut rules = if self.width_mm.is_none() && self.via.is_none() {
-            base.clone()
-        } else {
-            let mut knobs = Knobs::default();
-            let r = &mut knobs.route;
-            r.trace_width_mm = self.width_mm.unwrap_or(base.width);
-            r.clearance_mm = base.clearance;
-            [r.via_diameter_mm, r.via_drill_mm] =
-                self.via.unwrap_or([base.diameter, base.drill]);
-            Rules::for_project(board, &knobs, project, base.pitch, true)?
-        };
+    fn rules(&self, _board: &Board, base: &Rules, project: &Path) -> Result<Rules> {
+        // Without an override every net keeps its class dimensions; partial
+        // overrides replace only the specified dimension(s).
+        let mut rules = base.with_task_overrides(project, self.width_mm, self.via)?;
         if let Some(cost) = self.via_cost {
             if !(1..=10_000).contains(&cost) {
                 return Err("via_cost must be 1..10000".into());

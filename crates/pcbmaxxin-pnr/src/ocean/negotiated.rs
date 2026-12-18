@@ -388,6 +388,80 @@ impl Rules {
         Self::resolve(board, knobs, project, requested_pitch, source)
     }
 
+    /// Apply partial task overrides without downgrading unoverridden netclass
+    /// dimensions to the Default class or altering unrelated `Rules` fields.
+    pub(super) fn with_task_overrides(
+        &self,
+        project: &std::path::Path,
+        width_mm: Option<f64>,
+        via: Option<[f64; 2]>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        if width_mm.is_none() && via.is_none() {
+            return Ok(self.clone());
+        }
+        let pro = project.with_extension("kicad_pro");
+        let json: serde_json::Value = if pro.try_exists()? {
+            serde_json::from_slice(&std::fs::read(pro)?)?
+        } else {
+            serde_json::Value::Null
+        };
+        let limits = &json["board"]["design_settings"]["rules"];
+        let min = |key: &str, default: f64| limits[key].as_f64().unwrap_or(default);
+        let min_width = min("min_track_width", 0.);
+        let min_drill = min("min_through_hole_diameter", 0.3);
+        let min_ring = min("min_via_annular_width", 0.1);
+        let min_dia = min("min_via_diameter", 0.4);
+        let width = width_mm.unwrap_or(self.width);
+        let [diameter, drill] = via.unwrap_or([self.diameter, self.drill]);
+        if !(0.01..=5.).contains(&width)
+            || !(0.01..=5.).contains(&drill)
+            || !(0.05..=10.).contains(&diameter)
+            || width < min_width
+            || drill < min_drill
+            || diameter <= drill
+            || diameter < min_dia
+            || diameter + 1e-8 < drill + 2. * min_ring
+        {
+            return Err(format!(
+                "invalid routing dimensions or dimensions below fabrication limits: requested width {width}, via {diameter}/{drill} mm; minimum width {min_width}, via {min_dia}, drill {min_drill}, annular ring {min_ring} mm"
+            )
+            .into());
+        }
+        let mut rules = self.clone();
+        rules.width = width;
+        rules.diameter = diameter;
+        rules.drill = drill;
+        let close = 0.5 * (diameter - drill) + 1e-7 < rules.clearance;
+        rules.annulus = if close {
+            Annulus::AllowContact
+        } else {
+            Annulus::Separate
+        };
+        rules.hole_clearance =
+            min("min_hole_clearance", 0.25).max(if close { rules.clearance } else { 0. });
+        if let Some(classes) = &self.classes {
+            let patch = |p: Profile| Profile {
+                width: width_mm.unwrap_or(p.width),
+                diameter: via.map_or(p.diameter, |[d, _]| d),
+                drill: via.map_or(p.drill, |[_, d]| d),
+                gap: p.gap,
+            };
+            let normal = patch(classes.normal);
+            let exceptions: Vec<(u32, Profile)> = classes
+                .assigned()
+                .filter_map(|(id, p)| {
+                    let q = patch(p);
+                    (q != normal).then_some((id, q))
+                })
+                .collect();
+            rules.classes = (!exceptions.is_empty()).then(|| NetClasses {
+                normal,
+                exceptions: exceptions.into(),
+            });
+        }
+        Ok(rules)
+    }
+
     fn resolve(
         board: &Board,
         knobs: &Knobs,
