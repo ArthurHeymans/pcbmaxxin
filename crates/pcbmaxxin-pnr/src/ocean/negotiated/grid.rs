@@ -371,6 +371,45 @@ pub(super) struct Grid {
     sources: Vec<Stencil>,
 }
 
+/// Merge sorted class profiles, each with its net count, into at most
+/// `budget` views of neighbours. Pick the grouping that widens the fewest
+/// nets the least. Returns the views and the view of each profile.
+fn merge_views(profiles: &[(Profile, usize)], budget: usize) -> (Vec<Profile>, Vec<usize>) {
+    let n = profiles.len();
+    let budget = budget.clamp(1, n.max(1));
+    let span = |i: usize, j: usize| {
+        let top = profiles[i..j].iter().fold(profiles[i].0, |a, &(b, _)| a.max(b));
+        let waste = profiles[i..j].iter().map(|&(p, nets)| {
+            nets as f64 * (top.width - p.width + top.gap - p.gap + top.diameter - p.diameter)
+        });
+        (top, waste.sum::<f64>())
+    };
+    // best[g][j]: least waste for the first j profiles in g views.
+    let mut best = vec![vec![(f64::INFINITY, 0); n + 1]; budget + 1];
+    best[0][0].0 = 0.;
+    for g in 1..=budget {
+        for j in 1..=n {
+            for i in g - 1..j {
+                let cost = best[g - 1][i].0 + span(i, j).1;
+                if cost < best[g][j].0 {
+                    best[g][j] = (cost, i);
+                }
+            }
+        }
+    }
+    let g = (1..=budget).min_by(|&a, &b| best[a][n].0.total_cmp(&best[b][n].0)).unwrap_or(1);
+    let (mut views, mut of) = (Vec::new(), vec![0; n]);
+    let (mut g, mut j) = (g, n);
+    while j > 0 {
+        let i = best[g][j].1;
+        views.push(span(i, j).0);
+        of[i..j].fill(g - 1);
+        (g, j) = (g - 1, i);
+    }
+    views.reverse();
+    (views, of)
+}
+
 impl Grid {
     pub fn routing(board: &Board, rules: &Rules) -> Option<Self> {
         Self::routing_until(board, rules, None)
@@ -394,33 +433,30 @@ impl Grid {
         if grid.holes > 8_000_000 {
             return Self::build(board, rules, Some(top), grid.layers, deadline);
         }
-        let mut profiles: Vec<Profile> = Vec::new();
+        let mut profiles: Vec<(Profile, usize)> = Vec::new();
         for (_, p) in classes.assigned() {
-            if !profiles.contains(&p) {
-                profiles.push(p);
+            match profiles.iter_mut().find(|(q, _)| *q == p) {
+                Some((_, nets)) => *nets += 1,
+                None => profiles.push((p, 1)),
             }
         }
-        profiles.sort_by(|a, b| {
+        profiles.sort_by(|(a, _), (b, _)| {
             let key = |p: &Profile| [p.gap, p.width, p.diameter, p.drill];
             let (a, b) = (key(a), key(b));
             a.iter().zip(&b).map(|(x, y)| x.total_cmp(y)).fold(std::cmp::Ordering::Equal, std::cmp::Ordering::then)
         });
-        // Bound total cell count. If a level does not fit, its nets take
-        // the largest class dimensions, never the default.
-        let budget = 16_000_000 / grid.holes - 1;
-        if profiles.len() > budget {
-            profiles.truncate(budget - 1);
-            profiles.push(top);
-        }
-        for profile in profiles {
+        // Bound total cell count. If every class cannot have its own view,
+        // merge neighbours. Each net takes the view its class was merged
+        // into, never the default.
+        let budget = (16_000_000 / grid.holes).saturating_sub(1).max(1);
+        let (views, of) = merge_views(&profiles, budget);
+        for profile in views {
             let view = Self::build(board, rules, Some(profile), grid.layers.clone(), deadline)?;
             grid.wider.push(view);
         }
         for (id, p) in classes.assigned() {
-            let views = &mut grid.wider;
-            let i = (views.iter().position(|g| g.profile == p))
-                .or_else(|| views.iter().position(|g| g.profile.dominates(p)))?;
-            views[i].members.push(id);
+            let i = profiles.iter().position(|&(q, _)| q == p)?;
+            grid.wider[of[i]].members.push(id);
         }
         let profiles: Vec<_> = grid.views().map(|g| g.profile).collect();
         let stencils = |view: &Grid| {
@@ -1357,6 +1393,26 @@ mod tests {
     use super::*;
     use pcbmaxxin_core::{Knobs, TrackSegment};
     use std::path::Path;
+
+    #[test]
+    fn merged_views_widen_few_nets() {
+        let profile = |width| Profile { width, diameter: 0.7, drill: 0.3, gap: 0.2 };
+        // Guide classes of a two-layer supply board, one net each. The
+        // 0.8 mm class once routed at 2.75 mm and missed a SOT-23 land.
+        let widths = [0.4, 0.5, 0.725, 0.8, 1.0, 1.25, 2.0, 2.75];
+        let profiles = widths.map(|w| (profile(w), 1));
+        let (views, of) = merge_views(&profiles, 3);
+        assert_eq!(views.len(), 3);
+        assert!(views[of[3]].width <= 1.25);
+        for (i, (p, _)) in profiles.iter().enumerate() {
+            assert!(views[of[i]].max(*p) == views[of[i]]);
+        }
+        // Busy narrow classes widen by a step, never to the rare widest.
+        let busy = [(profile(0.3), 40), (profile(0.325), 30), (profile(0.375), 20), (profile(0.4), 10), (profile(0.5), 1)];
+        let (views, of) = merge_views(&busy, 3);
+        assert_eq!(of, [0, 0, 1, 1, 2]);
+        assert_eq!(views.iter().map(|v| v.width).collect::<Vec<_>>(), [0.325, 0.4, 0.5]);
+    }
 
     #[test]
     fn frozen_copper_allows_exact_pitch_lane_and_blocks_clipping_axial_step() {

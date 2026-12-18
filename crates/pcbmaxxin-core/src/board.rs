@@ -557,6 +557,17 @@ impl Board {
             .iter()
             .filter(|g| g.layer.as_deref() == Some("Edge.Cuts"))
         {
+            // A circle stores its centre and one rim point, not a start.
+            if g.token == "gr_circle"
+                && let (Some([cx, cy]), Some([u, v])) = (g.center, g.end)
+            {
+                let rim = (u, v);
+                let opposite = (2. * cx - u, 2. * cy - v);
+                let quarter = |s: f64| (cx - s * (v - cy), cy + s * (u - cx));
+                append_edge_arc(&mut edge_cuts, rim, quarter(1.), opposite);
+                append_edge_arc(&mut edge_cuts, opposite, quarter(-1.), rim);
+                continue;
+            }
             let (Some([x, y]), Some([u, v])) = (g.start, g.end) else {
                 continue;
             };
@@ -579,6 +590,24 @@ impl Board {
                         .chain(children(nodes, "fp_arc"))
                         .map(move |line| (Some(fp), line))
                 });
+            // A polygon outline is a closed loop of its points. Without it a
+            // circular hole would be the only closed contour on the board.
+            for poly in children(items, "gr_poly") {
+                let layer = children(poly, "layer")
+                    .next()
+                    .and_then(|n| n.get(1))
+                    .and_then(atom_str);
+                if layer != Some("Edge.Cuts") {
+                    continue;
+                }
+                let pts: Vec<_> = children(poly, "pts")
+                    .flat_map(|pts| pts.iter().filter(|n| list_head(n) == Some("xy")))
+                    .filter_map(node_xy)
+                    .collect();
+                for (a, b) in pts.iter().zip(pts.iter().cycle().skip(1)) {
+                    edge_cuts.push((a.0, a.1, b.0, b.1));
+                }
+            }
             let global = children(items, "gr_arc").map(|arc| (None, arc));
             for (part, arc) in global.chain(local) {
                 let layer = children(arc, "layer")
@@ -2104,6 +2133,16 @@ fn extract_outline(ast: &kiutils_kicad::PcbAst) -> Option<Rect> {
 
     for g in &ast.graphics {
         if g.layer.as_deref() != Some("Edge.Cuts") {
+            continue;
+        }
+        if g.token == "gr_circle"
+            && let (Some([cx, cy]), Some([u, v])) = (g.center, g.end)
+        {
+            let r = (u - cx).hypot(v - cy);
+            x0 = x0.min(cx - r);
+            y0 = y0.min(cy - r);
+            x1 = x1.max(cx + r);
+            y1 = y1.max(cy + r);
             continue;
         }
         for pt in [g.start, g.end, g.center].into_iter().flatten() {

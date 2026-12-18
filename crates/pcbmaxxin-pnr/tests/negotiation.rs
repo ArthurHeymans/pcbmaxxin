@@ -25,6 +25,18 @@ fn a_rectangular_outline_does_not_cut_the_board_in_half() {
 }
 
 #[test]
+fn a_round_outline_keeps_its_parts_on_the_board() {
+    // The rectangle fixture inside a KiCad circle: centre plus rim point.
+    let file = Path::new("tests/fixtures/round.kicad_pcb");
+    let mut board = Board::load(file).unwrap();
+    let o = &board.outline;
+    assert_eq!([o.x0, o.y0, o.x1, o.y1].map(|v| v.round()), [56., 52., 76., 72.]);
+    let rules = Rules::for_project(&board, &Knobs::default(), file, 0.1, false).unwrap();
+    let report = route(&mut board, &rules, 4).unwrap();
+    assert_eq!((report.routed_connections, report.failed_connections), (1, 0));
+}
+
+#[test]
 #[ignore = "requires kicad-cli with zone refill support"]
 fn quality_keeps_a_clean_planar_solution_and_rejects_routed_input() {
     use pcbmaxxin_pnr::ocean::negotiated::quality;

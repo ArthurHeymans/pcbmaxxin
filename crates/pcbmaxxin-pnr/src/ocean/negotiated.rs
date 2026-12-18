@@ -56,9 +56,6 @@ impl Profile {
             gap: self.gap.max(other.gap),
         }
     }
-    fn dominates(self, other: Self) -> bool {
-        self.max(other) == self
-    }
 }
 
 // Nets whose class asks for more than Default, sorted by net ID. Shared
