@@ -25,7 +25,7 @@ struct Cli {
 
 #[derive(Clone, Copy, clap::ValueEnum, PartialEq, Eq)]
 enum Solver {
-    /// Prefer negotiated routing on multilayer boards, including power planes.
+    /// Negotiated routing, or classic where the negotiated grid cannot be built.
     Auto,
     /// Negotiate trace and drill clearance across the entire board.
     Negotiated,
@@ -163,6 +163,12 @@ enum Cmd {
         gpu_wave: bool,
         #[arg(long, value_enum, default_value_t = Solver::Auto)]
         solver: Solver,
+        /// Compare verified via-saving routes and retry dense pad rows (unrouted boards without pours).
+        #[arg(long, conflicts_with_all = ["plane_feedback", "plane_snapshot", "auto_feedback", "checkpoint", "resume", "gpu_wave", "escape_shift_mm", "pair_gap"])]
+        quality: bool,
+        /// Reject extra vias on this net versus a clean baseline. Repeat for more nets.
+        #[arg(long, requires = "quality")]
+        protect_net: Vec<String>,
         /// Maximum demand negotiation rounds. Stops early on convergence.
         #[arg(long, default_value_t = 160)]
         rounds: usize,
@@ -855,6 +861,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             place_seeds,
             gpu_wave,
             solver,
+            quality,
+            protect_net,
             rounds,
             plane_feedback,
             auto_feedback,
@@ -870,6 +878,20 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let mut knobs = load_knobs(knobs_path.as_ref())?;
             if knobs_path.is_none() {
                 knobs.infer_from_board(&board, &board_path);
+            }
+            let mut quality_report = None;
+            let mut comparison = None;
+            if quality {
+                if place_seeds != 0 || solver == Solver::Classic {
+                    return Err("--quality needs fixed placement and negotiated routing".into());
+                }
+                if output.try_exists()? || output.extension().is_none_or(|s| s != "kicad_pcb") {
+                    return Err("--quality needs a new .kicad_pcb output".into());
+                }
+                if let Some(path) = &render && (path.try_exists()? || path.extension().is_none_or(|s| s != "png")) {
+                    return Err("--quality needs a new .png render path".into());
+                }
+                missing_rules(&board_path, &output)?;
             }
             let caching = checkpoint.is_some() || resume.is_some();
             if caching {
@@ -906,20 +928,22 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 Solver::Auto if auto_feedback || pair_gap.is_some() => true,
                 Solver::Classic if pair_gap.is_some() => return Err("--pair-gap requires negotiated routing".into()),
                 Solver::Classic if auto_feedback => return Err("--auto-feedback requires negotiated routing".into()),
-                Solver::Auto => !gpu_wave && board.copper_layers.iter().any(|l| {
-                    l.name.starts_with("In") && matches!(l.kind.as_str(), "signal" | "power")
-                }),
+                Solver::Auto => !gpu_wave,
                 Solver::Classic => false,
                 Solver::Negotiated if gpu_wave => return Err("--gpu-wave requires the classic engine".into()),
                 Solver::Negotiated => true,
             };
-            let summary: OceanSummary = if negotiated {
-                use pcbmaxxin_pnr::ocean::negotiated::{PlaneFeedback, Rules, route_project};
+            use pcbmaxxin_pnr::ocean::negotiated::{PlaneFeedback, Rules, route_project};
+            // The classic engine ignores net classes, so a project the
+            // negotiated engine cannot read is an error, not a fallback.
+            let resolved = negotiated
+                .then(|| Rules::for_project(&board,&knobs,&board_path,pitch,knobs_path.is_some()))
+                .transpose()?;
+            let summary: OceanSummary = if let Some(mut rules) = resolved {
                 let mut feedback = PlaneFeedback::default();
                 for report in &plane_feedback {
                     feedback.add_report(&std::fs::read_to_string(report)?)?;
                 }
-                let mut rules=Rules::for_project(&board,&knobs,&board_path,pitch,knobs_path.is_some())?;
                 if let Some(gap) = pair_gap {rules.refine_pairs(gap)?;}
                 if let Some(snapshot) = plane_snapshot {
                     feedback.locate_islands(&Board::load(&snapshot)?, &rules);
@@ -928,7 +952,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 if let Some(distance) = escape_shift_mm {
                     pcbmaxxin_pnr::ocean::negotiated::shift_passives(&mut board, &rules, &knobs, distance)?;
                 }
-                if caching {
+                if quality {
+                    let (summary, checked, compared) = pcbmaxxin_pnr::ocean::negotiated::quality::route(
+                        &mut board, &rules, &board_path, rounds, &protect_net,
+                    )?;
+                    quality_report = Some(checked);
+                    comparison = Some(compared);
+                    summary
+                } else if caching {
                     use pcbmaxxin_pnr::ocean::negotiated::checkpoint::{Options, route};
                     let options = Options {
                         rounds, pitch, explicit_knobs: knobs_path.is_some(), resume: resume.as_deref(),
@@ -959,7 +990,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 run_ocean_routing(&mut board, &knobs, universes, pitch, shove_iters, gpu_wave)
             };
             let (metrics, _) = evaluate_board(&board, &knobs);
-            let report = if let Some(run) = &cached {
+            let report = if quality || cached.is_some() {
                 let export = staged_file(&output)?;
                 board.save(export.path())?;
                 let image = render.as_deref().map(staged_file).transpose()?;
@@ -968,10 +999,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 stage_rules(&board_path, &output)?;
                 export.persist_noclobber(&output)?;
-                let report = if drc { run_kicad_drc(&output)? } else { run.report.clone() };
+                let checked = if let Some(run) = &cached {
+                    Some(if drc { run_kicad_drc(&output)? } else { run.report.clone() })
+                } else {
+                    quality_report
+                };
                 if let (Some(file), Some(path)) = (image, render) { file.persist_noclobber(path)?; }
-                if let Some(path) = checkpoint { run.save(&path)?; }
-                Some(report)
+                if let (Some(run), Some(path)) = (&cached, checkpoint) { run.save(&path)?; }
+                checked
             } else {
                 stage_rules(&board_path, &output)?;
                 board.save(&output)?;
@@ -981,6 +1016,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             if cli.json {
                 let mut data = serde_json::json!({"summary": summary, "metrics": metrics, "drc": report});
                 if let Some(run) = cached { data["checkpoint"] = serde_json::to_value(run.mode)?; }
+                if let Some(q) = comparison { data["quality"] = serde_json::to_value(q)?; }
                 println!("{data}");
                 return Ok(());
             }

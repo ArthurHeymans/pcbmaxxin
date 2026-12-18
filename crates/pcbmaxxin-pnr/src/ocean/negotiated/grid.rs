@@ -1,6 +1,6 @@
 //! A track center and a drill center are different resources. One through
 //! drill reserves clearance on every copper layer, even on a plane layer.
-use super::{Point, Rules};
+use super::{Point, Profile, Rules};
 use crate::ocean::{pt_seg_dist, seg_seg_dist};
 use pcbmaxxin_core::{Board, Rect, Side};
 use std::sync::Arc;
@@ -273,9 +273,76 @@ fn polygon_boxes(board: &Board, pitch: f64) -> std::collections::BTreeMap<(usize
     boxes
 }
 
+/// Grid offsets a routed cell of one profile reserves against another:
+/// wire offsets around a track cell, drill offsets around a via. The flag
+/// marks offsets that also block wire, not only drills.
+#[derive(Clone, Default)]
+pub(super) struct Stencil {
+    wire: Vec<(isize, isize, bool)>,
+    fringe: [Vec<(isize, isize, bool)>; 9],
+    drill: Vec<(isize, isize, bool)>,
+}
+
+impl Stencil {
+    /// What `source` copper reserves on a grid that routes `observer`.
+    /// Two nets keep the larger gap; hole clearance applies to each drill.
+    fn new(pitch: f64, rules: &Rules, source: Profile, observer: Profile) -> Self {
+        let gap = source.gap.max(observer.gap);
+        let hole = rules.hole_clearance;
+        let land = |p: Profile| (p.diameter * 0.5 + gap).max(p.drill * 0.5 + hole);
+        // Source track to observer via, source via to observer track.
+        let track_via = source.width * 0.5 + land(observer);
+        let via_track = observer.width * 0.5 + land(source);
+        let track_track = (source.width + observer.width) * 0.5 + gap;
+        let via_via = ((source.diameter + observer.diameter) * 0.5 + gap)
+            .max((source.diameter + observer.drill) * 0.5 + hole)
+            .max((observer.diameter + source.drill) * 0.5 + hole)
+            .max((source.drill + observer.drill) * 0.5 + rules.drill_spacing);
+        let reach = [track_track, track_via, via_track, via_via].into_iter().fold(0., f64::max);
+        let range = (reach / pitch).ceil() as isize + 1;
+        let mut stencil = Self::default();
+        for y in -range..=range {
+            for x in -range..=range {
+                let d = (x as f64).hypot(y as f64) * pitch;
+                // Along a diagonal the nearest point may be halfway between two
+                // grid samples. Include that distance in the swept circle.
+                let swept = |r: f64| {
+                    d < r - 1e-7
+                        || ((x + y) & 1 != 0
+                            && x != 0
+                            && y != 0
+                            && (x.abs() - y.abs()).abs() == 1
+                            && d * d - 0.5 * pitch * pitch < r * r - 1e-9)
+                };
+                if swept(track_via) || swept(track_track) {
+                    stencil.wire.push((x, y, swept(track_track)));
+                }
+                if d < via_via - 1e-7 || swept(via_track) {
+                    stencil.drill.push((x, y, swept(via_track)));
+                }
+            }
+        }
+        // Consecutive wire samples overlap. For each unit step retain only
+        // offsets not covered by the previous sample. A drill-only exclusion
+        // there does not cover a wire exclusion here. wire is in (y, x) order.
+        for (i, fringe) in stencil.fringe.iter_mut().enumerate() {
+            let (dx, dy) = ((i % 3) as isize - 1, (i / 3) as isize - 1);
+            for &(x, y, wire) in &stencil.wire {
+                let prev = stencil
+                    .wire
+                    .binary_search_by_key(&(y + dy, x + dx), |&(u, v, _)| (v, u));
+                if !prev.is_ok_and(|j| !wire || stencil.wire[j].2) {
+                    fringe.push((x, y, wire));
+                }
+            }
+        }
+        stencil
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Grid {
-    pub gap: f64,
+    pub profile: Profile,
     wider: Vec<Grid>,
     members: Vec<u32>,
     pub nx: usize,
@@ -298,10 +365,10 @@ pub(super) struct Grid {
     // from the base search lattice, which otherwise changes congestion in
     // unrelated areas. Restricted repairs mark them to avoid reusing them.
     forbidden_steps: Arc<std::collections::HashSet<Step>>,
-    // Offsets relative to the center of a straight track and a through hole.
-    wire: Vec<(isize, isize, bool)>,
-    fringe: [Vec<(isize, isize, bool)>; 9],
-    drill: Vec<(isize, isize, bool)>,
+    // What this grid's own copper reserves, and what copper routed on
+    // each view reserves here, indexed like views().
+    stencil: Stencil,
+    sources: Vec<Stencil>,
 }
 
 impl Grid {
@@ -317,42 +384,52 @@ impl Grid {
         let layers = Self::routing_layers(board)
             .map(|i| board.copper_layers[i].name.clone())
             .collect();
-        let wide = Self::build(board, rules, None, layers, deadline)?;
-        let Some(classes) = rules.classes.as_ref().filter(|_| wide.holes <= 8_000_000) else {
-            return Some(wide);
+        let Some(classes) = rules.classes.as_ref() else {
+            return Self::build(board, rules, None, layers, deadline);
         };
-        let mut gaps: Vec<_> = classes
-            .assigned()
-            .filter_map(|(_, gap)| (gap < rules.clearance).then_some(gap))
-            .collect();
-        gaps.sort_by(f64::total_cmp);
-        gaps.dedup();
-        // Bound total cell count. If a level does not fit, round its nets
-        // up to the strictest bank, never down to the default.
-        gaps.truncate(16_000_000 / wide.holes - 2);
-        let mut grid = Self::build(
-            board,
-            rules,
-            Some(classes.normal),
-            wide.layers.clone(),
-            deadline,
-        )?;
-        for gap in gaps {
-            grid.wider.push(Self::build(
-                board,
-                rules,
-                Some(gap),
-                wide.layers.clone(),
-                deadline,
-            )?);
+        let top = classes.assigned().fold(classes.normal, |p, (_, e)| p.max(e));
+        let mut grid = Self::build(board, rules, Some(classes.normal), layers, deadline)?;
+        // A grid too large for one bank per class routes every net with
+        // the largest class dimensions.
+        if grid.holes > 8_000_000 {
+            return Self::build(board, rules, Some(top), grid.layers, deadline);
         }
-        grid.wider.push(wide);
-        for (id, gap) in classes.assigned() {
-            grid.wider
-                .iter_mut()
-                .find(|g| g.gap >= gap)?
-                .members
-                .push(id);
+        let mut profiles: Vec<Profile> = Vec::new();
+        for (_, p) in classes.assigned() {
+            if !profiles.contains(&p) {
+                profiles.push(p);
+            }
+        }
+        profiles.sort_by(|a, b| {
+            let key = |p: &Profile| [p.gap, p.width, p.diameter, p.drill];
+            let (a, b) = (key(a), key(b));
+            a.iter().zip(&b).map(|(x, y)| x.total_cmp(y)).fold(std::cmp::Ordering::Equal, std::cmp::Ordering::then)
+        });
+        // Bound total cell count. If a level does not fit, its nets take
+        // the largest class dimensions, never the default.
+        let budget = 16_000_000 / grid.holes - 1;
+        if profiles.len() > budget {
+            profiles.truncate(budget - 1);
+            profiles.push(top);
+        }
+        for profile in profiles {
+            let view = Self::build(board, rules, Some(profile), grid.layers.clone(), deadline)?;
+            grid.wider.push(view);
+        }
+        for (id, p) in classes.assigned() {
+            let views = &mut grid.wider;
+            let i = (views.iter().position(|g| g.profile == p))
+                .or_else(|| views.iter().position(|g| g.profile.dominates(p)))?;
+            views[i].members.push(id);
+        }
+        let profiles: Vec<_> = grid.views().map(|g| g.profile).collect();
+        let stencils = |view: &Grid| {
+            let observer = view.profile;
+            profiles.iter().map(|&source| Stencil::new(view.pitch, rules, source, observer)).collect()
+        };
+        grid.sources = stencils(&grid);
+        for i in 0..grid.wider.len() {
+            grid.wider[i].sources = stencils(&grid.wider[i]);
         }
         Some(grid)
     }
@@ -421,10 +498,16 @@ impl Grid {
     fn build(
         board: &Board,
         rules: &Rules,
-        gap: Option<f64>,
+        class: Option<Profile>,
         layers: Vec<String>,
         deadline: Option<std::time::Instant>,
     ) -> Option<Self> {
+        let profile = class.unwrap_or(Profile {
+            width: rules.width,
+            diameter: rules.diameter,
+            drill: rules.drill,
+            gap: rules.clearance,
+        });
         let expired = || deadline.is_some_and(|end| std::time::Instant::now() >= end);
         if expired() {
             return None;
@@ -472,7 +555,7 @@ impl Grid {
         let mut solid = vec![false; area];
         let mut steps = vec![[0u32; 4]; holes];
         let mut grid = Self {
-            gap: gap.unwrap_or(rules.clearance),
+            profile,
             wider: Vec::new(),
             members: Vec::new(),
             nx,
@@ -487,12 +570,11 @@ impl Grid {
             solid: vec![],
             steps: Arc::default(),
             forbidden_steps: Arc::default(),
-            wire: vec![],
-            fringe: Default::default(),
-            drill: vec![],
+            stencil: Stencil::default(),
+            sources: Vec::new(),
         };
-        let radius = rules.width / 2.;
-        let via = rules.diameter / 2.;
+        let radius = profile.width / 2.;
+        let via = profile.diameter / 2.;
         let clr = rules.clearance;
         let bit_all = (1 << grid.layers.len()) - 1;
         let boxes = polygon_boxes(board, pitch);
@@ -522,22 +604,19 @@ impl Grid {
                 let w = 2. * (cos.abs() * half_x + sin.abs() * half_y);
                 let h = 2. * (sin.abs() * half_x + cos.abs() * half_y);
                 let r = pad.corner_radius;
-                // Reserve the maximum around unassigned pads and any pad
-                // whose class is stricter than this observer's.
-                let clr = gap
-                    .filter(|&g| {
-                        pad.net_id != 0
-                            && !rules
-                                .classes
-                                .as_ref()
-                                .and_then(|c| c.exception(pad.net_id))
-                                .is_some_and(|clearance| clearance > g)
-                    })
-                    .unwrap_or(clr);
+                // Reserve the maximum around unassigned pads. A class view
+                // keeps the larger of its own gap and the pad's class gap.
+                let clr = match &rules.classes {
+                    Some(c) if class.is_some() && pad.net_id != 0 => {
+                        let owner = c.exception(pad.net_id).unwrap_or(c.normal);
+                        profile.gap.max(owner.gap)
+                    }
+                    _ => clr,
+                };
                 let gap = rules.pad_clearance(pad, clr);
                 // A pad override can relax copper spacing, not the board's
                 // clearance from the drilled hole to foreign copper.
-                let via_limit = (via + gap).max(rules.drill * 0.5 + rules.hole_clearance);
+                let via_limit = (via + gap).max(profile.drill * 0.5 + rules.hole_clearance);
                 let margin = via_limit.max(radius + pitch * std::f64::consts::SQRT_2 + gap);
                 let layers = if pad.thru_hole {
                     bit_all
@@ -591,7 +670,7 @@ impl Grid {
                             // The annulus may meet its own copper. The drill
                             // must still stay outside the solder mask opening.
                             let outside = rules.annulus == super::Annulus::AllowContact
-                                && dist >= rules.drill * 0.5 + pad.mask_margin.max(0.) + 0.020;
+                                && dist >= profile.drill * 0.5 + pad.mask_margin.max(0.) + 0.020;
                             let allowed = if dist >= via + gap - 1e-7
                                 || (!pad.thru_hole && (pad.heatsink || outside))
                             {
@@ -831,49 +910,7 @@ impl Grid {
                 return None;
             }
         }
-        let clr = grid.gap;
-        let rules = Rules {
-            clearance: clr,
-            ..rules.clone()
-        };
-        let tv = rules.trace_via();
-        let vv = rules.via_via();
-        let range = (vv.max(tv) / pitch).ceil() as isize;
-        for y in -range..=range {
-            for x in -range..=range {
-                let d = (x as f64).hypot(y as f64) * pitch;
-                // Along a diagonal the nearest point may be halfway between two
-                // grid samples. Include that distance in the swept circle.
-                let swept = |r: f64| {
-                    d < r - 1e-7
-                        || ((x + y) & 1 != 0
-                            && x != 0
-                            && y != 0
-                            && (x.abs() - y.abs()).abs() == 1
-                            && d * d - 0.5 * pitch * pitch < r * r - 1e-9)
-                };
-                if swept(tv) {
-                    grid.wire.push((x, y, swept(rules.width + clr)));
-                }
-                if d < vv - 1e-7 {
-                    grid.drill.push((x, y, swept(tv)));
-                }
-            }
-        }
-        // Consecutive wire samples overlap. For each unit step retain only
-        // offsets not covered by the previous sample. A drill-only exclusion
-        // there does not cover a wire exclusion here. wire is in (y, x) order.
-        for (i, fringe) in grid.fringe.iter_mut().enumerate() {
-            let (dx, dy) = ((i % 3) as isize - 1, (i / 3) as isize - 1);
-            for &(x, y, wire) in &grid.wire {
-                let prev = grid
-                    .wire
-                    .binary_search_by_key(&(y + dy, x + dx), |&(u, v, _)| (v, u));
-                if !prev.is_ok_and(|j| !wire || grid.wire[j].2) {
-                    fringe.push((x, y, wire));
-                }
-            }
-        }
+        grid.stencil = Stencil::new(pitch, rules, profile, profile);
         grid.cells = cells;
         grid.solid = solid;
         grid.steps = Arc::new(steps);
@@ -944,26 +981,34 @@ impl Grid {
             self.freeze_copper(rules, chunk, &[], std::convert::identity);
         }
         self.freeze_copper(rules, &[], &board.vias, std::convert::identity);
-        self.restrict_region(rules, rect);
+        self.restrict_region(rect);
         self.wider
             .iter_mut()
             .all(|grid| grid.freeze_region(board, rules, rect, deadline))
             && std::time::Instant::now() < deadline
     }
 
-    pub(super) fn restrict_region(&mut self, rules: &Rules, rect: Rect) {
+    pub(super) fn restrict_region(&mut self, rect: Rect) {
         for xy in 0..self.area {
             let (x, y) = self.xy(xy);
             let margin = (x - rect.x0)
                 .min(rect.x1 - x)
                 .min(y - rect.y0)
                 .min(rect.y1 - y);
-            if margin < rules.width / 2. {
+            if margin < self.profile.width / 2. {
                 self.solid[xy] = true;
             }
-            if margin < rules.diameter / 2. {
+            if margin < self.profile.diameter / 2. {
                 self.cells[self.holes + xy].block(0);
             }
+        }
+    }
+
+    // A lead is fixed even for nets routed in another width/clearance bank.
+    pub(super) fn freeze_leads(&mut self, rules: &Rules, leads: &[super::TrackSegment]) {
+        self.freeze_copper(rules, leads, &[], std::convert::identity);
+        for view in &mut self.wider {
+            view.freeze_leads(rules, leads);
         }
     }
 
@@ -1011,7 +1056,7 @@ impl Grid {
         vias: &[super::Via],
         mark: impl FnMut(Resource, CopperRef),
     ) {
-        self.visit_at_gap(rules, tracks, vias, self.gap, mark);
+        self.visit_at_gap(rules, tracks, vias, self.profile.gap, mark);
     }
 
     pub(super) fn visit_at_gap(
@@ -1024,10 +1069,18 @@ impl Grid {
     ) {
         let pitch = self.pitch;
         let area = self.area;
-        let via = (rules.diameter * 0.5 + clr).max(rules.drill * 0.5 + rules.hole_clearance);
+        let own = self.profile;
+        // Fixed copper keeps its own net's class clearance too.
+        let gap = |net: u32| match &rules.classes {
+            Some(c) if net != 0 => clr.max(c.exception(net).unwrap_or(c.normal).gap),
+            Some(_) => clr.max(rules.clearance),
+            None => clr,
+        };
         for (idx, s) in tracks.iter().enumerate() {
+            let clr = gap(s.net_id);
+            let via = (own.diameter * 0.5 + clr).max(own.drill * 0.5 + rules.hole_clearance);
             let layer = self.layers.iter().position(|l| *l == s.layer);
-            let wire = (rules.width + s.width) * 0.5 + clr;
+            let wire = (own.width + s.width) * 0.5 + clr;
             let hole = via + s.width * 0.5;
             let step_r = wire + 1.415 * pitch;
             let r = step_r.max(hole);
@@ -1068,11 +1121,13 @@ impl Grid {
             });
         }
         for (idx, v) in vias.iter().enumerate() {
+            let clr = gap(v.net_id);
+            let via = (own.diameter * 0.5 + clr).max(own.drill * 0.5 + rules.hole_clearance);
             let land = (v.size * 0.5 + clr).max(v.drill * 0.5 + rules.hole_clearance);
-            let wire = rules.width * 0.5 + land;
+            let wire = own.width * 0.5 + land;
             let hole = (via + v.size * 0.5)
-                .max(rules.diameter * 0.5 + land)
-                .max((rules.drill + v.drill) * 0.5 + rules.drill_spacing);
+                .max(own.diameter * 0.5 + land)
+                .max((own.drill + v.drill) * 0.5 + rules.drill_spacing);
             let step_r = wire + 1.415 * pitch;
             let r = step_r.max(hole);
             let item = CopperRef::Via(idx);
@@ -1226,12 +1281,43 @@ impl Grid {
         self.step_halo(id, None, f);
     }
 
-    pub fn step_halo(&self, id: usize, previous: Option<usize>, mut f: impl FnMut(usize)) {
+    pub fn step_halo(&self, id: usize, previous: Option<usize>, f: impl FnMut(usize)) {
+        self.stamp_step(&self.stencil, id, previous, f);
+    }
+
+    /// What a cell routed on view `source` (an index into views())
+    /// reserves on this grid.
+    pub fn source_halo(
+        &self,
+        source: usize,
+        id: usize,
+        previous: Option<usize>,
+        f: impl FnMut(usize),
+    ) {
+        let stencil = self.sources.get(source).unwrap_or(&self.stencil);
+        self.stamp_step(stencil, id, previous, f);
+    }
+
+    /// The index in views() of the view `net` routes on.
+    pub fn view_of(&self, net: u32) -> usize {
+        self.wider
+            .iter()
+            .position(|g| g.members.contains(&net))
+            .map_or(0, |i| i + 1)
+    }
+
+    fn stamp_step(
+        &self,
+        stencil: &Stencil,
+        id: usize,
+        previous: Option<usize>,
+        mut f: impl FnMut(usize),
+    ) {
         let center = id % self.area;
         let (x, y) = ((center % self.nx) as isize, (center / self.nx) as isize);
         let via = id >= self.holes;
         let offsets = if via {
-            &self.drill
+            &stencil.drill
         } else if let Some(prev) = previous
             && prev / self.area == id / self.area
         {
@@ -1239,12 +1325,12 @@ impl Grid {
             let dx = x - (prev % self.nx) as isize;
             let dy = y - (prev / self.nx) as isize;
             if dx.abs() <= 1 && dy.abs() <= 1 {
-                &self.fringe[(4 + dx + 3 * dy) as usize]
+                &stencil.fringe[(4 + dx + 3 * dy) as usize]
             } else {
-                &self.wire
+                &stencil.wire
             }
         } else {
-            &self.wire
+            &stencil.wire
         };
         for &(dx, dy, wire) in offsets {
             let (xx, yy) = ((x + dx) as usize, (y + dy) as usize);

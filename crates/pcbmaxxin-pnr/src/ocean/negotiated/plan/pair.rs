@@ -153,8 +153,16 @@ fn search(
     gap: f64,
     heuristic: Heuristic,
 ) -> Option<[Path; 2]> {
-    let g = &solver.grid;
-    let r = solver.rules;
+    // Both legs share one net class profile; route() checks that.
+    let g = solver.grid.for_net(ids[0]);
+    let own = g.profile;
+    let r = &Rules {
+        width: own.width,
+        diameter: own.diameter,
+        drill: own.drill,
+        clearance: own.gap,
+        ..solver.rules.clone()
+    };
     let center = gap + r.width;
     let max_span = (center + 0.6)
         .max(r.via_via() + g.pitch * 2.)
@@ -437,7 +445,10 @@ pub(super) fn route(solver: &mut Solver<'_>, nets: &mut [Net], gap: f64) -> Resu
         )
         .into());
     }
-    let g = &solver.grid;
+    if solver.grid.view_of(nets[0].id) != solver.grid.view_of(nets[1].id) {
+        return Err("pair nets have different net class dimensions".into());
+    }
+    let g = solver.grid.for_net(nets[0].id);
     // A protection diode or test point can split the tree. Match the
     // longest common span and leave the local stubs for legal maze search.
     let mut trunk = None;
@@ -499,7 +510,7 @@ pub(super) fn route(solver: &mut Solver<'_>, nets: &mut [Net], gap: f64) -> Resu
             }
             net.route.occupy(&mut solver.grid, false);
             let mut paths = std::mem::take(&mut net.route.paths);
-            solver.search.reserve(&solver.grid, &paths[0], true);
+            solver.search.reserve(solver.grid.for_net(net.id), &paths[0], true);
             for (j, job) in net.tasks.iter().enumerate() {
                 if j == trunk {
                     continue;
@@ -517,11 +528,11 @@ pub(super) fn route(solver: &mut Solver<'_>, nets: &mut [Net], gap: f64) -> Resu
                     break;
                 };
                 stub.task = j;
-                solver.search.reserve(&solver.grid, &stub, true);
+                solver.search.reserve(solver.grid.for_net(net.id), &stub, true);
                 paths.push(stub);
             }
             for p in &paths {
-                solver.search.reserve(&solver.grid, p, false);
+                solver.search.reserve(solver.grid.for_net(net.id), p, false);
             }
             net.route = solver.stamp_paths(net.id, paths);
             net.route.occupy(&mut solver.grid, true);

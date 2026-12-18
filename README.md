@@ -239,10 +239,10 @@ cargo build --release --features pcbmaxxin-cli/gpu
 
 Ocean strips existing tracks and vias. Use a separate output path. The default `--solver auto` selects one of two engines:
 
-- `negotiated` for boards with internal signal or power layers. CPU search reserves wires on their own layers and through drills across the stack. Nets compete for space during search. Each round charges more for cells with repeated conflicts. The final pass only accepts uncontested paths. `--rounds` sets the search limit, default 160. `--pitch` is an upper bound on the fine grid, not a promise of that exact spacing.
-- `classic` otherwise, or with `--gpu-wave`. In auto mode, Ocean also falls back to classic when the negotiated grid cannot produce a solution and no placement shift was requested. An incomplete route is still a solution, not a reason to switch engines. Rayon evaluates coarse routes, and CUDA handles shove when available. `--universes` and `--shove-iters` apply here. This engine can remove a route to eliminate a short.
+- `negotiated` by default. CPU search reserves wires on their own layers and through drills across the stack. Nets compete for space during search. Each round charges more for cells with repeated conflicts. The final pass only accepts uncontested paths. `--rounds` sets the search limit, default 160. `--pitch` is an upper bound on the fine grid, not a promise of that exact spacing.
+- `classic` with `--gpu-wave`. In auto mode, Ocean also falls back to classic when the negotiated grid cannot produce a solution and no placement shift was requested. An incomplete route is still a solution, not a reason to switch engines. Rayon evaluates coarse routes, and CUDA handles shove when available. `--universes` and `--shove-iters` apply here. This engine can remove a route to eliminate a short.
 
-The negotiated engine selects a single width and through-via geometry for the board. It can reuse the smallest dimensions seen on input, bounded by project fabrication limits. It does not copy input routes. When inferring dimensions it can distinguish net clearances, use local SMD pad overrides and enter covered jumper lands through overlapping plated contacts. Unsupported class selectors fall back to the largest clearance. See [the class limits](benchmarks/README.md#cross-board-checks-and-pair-geometry). Supply `--knobs` to choose dimensions explicitly. Review net classes, current capacity, via construction, return paths, timing and differential pairs separately. A passing DRC is not a fabrication or signal integrity review.
+When inferring dimensions, the negotiated engine routes each net with its net class's track width, through via and clearance, never below the Default profile or the board minima. The Default profile can reuse the smallest dimensions seen on input, bounded by project fabrication limits. It does not copy input routes. It can use local SMD pad overrides and enter covered jumper lands through overlapping plated contacts. Unsupported class selectors route every net with the largest class dimensions. See [the class limits](benchmarks/README.md#cross-board-checks-and-pair-geometry). Supply `--knobs` to choose dimensions explicitly. Review net classes, current capacity, via construction, return paths, timing and differential pairs separately. A passing DRC is not a fabrication or signal integrity review.
 
 For interleaved differential pads against a board edge, negotiated routing tries staggered vias to leave the intervening pad a way out. Ordinary maze search remains the fallback. `ocean --pair-gap 0.15` opts into a separate geometry refinement pass. It tries rerouting one leg alongside the other at the requested edge gap in millimeters, subject to project clearance. It also tries reversing the order of a straight run and a diagonal between fixed endpoints. It accepts a change only when the longer leg, length mismatch, via count, via imbalance and parallel overlap do not regress. This is a geometric preference, not impedance control. `--json inspect` includes per-pair measurements. `inspect --reference-net GND` also samples adjacent saved fills when JSON output is enabled. Refill the zones first.
 
@@ -253,6 +253,19 @@ Placement stays fixed unless requested. With `--solver negotiated --escape-shift
 `summary.routed_connections` counts explicit routing goals met by emitted copper. It is not a KiCad ratsnest count. This graph models through vias, pads and straight tracks, not filled zone islands or all KiCad rules. Always check `drc.unconnected_count` and `drc.by_type` after zone refill. Neither percentage routed nor zero clearance errors alone establishes a complete board.
 
 See [the routing checks](benchmarks/README.md) for pinned inputs and the pass criteria.
+
+### Fewer vias on an unrouted board
+
+```sh
+./target/release/pcbmaxxin ocean bare.kicad_pcb -o candidate.kicad_pcb \
+  --quality --protect-net /RCLK --json
+```
+
+`--quality` requires KiCad 10 on `PATH`, fixed placement, a new output file and an unrouted board without pours or a custom `.kicad_dru`. Use it separately from classic, checkpoints, plane feedback and `--pair-gap`. It runs the ordinary negotiated solver first. A second solve charges roughly 4 mm of planar travel per new drill instead of 2 mm. Cleanup retries whole nets against fixed copper, can attach a pin to an existing branch and can move up to three blocking nets together. `--rounds` applies to each negotiation, not the total run.
+
+When the ordinary route passes, a replacement must have fewer vias, at most 5% more trace length and no new KiCad findings. If it fails those checks, Ocean tries cleaning up the ordinary route and otherwise keeps it. `--protect-net` takes an exact net name and can be repeated. It prevents extra vias on that net relative to a clean ordinary route, not a change of path. Ocean also watches recognized pairs and common interface and clock names. Other nets can gain vias. This is not a timing, current or return-path constraint.
+
+If the ordinary route fails, Ocean can retry with the grid aligned to a dense pad row or with short full-width leads near pad ends. These recovery routes have no clean baseline for via or length limits. Every published route must pass KiCad refill with no opens, errors, dangling copper or net conflicts. `quality.selected` identifies the winner. `quality.baseline` is null for a recovery. `quality.result` reports via count and planar length. If nothing passes, the command fails without exporting a board.
 
 ## Project rules and output safety
 

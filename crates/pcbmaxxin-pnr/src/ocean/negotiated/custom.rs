@@ -326,7 +326,7 @@ impl Spacing {
                 &circuit,
                 i,
                 n.id,
-                emit(n, &solver.grid, solver.rules),
+                emit(n, &solver.grid),
             );
         }
         checks.index = Some(index);
@@ -397,7 +397,7 @@ impl Spacing {
                     circuit,
                     idx,
                     net.id,
-                    emit(net, &solver.grid, solver.rules),
+                    emit(net, &solver.grid),
                 );
                 if retry.is_some() {
                     checks.scans += 1;
@@ -447,7 +447,7 @@ impl Spacing {
                         &circuit,
                         i,
                         n.id,
-                        emit(n, &solver.grid, solver.rules),
+                        emit(n, &solver.grid),
                     ),
                 )
             })
@@ -477,14 +477,13 @@ impl Spacing {
     pub(super) fn emit_routes(
         &self,
         grid: &Grid,
-        rules: &Rules,
         nets: &[Net],
     ) -> Vec<Copper> {
-        nets.iter().map(|n| emit(n, grid, rules)).collect()
+        nets.iter().map(|n| emit(n, grid)).collect()
     }
 
-    pub(super) fn emit_one(&self, grid: &Grid, rules: &Rules, net: &Net) -> Copper {
-        emit(net, grid, rules)
+    pub(super) fn emit_one(&self, grid: &Grid, net: &Net) -> Copper {
+        emit(net, grid)
     }
 
     pub(super) fn mask_for_routes(
@@ -517,14 +516,14 @@ impl Spacing {
             for s in tracks {
                 let gap = self.gap(net, s.net_id, Some(&s.layer));
                 let copper = self.gap(net, s.net_id, None);
-                if gap > grid.gap {
+                if gap > grid.profile.gap {
                     grid.visit_at_gap(rules, std::slice::from_ref(s), &[], gap, |r, _| {
                         if !matches!(r, Resource::Drill(_)) || copper == gap {
                             mask.mark(r);
                         }
                     });
                 }
-                if copper > grid.gap && copper < gap {
+                if copper > grid.profile.gap && copper < gap {
                     grid.visit_at_gap(rules, std::slice::from_ref(s), &[], copper, |r, _| {
                         mask.mark(r)
                     });
@@ -532,7 +531,7 @@ impl Spacing {
             }
             for v in vias {
                 let gap = self.gap(net, v.net_id, None);
-                if gap > grid.gap {
+                if gap > grid.profile.gap {
                     grid.visit_at_gap(rules, &[], std::slice::from_ref(v), gap, |r, _| {
                         mask.mark(r)
                     });
@@ -542,14 +541,15 @@ impl Spacing {
         for fp in &board.footprints {
             for pad in &fp.pads {
                 let gap = self.gap(net, pad.net_id, None);
-                if gap <= grid.gap {
+                if gap <= grid.profile.gap {
                     continue;
                 }
                 let center = fp.pad_world_pos(pad);
                 let (sin, cos) = pad.rot_deg.to_radians().sin_cos();
                 let hx = (pad.size_x * 0.5).max(pad.polygon_half_size[0]);
                 let hy = (pad.size_y * 0.5).max(pad.polygon_half_size[1]);
-                let margin = hx.hypot(hy) + gap + rules.diameter.max(rules.width) / 2. + grid.pitch;
+                let own = grid.profile;
+                let margin = hx.hypot(hy) + gap + own.diameter.max(own.width) / 2. + grid.pitch;
                 let layer = match pad.copper_side.unwrap_or(fp.side) {
                     Side::Front => 0,
                     Side::Back => grid.layers.len() - 1,
@@ -559,10 +559,10 @@ impl Spacing {
                     let dx = ((x * cos - y * sin).abs() - hx + pad.corner_radius).max(0.);
                     let dy = ((x * sin + y * cos).abs() - hy + pad.corner_radius).max(0.);
                     let d = dx.hypot(dy) - pad.corner_radius;
-                    if d < gap + rules.diameter / 2. - 1e-7 {
+                    if d < gap + own.diameter / 2. - 1e-7 {
                         mask.mark(Resource::Drill(grid.holes + id));
                     }
-                    if d < (gap + rules.width / 2.)
+                    if d < (gap + own.width / 2.)
                         .hypot(grid.pitch * std::f64::consts::FRAC_1_SQRT_2)
                         - 1e-7
                     {
@@ -578,12 +578,12 @@ impl Spacing {
     }
 }
 
-fn emit(net: &Net, grid: &Grid, rules: &Rules) -> (Vec<TrackSegment>, Vec<Via>) {
+fn emit(net: &Net, grid: &Grid) -> (Vec<TrackSegment>, Vec<Via>) {
     let mut tracks = Vec::new();
     let mut vias = Vec::new();
     let mut edges = Edges::new(&net.route.paths);
     for p in &net.route.paths {
-        p.emit(net.id, grid, rules, &mut tracks, &mut vias, &mut edges);
+        p.emit(net.id, grid, &mut tracks, &mut vias, &mut edges);
     }
     (tracks, vias)
 }
