@@ -489,7 +489,7 @@ impl Rules {
                     .max(min_dia)
                     .max(drill + 2. * ring),
                 drill,
-                gap: rule("clearance", widest),
+                gap: rule("clearance", normal.gap),
             }
         };
         let resolved = match source {
