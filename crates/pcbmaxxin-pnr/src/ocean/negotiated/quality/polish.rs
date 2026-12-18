@@ -202,7 +202,14 @@ fn exchange(
     }
 }
 
-pub(super) fn optimize(solver: &mut Solver, nets: &mut [Net], watched: &HashSet<u32>) {
+// `limit` is the verified baseline length. The caller rejects anything
+// over 1.05 times that, so spend at most 4.9% of it, not of this route.
+pub(super) fn optimize(
+    solver: &mut Solver,
+    nets: &mut [Net],
+    watched: &HashSet<u32>,
+    limit: Option<f64>,
+) {
     let mut rules = solver.rules.clone();
     rules.via_steps = (100. / rules.pitch).round() as u32;
     rules.expansions = 100_000;
@@ -230,7 +237,8 @@ pub(super) fn optimize(solver: &mut Solver, nets: &mut [Net], watched: &HashSet<
             }
         })
         .collect();
-    let mut room = entries.iter().map(|e| e.cost.mm).sum::<f64>() * 0.049;
+    let total = entries.iter().map(|e| e.cost.mm).sum::<f64>();
+    let mut room = limit.unwrap_or(total).mul_add(1.049, -total).min(total * 0.049).max(0.);
     for pass in 0..2 {
         entries.sort_by_key(|e| std::cmp::Reverse(e.cost.vias));
         let mut changed = false;

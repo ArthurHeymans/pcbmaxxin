@@ -893,7 +893,8 @@ impl Grid {
             }
         }
         for &(x, y, u, v) in &board.edge_cuts {
-            let margin = rules.edge + via;
+            // A wide trace can need more room from a cut than a via.
+            let margin = rules.edge + via.max(radius);
             grid.visit(
                 ((x + u) / 2., (y + v) / 2.),
                 ((u - x).abs() * 0.5 + margin, (v - y).abs() * 0.5 + margin),

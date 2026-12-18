@@ -107,8 +107,20 @@ fn via_growth(before: &Board, after: &Board, protected: &HashSet<u32>) -> bool {
     false
 }
 
+fn check(board: &Board, project: &File) -> Result<Checked> {
+    let scratch = tempfile::tempdir()?;
+    let path = scratch.path().join("trial.kicad_pcb");
+    let project = project.with_extension("kicad_pro");
+    if project.try_exists()? {
+        std::fs::copy(project, path.with_extension("kicad_pro"))?;
+    }
+    board.save(&path)?;
+    Ok(check_routes(&path)?)
+}
+
 struct Trials<'a> {
     input: &'a Board,
+    unrouted: Checked,
     project: &'a File,
     watched: HashSet<u32>,
     start: Instant,
@@ -122,22 +134,15 @@ impl Trials<'_> {
         summary: OceanSummary,
         attempt: Attempt,
     ) -> Result<Option<Layout>> {
-        let scratch = tempfile::tempdir()?;
-        let path = scratch.path().join("trial.kicad_pcb");
-        let project = self.project.with_extension("kicad_pro");
-        if project.try_exists()? {
-            std::fs::copy(project, path.with_extension("kicad_pro"))?;
-        }
-        board.save(&path)?;
-        let checked = check_routes(&path)?;
+        let checked = check(&board, self.project)?;
+        let clean = checked.clean_route_from(&self.unrouted);
         let mm = length(&board.segments);
         eprintln!(
-            "[quality] {attempt:?} clean={} opens={} vias={} mm={mm:.3}",
-            checked.clean_route(),
+            "[quality] {attempt:?} clean={clean} opens={} vias={} mm={mm:.3}",
             checked.report.unconnected_count,
             board.vias.len()
         );
-        Ok(checked.clean_route().then_some(Layout {
+        Ok(clean.then_some(Layout {
             board,
             summary,
             checked,
@@ -196,7 +201,8 @@ impl Trials<'_> {
             return Ok(None);
         }
         if matches!(attempt, Attempt::FewerVias) {
-            polish::optimize(&mut solver, &mut nets, &self.watched);
+            let limit = baseline.map(|old| old.mm);
+            polish::optimize(&mut solver, &mut nets, &self.watched, limit);
         }
         self.finish(solver, nets, leads, attempt, baseline, started)
     }
@@ -220,7 +226,7 @@ impl Trials<'_> {
             n.route = solver.stamp_paths(n.id, std::mem::take(&mut n.route.paths));
             n.route.occupy(&mut solver.grid, true);
         }
-        polish::optimize(&mut solver, &mut nets, &self.watched);
+        polish::optimize(&mut solver, &mut nets, &self.watched, Some(baseline.mm));
         self.finish(
             solver,
             nets,
@@ -287,7 +293,7 @@ pub fn route(
     if !board.segments.is_empty()
         || !board.vias.is_empty()
         || !board.doc.ast().arcs.is_empty()
-        || !board.zone_layers_by_net.is_empty()
+        || board.doc.ast().zones.iter().any(|z| !z.has_keepout)
         || project.with_extension("kicad_dru").try_exists()?
         || rules.pair_gap.is_some()
     {
@@ -299,6 +305,7 @@ pub fn route(
         }
     }
     let trials = Trials {
+        unrouted: check(board, project)?,
         input: board,
         project,
         start: Instant::now(),
@@ -347,9 +354,14 @@ pub fn route(
             Attempt::AlignedOrdinary,
             Attempt::PadEndsOrdinary,
         ] {
-            if let Some(layout) = trials.alternative(rules, attempt, None)? {
-                recovered = Some(layout);
-                break;
+            match trials.alternative(rules, attempt, None) {
+                Ok(Some(layout)) => {
+                    recovered = Some(layout);
+                    break;
+                }
+                Ok(None) => {}
+                // One failed KiCad run must not skip the remaining retries.
+                Err(err) => eprintln!("[quality] {attempt:?} failed: {err}"),
             }
         }
         recovered.ok_or("no quality candidate passed KiCad verification")?
