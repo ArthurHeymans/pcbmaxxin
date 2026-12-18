@@ -92,7 +92,36 @@ fn total(nets: &Inventory) -> Copper {
 
 pub fn score(board: &Board) -> Value {
     let nets = inventory(board);
-    json!({"verified":false,"scope":"segments_and_vias","total":total(&nets),"nets":nets})
+    let reference = pcbmaxxin_core::metrics::ground_reference_coverage(board).map(|cov| {
+        let backed_percent = if cov.sampled_mm > 0.0 {
+            (cov.backed_mm / cov.sampled_mm * 1000.0).round() / 10.0
+        } else {
+            0.0
+        };
+        json!({
+            "reference_net": cov.reference_net,
+            "sampled_mm": (cov.sampled_mm * 1000.0).round() / 1000.0,
+            "backed_mm": (cov.backed_mm * 1000.0).round() / 1000.0,
+            "backed_percent": backed_percent,
+            "longest_unbacked_run_mm": (cov.longest_unbacked_run_mm * 1000.0).round() / 1000.0,
+            "largest_unbacked_region_mm": (cov.largest_unbacked_region_mm * 1000.0).round() / 1000.0,
+            "by_layer": cov.by_layer,
+        })
+    });
+    let bypass_loops = pcbmaxxin_core::metrics::bypass_loops(board);
+    let crosstalk = pcbmaxxin_core::metrics::crosstalk_runs(board, 0.5, 2.0, 15);
+    json!({
+        "verified": false,
+        "scope": "segments_and_vias",
+        "total": total(&nets),
+        "nets": nets,
+        "electrical": {
+            "advisory": true,
+            "reference": reference,
+            "bypass_loops": bypass_loops,
+            "crosstalk": crosstalk,
+        }
+    })
 }
 
 pub fn diff(before: &Board, after: &Board) -> Value {
