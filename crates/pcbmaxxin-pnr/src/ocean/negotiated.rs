@@ -75,17 +75,72 @@ impl std::fmt::Debug for NetClasses {
     }
 }
 
+/// True when `s` contains a KiCad bus group `{A B}` (whitespace inside braces)
+/// or unbalanced braces outside `~{...}` overbars.
+fn has_bus_group(s: &str) -> bool {
+    let mut rest = s;
+    while let Some(i) = rest.find('{') {
+        let Some(j) = rest[i + 1..].find('}') else {
+            return true;
+        };
+        let inside = &rest[i + 1..i + 1 + j];
+        if inside.contains('{') || inside.chars().any(char::is_whitespace) {
+            return true;
+        }
+        rest = &rest[i + 2 + j..];
+    }
+    rest.contains('}')
+}
+
+/// Validate that every `{...}` in `pattern` is a KiCad `~{...}` overbar (never
+/// a bus group or regex quantifier) and return whether Tcl `wxRegEx` accepts it.
+fn check_braces(pattern: &str) -> Option<bool> {
+    if !pattern.contains(['{', '}']) {
+        return Some(true);
+    }
+    let bytes = pattern.as_bytes();
+    let mut i = 0;
+    let mut tcl_regex_ok = true;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' => {
+                if i == 0 || bytes[i - 1] != b'~' {
+                    return None;
+                }
+                let close = pattern[i + 1..].find('}')? + i + 1;
+                let inside = &pattern[i + 1..close];
+                if inside.contains('{') || inside.chars().any(char::is_whitespace) {
+                    return None;
+                }
+                // In Tcl ARE (wxRegEx), `{` followed by a digit starts a bound
+                // quantifier (valid like `{2}` or syntax error like `{3CY}`).
+                // Refuse valid bounds; treat invalid `{3CY}` as wildcard-only.
+                if inside.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+                    if inside.bytes().all(|b| b.is_ascii_digit() || b == b',') {
+                        return None;
+                    }
+                    tcl_regex_ok = false;
+                }
+                i = close + 1;
+            }
+            b'}' => return None,
+            _ => i += 1,
+        }
+    }
+    Some(tcl_regex_ok)
+}
+
 /// The regexes that together match at least every net KiCad 9 assigns
 /// with `pattern`. KiCad tries an anchored regex and an anchored wildcard
 /// (EDA_COMBINED_MATCHER, CTX_NETCLASS). `None` when KiCad could match
 /// more than these can show: it expands bus vectors and groups first, and
-/// its Tcl regex syntax reads escapes, braces, bracket expressions and
+/// its Tcl regex syntax reads escapes, numeric braces, bracket expressions and
 /// lookaround differently from this crate.
 fn net_selector(pattern: &str) -> Option<Vec<String>> {
-    if pattern.is_empty() || pattern.contains(['\\', '{', '}', '[', ']']) || pattern.contains("(?")
-    {
+    if pattern.is_empty() || pattern.contains(['\\', '[', ']']) || pattern.contains("(?") {
         return None;
     }
+    let tcl_regex_ok = check_braces(pattern)?;
     let mut wildcard = String::from("^");
     for c in pattern.chars() {
         match c {
@@ -96,12 +151,13 @@ fn net_selector(pattern: &str) -> Option<Vec<String>> {
     }
     wildcard.push('$');
     let mut selector = vec![wildcard];
-    // Tcl rejects a leading quantifier ('+5V'), so only the wildcard
-    // applies there. Any other regex this crate cannot read is refused.
-    if !pattern.starts_with(['*', '+', '?']) {
-        let head = if pattern.starts_with('^') { "" } else { "^" };
-        let tail = if pattern.ends_with('$') { "" } else { "$" };
-        let anchored = format!("{head}{pattern}{tail}");
+    // Tcl rejects a leading quantifier ('+5V') and `{<digit><non-digit>}`
+    // overbars like `~{3CY}`, so only the wildcard applies there.
+    if tcl_regex_ok && !pattern.starts_with(['*', '+', '?']) {
+        let escaped = pattern.replace('{', "\\{").replace('}', "\\}");
+        let head = if escaped.starts_with('^') { "" } else { "^" };
+        let tail = if escaped.ends_with('$') { "" } else { "$" };
+        let anchored = format!("{head}{escaped}{tail}");
         regex::Regex::new(&anchored).ok()?;
         selector.push(anchored);
     }
@@ -185,7 +241,7 @@ impl NetClasses {
         if board
             .net_name_by_id
             .values()
-            .any(|n| n.contains("..") && n.contains('[') || n.contains('{') && n.contains(' '))
+            .any(|n| (n.contains("..") && n.contains('[')) || has_bus_group(n))
         {
             return None;
         }
@@ -3257,6 +3313,10 @@ fn net_class_patterns_match_as_kicad_reads_them() {
         ("D+", "DD", true),
         ("+3V?", "+3V3", true),
         ("/CPU/*", "/CPU/~{RESET}", true),
+        ("/CPU/~{RESET}", "/CPU/~{RESET}", true),
+        ("/CPU/~{RESET}", "/CPU/~{RST}", false),
+        ("/Clocks & CRTC/~{3CY}", "/Clocks & CRTC/~{3CY}", true),
+        ("/Address decode/~{HIADDR}", "/Address decode/~{HIADDR}", true),
         ("HT", "HT2", false),
     ];
     for (pattern, net, expected) in cases {
@@ -3265,11 +3325,14 @@ fn net_class_patterns_match_as_kicad_reads_them() {
     for refused in [
         "/IN[0..7]",
         "X{A B}",
+        "~{A B}",
+        "A{2}",
         "USB_(D)\\1",
         "(?=USB)USB.*",
-        "/CPU/~{RESET}",
         "SIG[AB&&BC]",
     ] {
         assert!(net_selector(refused).is_none(), "{refused}");
     }
+    assert!(!has_bus_group("/Address decode/~{HIADDR}"));
+    assert!(has_bus_group("BUS{A B}"));
 }
