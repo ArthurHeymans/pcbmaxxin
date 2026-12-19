@@ -447,10 +447,6 @@ fn merge_views(profiles: &[(Profile, usize)], budget: usize) -> (Vec<Profile>, V
 }
 
 impl Grid {
-    pub fn routing(board: &Board, rules: &Rules) -> Option<Self> {
-        Self::routing_until(board, rules, None)
-    }
-
     pub(super) fn routing_until(
         board: &Board,
         rules: &Rules,
@@ -1491,7 +1487,7 @@ mod tests {
         rules.width = 0.20;
         rules.clearance = 0.20;
         rules.pitch = 0.08;
-        let mut grid = Grid::routing(&board, &rules).unwrap();
+        let mut grid = Grid::routing_until(&board, &rules, None).unwrap();
 
         let a = grid.at((grid.origin.0 + 1.6, grid.origin.1 + 1.6));
         let (ax, ay) = grid.xy(a);

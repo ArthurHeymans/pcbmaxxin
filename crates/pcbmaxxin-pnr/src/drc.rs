@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -242,38 +244,108 @@ pub(crate) fn refill_copy(path: &Path) -> Result<Checked, PnrError> {
 }
 
 pub(crate) fn check(board_path: &Path, save: bool) -> Result<Checked, PnrError> {
-    run_check(board_path, save, false)
+    run_check_with_timeout(board_path, save, false, Duration::from_secs(90))
 }
 
-pub(crate) fn check_routes(board_path: &Path) -> Result<Checked, PnrError> {
-    run_check(board_path, false, true)
+pub(crate) fn check_routes_until(
+    board_path: &Path,
+    timeout: Duration,
+) -> Result<Checked, PnrError> {
+    run_check_with_timeout(board_path, false, true, timeout)
 }
 
-fn drc_cli_flags() -> (bool, bool) {
-    use std::sync::OnceLock;
-    static FLAGS: OnceLock<(bool, bool)> = OnceLock::new();
-    *FLAGS.get_or_init(|| {
-        let Ok(out) = Command::new("kicad-cli")
-            .args(["pcb", "drc", "--help"])
-            .output()
-        else {
-            return (true, true);
-        };
-        let help = format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        (
-            help.contains("--refill-zones"),
-            help.contains("--save-board"),
-        )
+fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<Output, PnrError> {
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| PnrError::Drc(format!("failed to invoke kicad-cli: {e}")))?;
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let out_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut p) = stdout_pipe {
+            let _ = p.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut p) = stderr_pipe {
+            let _ = p.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child
+            .try_wait()
+            .map_err(|e| PnrError::Drc(format!("failed waiting on kicad-cli: {e}")))?
+        {
+            Some(status) => break status,
+            None if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                // Detach pipe reader threads on timeout so any grandchild still
+                // holding stdout/stderr FDs cannot wedge past the deadline.
+                drop(out_handle);
+                drop(err_handle);
+                return Err(PnrError::Drc(format!(
+                    "kicad-cli timed out after {}s",
+                    timeout.as_secs()
+                )));
+            }
+            None => std::thread::sleep(Duration::from_millis(20)),
+        }
+    };
+    let stdout = out_handle.join().unwrap_or_default();
+    let stderr = err_handle.join().unwrap_or_default();
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
     })
 }
 
-fn run_check(board_path: &Path, save: bool, all_tracks: bool) -> Result<Checked, PnrError> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(0);
+fn drc_cli_flags() -> (bool, bool) {
+    use std::sync::Mutex;
+    static FLAGS: Mutex<Option<(bool, bool)>> = Mutex::new(None);
+    if let Ok(guard) = FLAGS.lock()
+        && let Some(cached) = *guard
+    {
+        return cached;
+    }
+    let mut cmd = Command::new("kicad-cli");
+    cmd.args(["pcb", "drc", "--help"]);
+    let Ok(out) = run_with_timeout(&mut cmd, Duration::from_secs(15)) else {
+        return (false, false);
+    };
+    if !out.status.success() {
+        return (false, false);
+    }
+    let help = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let flags = (
+        help.contains("--refill-zones"),
+        help.contains("--save-board"),
+    );
+    // Only cache after a successful probe so a transient timeout cannot poison
+    // the process for all later calls.
+    if let Ok(mut guard) = FLAGS.lock() {
+        *guard = Some(flags);
+    }
+    flags
+}
+
+fn run_check_with_timeout(
+    board_path: &Path,
+    save: bool,
+    all_tracks: bool,
+    timeout: Duration,
+) -> Result<Checked, PnrError> {
     let (supports_refill, supports_save) = drc_cli_flags();
     if save && (!supports_refill || !supports_save) {
         let board =
@@ -284,33 +356,26 @@ fn run_check(board_path: &Path, save: bool, all_tracks: bool) -> Result<Checked,
             ));
         }
     }
-    let tmp = std::env::temp_dir().join(format!(
-        "pcbmaxxin-drc-{}-{}.json",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    // Never consume an old report after a failed invocation.
-    std::fs::File::create_new(&tmp).map_err(|e| PnrError::Drc(e.to_string()))?;
-    let status = Command::new("kicad-cli")
-        .args(["pcb", "drc", "--format", "json", "--severity-all"])
+    let scratch = tempfile::tempdir().map_err(|e| PnrError::Drc(e.to_string()))?;
+    let tmp = scratch.path().join("drc.json");
+    let mut cmd = Command::new("kicad-cli");
+    cmd.args(["pcb", "drc", "--format", "json", "--severity-all"])
         .args(supports_refill.then_some("--refill-zones"))
         .args(all_tracks.then_some("--all-track-errors"))
         .args((save && supports_refill && supports_save).then_some("--save-board"))
         .arg("-o")
         .arg(&tmp)
-        .arg(board_path)
-        .output();
-    let text = std::fs::read_to_string(&tmp);
-    let _ = std::fs::remove_file(&tmp);
-    let status = status.map_err(|e| PnrError::Drc(format!("failed to invoke kicad-cli: {e}")))?;
-    if !status.status.success() {
-        let stderr = String::from_utf8_lossy(&status.stderr);
+        .arg(board_path);
+    let output = run_with_timeout(&mut cmd, timeout)?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(PnrError::Drc(format!(
             "kicad-cli failed ({}): {stderr}",
-            status.status
+            output.status
         )));
     }
-    let text = text.map_err(|e| PnrError::Drc(format!("failed to read DRC json: {e}")))?;
+    let text = std::fs::read_to_string(&tmp)
+        .map_err(|e| PnrError::Drc(format!("failed to read DRC json: {e}")))?;
 
     parse_report(&text)
 }

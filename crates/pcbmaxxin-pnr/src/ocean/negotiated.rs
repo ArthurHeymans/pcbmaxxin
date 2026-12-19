@@ -1582,9 +1582,15 @@ struct Seed {
 
 impl<'a> Solver<'a> {
     fn new(board: &'a Board, rules: &'a Rules) -> Option<Self> {
-        let grid = Grid::routing(board, rules)?;
+        Self::new_until(board, rules, None)
+    }
+
+    fn new_until(board: &'a Board, rules: &'a Rules, deadline: Option<Instant>) -> Option<Self> {
+        let grid = Grid::routing_until(board, rules, deadline)?;
+        let mut search = Search::new(&grid);
+        search.deadline = deadline;
         Some(Self {
-            search: Search::new(&grid),
+            search,
             stamp: vec![false; grid.cells.len()],
             grid,
             board,
