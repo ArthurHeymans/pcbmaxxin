@@ -27,7 +27,7 @@ fn promising(cost: &[u32], id: usize, nx: usize, base: u32) -> u8 {
     for (i, (dx, dy, step)) in DIRS.into_iter().enumerate() {
         let col = (dx + 1) as usize;
         let row = (dy + 1) as usize;
-        mask |= u8::from(rows[row * nx + col] > base + step) << i;
+        mask |= u8::from(rows[row * nx + col] > base.saturating_add(step)) << i;
     }
     mask
 }
@@ -99,16 +99,20 @@ impl Mode<'_> {
             Self::Legal | Self::Follow { .. } => (cell.demand == 0).then_some(0),
             Self::Restricted(mask) => (cell.demand == 0 && !mask.cells[id]).then_some(0),
             Self::Guided(_) => Some(6 * u32::from(cell.demand.min(4))),
-            Self::Negotiate(price) | Self::Rescue(price) => {
-                Some(cell.history as u32 + price * (cell.demand as u32).min(4))
-            }
+            Self::Negotiate(price) | Self::Rescue(price) => Some(
+                price
+                    .saturating_mul((cell.demand as u32).min(4))
+                    .saturating_add(cell.history as u32),
+            ),
             Self::Probe { costs, policy } => {
                 if !costs.cells[id] {
                     Some(0)
                 } else {
                     match policy {
                         ProbePolicy::Avoid => None,
-                        ProbePolicy::CrossAt(price) => Some(cell.history as u32 + price.get()),
+                        ProbePolicy::CrossAt(price) => {
+                            Some((cell.history as u32).saturating_add(price.get()))
+                        }
                     }
                 }
             }
@@ -140,6 +144,16 @@ struct Frontier {
     overflow: BinaryHeap<Reverse<(u32, u32, u32)>>,
 }
 
+#[inline]
+fn pack_frontier_key(g: u32, id: u32) -> u64 {
+    (u64::from(g) << 32) | u64::from(id)
+}
+
+#[inline]
+fn unpack_frontier_key(key: u64) -> (u32, u32) {
+    ((key >> 32) as u32, key as u32)
+}
+
 impl Frontier {
     fn clear(&mut self) {
         self.overflow.clear();
@@ -162,7 +176,7 @@ impl Frontier {
         }
         // One unsigned comparison gives the original (g, id) order.
         // Grid::new bounds ids well below u32::MAX.
-        bin.push(Reverse((u64::from(g) << 32) | id as u64));
+        bin.push(Reverse(pack_frontier_key(g, id as u32)));
     }
 
     fn pop(&mut self) -> Option<(u32, u32, usize)> {
@@ -172,7 +186,7 @@ impl Frontier {
         };
         let bin = &mut self.bins[f as usize];
         let Reverse(key) = bin.pop().expect("only nonempty bins have a score");
-        let (g, id) = ((key >> 32) as u32, key as u32);
+        let (g, id) = unpack_frontier_key(key);
         if bin.is_empty() {
             self.scores.pop();
         }
@@ -344,7 +358,7 @@ impl Search {
             }
             self.cost[to] = cost;
             self.parent[to] = from as u32;
-            self.heap.push(cost + heuristic, cost, to);
+            self.heap.push(cost.saturating_add(heuristic), cost, to);
         }
     }
     pub fn route(
@@ -428,7 +442,11 @@ impl Search {
         let estimate = |x: usize, y: usize| {
             target.map_or(0, |(tx, ty)| {
                 let (dx, dy) = (tx.abs_diff(x) as u32, ty.abs_diff(y) as u32);
-                (10 * dx.max(dy) + 4 * dx.min(dy)) * weight / 10
+                10u32
+                    .saturating_mul(dx.max(dy))
+                    .saturating_add(4u32.saturating_mul(dx.min(dy)))
+                    .saturating_mul(weight)
+                    / 10
             })
         };
         let mut seeded = false;
@@ -499,14 +517,14 @@ impl Search {
                 Some(0)
             } else if self.own_holes[xy] == 0 {
                 mode.price(grid.holes + xy, grid.cells[grid.holes + xy], net)
-                    .map(|p| p * via_penalty)
+                    .map(|p| p.saturating_mul(via_penalty))
             } else {
                 None
             };
             if let Some(price) = via_price {
                 match goal {
                     Goal::Plane => {
-                        let score = g + price + if reuse { 0 } else { 30 };
+                        let score = g.saturating_add(price).saturating_add(if reuse { 0 } else { 30 });
                         if score < best {
                             let inside = match self.plane_at[xy] {
                                 Some((owner, value)) if owner == net => value,
@@ -535,11 +553,11 @@ impl Search {
                                 continue;
                             }
                             let v = other * area + xy;
-                            let cost = g + price + via_cost;
+                            let cost = g.saturating_add(price).saturating_add(via_cost);
                             if cost < self.cost[v]
                                 && let Some(extra) = mode.price(v, grid.cells[v], net)
                             {
-                                self.step(id, v, cost + extra, estimate(x, y));
+                                self.step(id, v, cost.saturating_add(extra), estimate(x, y));
                             }
                         }
                     }
@@ -548,7 +566,7 @@ impl Search {
             if blocked(layer) {
                 continue;
             }
-            let layer_cost = g + grid.plane_cost[layer];
+            let layer_cost = g.saturating_add(grid.plane_cost[layer]);
             let mut candidates = if x > 0 && x + 1 < nx && y > 0 && y + 1 < grid.ny {
                 promising(&self.cost, id, nx, layer_cost)
             } else {
@@ -578,7 +596,7 @@ impl Search {
                 } else {
                     0
                 };
-                let cost = layer_cost + step + bend;
+                let cost = layer_cost.saturating_add(step).saturating_add(bend);
                 if cost >= self.cost[next] || grid.solid[pos] {
                     continue;
                 }
@@ -609,7 +627,9 @@ impl Search {
                 self.step(
                     id,
                     next,
-                    cost + price + step_penalty + separation,
+                    cost.saturating_add(price)
+                        .saturating_add(step_penalty)
+                        .saturating_add(separation),
                     estimate(u, v),
                 );
             }
@@ -655,5 +675,184 @@ impl Search {
         }
         path.nodes.reverse();
         Ok(path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frontier_matches_binary_heap_across_overflow_threshold() {
+        let mut frontier = Frontier::default();
+        let mut oracle = BinaryHeap::<Reverse<(u32, u32, usize)>>::new();
+        let inputs = [
+            (32_768, 10, 1),
+            (32_767, 10, 2),
+            (32_767, 5, 9),
+            (32_767, 5, 3),
+            (40_000, 0, 0),
+            (32_768, 0, 5),
+            (100, 50, 7),
+            (100, 50, 2),
+            (0, 0, 4),
+            (u32::MAX, u32::MAX, 11),
+        ];
+        for (f, g, id) in inputs {
+            frontier.push(f, g, id);
+            oracle.push(Reverse((f, g, id)));
+        }
+        // Interleave pops with decreasing scores and repeated overflow items.
+        for _ in 0..4 {
+            assert_eq!(frontier.pop(), oracle.pop().map(|Reverse(x)| x));
+        }
+        for (f, g, id) in [(12, 1, 8), (32_767, 1, 1), (32_768, 1, 2), (5, 2, 0)] {
+            frontier.push(f, g, id);
+            oracle.push(Reverse((f, g, id)));
+        }
+        while let Some(Reverse(expected)) = oracle.pop() {
+            assert_eq!(frontier.pop(), Some(expected));
+        }
+        assert_eq!(frontier.pop(), None);
+
+        frontier.push(32_767, 1, 1);
+        frontier.push(32_768, 1, 2);
+        frontier.clear();
+        assert_eq!(frontier.pop(), None);
+    }
+
+    #[test]
+    fn reserve_and_release_restore_overlapping_halos_and_centers() {
+        use pcbmaxxin_core::Knobs;
+        let file = std::path::Path::new("tests/fixtures/rectangle.kicad_pcb");
+        let board = Board::load(file).unwrap();
+        let rules = Rules::for_project(&board, &Knobs::default(), file, 0.08, false).unwrap();
+        let grid = Grid::routing(&board, &rules).unwrap();
+        let mut search = Search::new(&grid);
+        let (ox, oy) = grid.xy(0);
+        let c0 = grid.at((ox + 1.6, oy + 1.6));
+        let c1 = c0 + 1;
+        let p0 = Path {
+            drills: vec![grid.holes + c0],
+            ..Default::default()
+        };
+        let p1 = Path {
+            drills: vec![grid.holes + c1],
+            ..Default::default()
+        };
+        search.reserve(&grid, &p0, true);
+        search.reserve(&grid, &p1, true);
+        assert!(search.own_centers[c0]);
+        assert!(search.own_centers[c1]);
+        assert!(search.own_holes[c0] >= 2);
+        assert!(search.own_holes[c1] >= 2);
+        search.reserve(&grid, &p1, false);
+        assert!(search.own_centers[c0]);
+        assert!(!search.own_centers[c1]);
+        assert_eq!(search.own_holes[c0], 1);
+        search.reserve(&grid, &p0, false);
+        assert!(search.own_centers.iter().all(|&c| !c));
+        assert!(search.own_holes.iter().all(|&h| h == 0));
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn frontier_key_roundtrip_and_order() {
+        let g1: u32 = kani::any();
+        let g2: u32 = kani::any();
+        let id1: u32 = kani::any();
+        let id2: u32 = kani::any();
+        let k1 = pack_frontier_key(g1, id1);
+        let k2 = pack_frontier_key(g2, id2);
+        assert_eq!(unpack_frontier_key(k1), (g1, id1));
+        assert_eq!(unpack_frontier_key(k2), (g2, id2));
+        assert_eq!(k1.cmp(&k2), (g1, id1).cmp(&(g2, id2)));
+    }
+
+    #[kani::proof]
+    fn promising_never_prunes_improving_step_or_panics() {
+        const NX: usize = 5;
+        let mut cost = [0u32; 13];
+        for c in &mut cost {
+            *c = kani::any();
+        }
+        let base: u32 = kani::any();
+        let penalty: u32 = kani::any();
+        let id = 6; // interior cell for NX = 5: id - nx - 1 == 0, id + nx + 1 == 12
+        let mask = promising(&cost, id, NX, base);
+        for (i, (dx, dy, step)) in DIRS.into_iter().enumerate() {
+            let next = (id as isize + dy * NX as isize + dx) as usize;
+            let kept = (mask & (1 << i)) != 0;
+            if !kept {
+                let candidate = base.saturating_add(step).saturating_add(penalty);
+                assert!(candidate >= cost[next]);
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn mode_price_enforces_owner_and_hard_exclusions() {
+        let owner: u32 = kani::any();
+        let demand: u16 = kani::any();
+        let history: u16 = kani::any();
+        let cell = Cell { owner, demand, history };
+        let net: u32 = kani::any();
+        let price: u32 = kani::any();
+        let blocked_cell: bool = kani::any();
+        let blocked_step: bool = kani::any();
+        kani::assume(net != 0 && net != super::super::grid::WALL);
+
+        let foreign = owner != 0 && owner != net;
+        if foreign {
+            assert_eq!(Mode::Legal.price(0, cell, net), None);
+            assert_eq!(Mode::Negotiate(price).price(0, cell, net), None);
+            assert_eq!(Mode::Rescue(price).price(0, cell, net), None);
+            assert_eq!(Mode::Follow { field: &[], weight: 0 }.price(0, cell, net), None);
+        }
+        if demand > 0 {
+            assert_eq!(Mode::Legal.price(0, cell, net), None);
+            assert_eq!(Mode::Follow { field: &[], weight: 0 }.price(0, cell, net), None);
+        }
+        if let Some(total) = Mode::Negotiate(price).price(0, cell, net) {
+            assert!(!foreign);
+            assert!(total >= u32::from(history));
+        }
+
+        let mask = ProbeCosts {
+            cells: vec![blocked_cell],
+            steps: vec![[blocked_step; 4]],
+        };
+        let step = Step {
+            from: 0,
+            direction: super::super::grid::Direction::East,
+        };
+        if blocked_cell || demand > 0 || foreign {
+            assert_eq!(Mode::Restricted(&mask).price(0, cell, net), None);
+        }
+        if blocked_step {
+            assert_eq!(Mode::Restricted(&mask).step_price(step), None);
+            assert_eq!(
+                Mode::Probe {
+                    costs: &mask,
+                    policy: ProbePolicy::Avoid,
+                }
+                .step_price(step),
+                None
+            );
+        }
+        if blocked_cell {
+            assert_eq!(
+                Mode::Probe {
+                    costs: &mask,
+                    policy: ProbePolicy::Avoid,
+                }
+                .price(0, cell, net),
+                None
+            );
+        }
     }
 }
