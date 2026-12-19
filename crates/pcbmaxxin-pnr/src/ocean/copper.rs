@@ -1,5 +1,8 @@
 //! Connectivity of explicit copper. Plane connectivity is verified separately by
 //! KiCad after refill. Never use an intended zone outline as a conductive bridge.
+mod components;
+use components::Components;
+
 use super::{OctiChain, Pin2Pin, seg_box_dist, seg_seg_dist};
 use pcbmaxxin_core::{Board, Side, TrackSegment, Via};
 use rstar::{AABB, RTree, RTreeObject};
@@ -265,27 +268,6 @@ impl Obstacles {
                 .all(|Entry(_, other)| {
                     body.layers & other.layers == 0 || body.gap(*other) + 1e-7 >= gap
                 })
-    }
-}
-
-#[derive(Default)]
-struct Components(Vec<usize>);
-impl Components {
-    fn add(&mut self) -> usize {
-        let i = self.0.len();
-        self.0.push(i);
-        i
-    }
-    fn root(&mut self, mut i: usize) -> usize {
-        while self.0[i] != i {
-            self.0[i] = self.0[self.0[i]];
-            i = self.0[i];
-        }
-        i
-    }
-    fn join(&mut self, a: usize, b: usize) {
-        let (a, b) = (self.root(a), self.root(b));
-        self.0[a] = b;
     }
 }
 

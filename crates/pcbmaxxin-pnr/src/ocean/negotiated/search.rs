@@ -163,6 +163,7 @@ impl Frontier {
     }
 
     fn push(&mut self, f: u32, g: u32, id: usize) {
+        debug_assert!(u32::try_from(id).is_ok());
         if f >= 32_768 {
             self.overflow.push(Reverse((f, g, id as u32)));
             return;
@@ -471,11 +472,11 @@ impl Search {
             return Err(RouteFailure::NoStartCell);
         }
         let mut end = None;
-        let mut best = u32::MAX;
+        let mut best: Option<u32> = None;
         let mut expanded = 0;
         let mut timed_out = false;
         while let Some((f, g, id)) = self.heap.pop() {
-            if f >= best {
+            if best.is_some_and(|b| f >= b) {
                 break;
             }
             if self.cost[id] != g {
@@ -525,7 +526,7 @@ impl Search {
                 match goal {
                     Goal::Plane => {
                         let score = g.saturating_add(price).saturating_add(if reuse { 0 } else { 30 });
-                        if score < best {
+                        if best.is_none_or(|b| score < b) {
                             let inside = match self.plane_at[xy] {
                                 Some((owner, value)) if owner == net => value,
                                 _ => {
@@ -536,7 +537,7 @@ impl Search {
                             };
                             if inside {
                                 end = Some((id, !reuse));
-                                best = score;
+                                best = Some(score);
                             }
                         }
                     }
@@ -544,7 +545,7 @@ impl Search {
                         let via_cost = if reuse {
                             1
                         } else if matches!(mode, Mode::Follow { .. }) {
-                            2 * rules.via_steps
+                            rules.via_steps.saturating_mul(2)
                         } else {
                             rules.via_steps
                         };
@@ -687,22 +688,20 @@ mod tests {
         let mut frontier = Frontier::default();
         let mut oracle = BinaryHeap::<Reverse<(u32, u32, usize)>>::new();
         let inputs = [
+            (32_768, 10, 9),
             (32_768, 10, 1),
             (32_767, 10, 2),
             (32_767, 5, 9),
             (32_767, 5, 3),
             (40_000, 0, 0),
             (32_768, 0, 5),
-            (100, 50, 7),
-            (100, 50, 2),
-            (0, 0, 4),
             (u32::MAX, u32::MAX, 11),
         ];
         for (f, g, id) in inputs {
             frontier.push(f, g, id);
             oracle.push(Reverse((f, g, id)));
         }
-        // Interleave pops with decreasing scores and repeated overflow items.
+        // Drain past 32_767 into overflow, then push a lower-score entry back.
         for _ in 0..4 {
             assert_eq!(frontier.pop(), oracle.pop().map(|Reverse(x)| x));
         }
@@ -718,6 +717,12 @@ mod tests {
         frontier.push(32_767, 1, 1);
         frontier.push(32_768, 1, 2);
         frontier.clear();
+        assert_eq!(frontier.pop(), None);
+        // Verify reuse after clear() on both binned and overflow entries.
+        frontier.push(32_768, 2, 7);
+        frontier.push(32_767, 3, 4);
+        assert_eq!(frontier.pop(), Some((32_767, 3, 4)));
+        assert_eq!(frontier.pop(), Some((32_768, 2, 7)));
         assert_eq!(frontier.pop(), None);
     }
 
@@ -744,12 +749,13 @@ mod tests {
         search.reserve(&grid, &p1, true);
         assert!(search.own_centers[c0]);
         assert!(search.own_centers[c1]);
-        assert!(search.own_holes[c0] >= 2);
-        assert!(search.own_holes[c1] >= 2);
+        assert_eq!(search.own_holes[c0], 2);
+        assert_eq!(search.own_holes[c1], 2);
         search.reserve(&grid, &p1, false);
         assert!(search.own_centers[c0]);
         assert!(!search.own_centers[c1]);
         assert_eq!(search.own_holes[c0], 1);
+        assert_eq!(search.own_holes[c1], 1);
         search.reserve(&grid, &p0, false);
         assert!(search.own_centers.iter().all(|&c| !c));
         assert!(search.own_holes.iter().all(|&h| h == 0));
@@ -807,21 +813,6 @@ mod proofs {
         kani::assume(net != 0 && net != super::super::grid::WALL);
 
         let foreign = owner != 0 && owner != net;
-        if foreign {
-            assert_eq!(Mode::Legal.price(0, cell, net), None);
-            assert_eq!(Mode::Negotiate(price).price(0, cell, net), None);
-            assert_eq!(Mode::Rescue(price).price(0, cell, net), None);
-            assert_eq!(Mode::Follow { field: &[], weight: 0 }.price(0, cell, net), None);
-        }
-        if demand > 0 {
-            assert_eq!(Mode::Legal.price(0, cell, net), None);
-            assert_eq!(Mode::Follow { field: &[], weight: 0 }.price(0, cell, net), None);
-        }
-        if let Some(total) = Mode::Negotiate(price).price(0, cell, net) {
-            assert!(!foreign);
-            assert!(total >= u32::from(history));
-        }
-
         let mask = ProbeCosts {
             cells: vec![blocked_cell],
             steps: vec![[blocked_step; 4]],
@@ -830,29 +821,55 @@ mod proofs {
             from: 0,
             direction: super::super::grid::Direction::East,
         };
+        let cross_price = NonZeroU32::new(price).unwrap_or(NonZeroU32::MIN);
+        let avoid = Mode::Probe {
+            costs: &mask,
+            policy: ProbePolicy::Avoid,
+        };
+        let cross = Mode::Probe {
+            costs: &mask,
+            policy: ProbePolicy::CrossAt(cross_price),
+        };
+        if foreign {
+            assert_eq!(Mode::Legal.price(0, cell, net), None);
+            assert_eq!(Mode::Negotiate(price).price(0, cell, net), None);
+            assert_eq!(Mode::Rescue(price).price(0, cell, net), None);
+            assert_eq!(Mode::Follow { field: &[], weight: 0 }.price(0, cell, net), None);
+            assert_eq!(avoid.price(0, cell, net), None);
+            assert_eq!(cross.price(0, cell, net), None);
+        }
+        if demand > 0 {
+            assert_eq!(Mode::Legal.price(0, cell, net), None);
+            assert_eq!(Mode::Follow { field: &[], weight: 0 }.price(0, cell, net), None);
+        }
+        for mode in [Mode::Negotiate(price), Mode::Rescue(price)] {
+            if let Some(total) = mode.price(0, cell, net) {
+                assert!(!foreign);
+                assert!(total >= u32::from(history));
+                if demand > 0 {
+                    assert!(total >= price);
+                }
+            }
+        }
         if blocked_cell || demand > 0 || foreign {
             assert_eq!(Mode::Restricted(&mask).price(0, cell, net), None);
         }
         if blocked_step {
             assert_eq!(Mode::Restricted(&mask).step_price(step), None);
-            assert_eq!(
-                Mode::Probe {
-                    costs: &mask,
-                    policy: ProbePolicy::Avoid,
-                }
-                .step_price(step),
-                None
-            );
+            assert_eq!(avoid.step_price(step), None);
+            assert_eq!(cross.step_price(step), Some(cross_price.get()));
+        } else {
+            assert_eq!(cross.step_price(step), Some(0));
         }
         if blocked_cell {
-            assert_eq!(
-                Mode::Probe {
-                    costs: &mask,
-                    policy: ProbePolicy::Avoid,
-                }
-                .price(0, cell, net),
-                None
-            );
+            assert_eq!(avoid.price(0, cell, net), None);
+            if let Some(total) = cross.price(0, cell, net) {
+                assert!(!foreign);
+                assert!(total >= u32::from(history));
+                assert!(total >= cross_price.get());
+            }
+        } else if !foreign {
+            assert_eq!(cross.price(0, cell, net), Some(0));
         }
     }
 }

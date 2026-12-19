@@ -1721,18 +1721,16 @@ mod tests {
                 assert!(of[i] < views.len());
                 assert_eq!(views[of[i]].max(p), views[of[i]]);
             }
-            // Compute actual waste of the returned contiguous grouping.
-            let mut got_waste = 0.;
-            let mut start = 0;
-            while start < n {
-                let g = of[start];
-                let mut end = start;
-                while end < n && of[end] == g {
-                    end += 1;
-                }
-                got_waste += waste_of(&profiles[start..end]);
-                start = end;
-            }
+            assert!(of.windows(2).all(|w| w[0] <= w[1]));
+            // Compute actual waste against the returned views, not recomputed slice tops.
+            let got_waste: f64 = profiles
+                .iter()
+                .enumerate()
+                .map(|(i, &(p, nets))| {
+                    let top = views[of[i]];
+                    nets as f64 * (top.width - p.width + top.gap - p.gap + top.diameter - p.diameter)
+                })
+                .sum();
             // Enumerate all contiguous partitions into at most `budget` groups.
             let mut best_waste = f64::INFINITY;
             for mask in 0u32..(1 << (n - 1)) {
@@ -1799,10 +1797,13 @@ mod proofs {
             assert!(once == init || once == WALL);
         }
 
-        // WALL is absorbing.
+        // WALL is absorbing on both the slot and incoming-net arguments.
         let mut wall = WALL;
         block_owner(&mut wall, a);
         assert_eq!(wall, WALL);
+        let mut by_wall = init;
+        block_owner(&mut by_wall, WALL);
+        assert_eq!(by_wall, WALL);
 
         // Blocking with 0 (unowned/shared drill conflict) always produces WALL.
         let mut zero = init;
@@ -1836,7 +1837,7 @@ mod proofs {
     #[kani::proof]
     fn step_from_indices_symmetric_and_rejects_bad_pairs() {
         const NX: usize = 5;
-        const NY: usize = 5;
+        const NY: usize = 4;
         const LAYERS: usize = 3;
         const AREA: usize = NX * NY;
         const HOLES: usize = AREA * LAYERS;
@@ -1858,6 +1859,13 @@ mod proofs {
             assert!(step.from < HOLES);
             assert_eq!(step.from / AREA, la);
             assert!(step.from == a || step.from == b);
+            let other = if step.from == a { b } else { a };
+            let (sdx, sdy) = step.direction.grid_delta();
+            let fxy = step.from % AREA;
+            let tx = (fxy % NX) as isize + sdx;
+            let ty = (fxy / NX) as isize + sdy;
+            assert!(tx >= 0 && tx < NX as isize && ty >= 0 && ty < NY as isize);
+            assert_eq!(la * AREA + ty as usize * NX + tx as usize, other);
         }
     }
 
@@ -1875,16 +1883,16 @@ mod proofs {
         kani::assume(x < NX && y < NY);
         let dx: isize = kani::any();
         let dy: isize = kani::any();
-        kani::assume((-16..=16).contains(&dx) && (-16..=16).contains(&dy));
 
         let center = y * NX + x;
         let id = layer * AREA + center;
         let res = offset_xy_index(x as isize, y as isize, NX, NY, dx, dy);
-        let sx = x as isize + dx;
-        let sy = y as isize + dy;
-        let inside = sx >= 0 && sx < NX as isize && sy >= 0 && sy < NY as isize;
+        let sx = x as i128 + dx as i128;
+        let sy = y as i128 + dy as i128;
+        let inside = sx >= 0 && sx < NX as i128 && sy >= 0 && sy < NY as i128;
         assert_eq!(res.is_some(), inside);
         if let Some(at) = res {
+            assert_eq!(at, sy as usize * NX + sx as usize);
             assert!(at < AREA);
             // Drill resource bank.
             assert!(HOLES + at >= HOLES && HOLES + at < HOLES + AREA);

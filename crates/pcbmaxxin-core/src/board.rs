@@ -1927,18 +1927,17 @@ fn extract_zone_layers_from_cst(
                                     if id > 0 && net_id == 0 {
                                         net_id = id;
                                     }
-                                } else if tok
-                                    .strip_prefix('-')
-                                    .unwrap_or(tok)
-                                    .bytes()
-                                    .all(|b| b.is_ascii_digit())
-                                    && !tok.is_empty()
-                                {
-                                    return Err(CoreError::Board(format!(
-                                        "invalid KiCad zone net code: {tok}"
-                                    )));
-                                } else if let Some(&id) = net_id_by_name.get(tok) {
-                                    net_id = id;
+                                } else {
+                                    let digits = tok.strip_prefix('-').unwrap_or(tok);
+                                    if !digits.is_empty()
+                                        && digits.bytes().all(|b| b.is_ascii_digit())
+                                    {
+                                        return Err(CoreError::Board(format!(
+                                            "invalid KiCad zone net code: {tok}"
+                                        )));
+                                    } else if let Some(&id) = net_id_by_name.get(tok) {
+                                        net_id = id;
+                                    }
                                 }
                             }
                             _ => {}
