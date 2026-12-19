@@ -1366,12 +1366,13 @@ mod tests {
         // Reversed, overlapping, nested, touching, out-of-band, and wrong-layer mates.
         let m1 = seg(3.0, 0.35, 1.0, 0.35);
         let m2 = seg(2.0, 0.35, 5.0, 0.35);
+        let m_nested = seg(2.5, 0.35, 4.0, 0.35);
         let m3 = seg(5.0, 0.35, 6.0, 0.35);
         let m4 = seg(8.0, 0.35, 12.0, 0.35);
         let m_far = seg(0.0, 2.0, 10.0, 2.0);
         let mut m_layer = seg(0.0, 0.35, 10.0, 0.35);
         m_layer.layer = "B.Cu".into();
-        let mates = [&m1, &m2, &m3, &m4, &m_far, &m_layer];
+        let mates = [&m1, &m2, &m_nested, &m3, &m4, &m_far, &m_layer];
         let got = parallel_length(&wire, &mates, (0.0, 0.30));
         // Union of [1, 3], [2, 5], [5, 6], [8, 10] has exact length 7.0.
         assert!((got - 7.0).abs() < 1e-9, "got {got}");

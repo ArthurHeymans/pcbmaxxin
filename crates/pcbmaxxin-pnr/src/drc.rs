@@ -587,20 +587,22 @@ fn validate_translation_consumes_each_baseline_anchor_at_most_once() {
     let before = parse_report(
         r#"{"violations":[
             {"type":"text_height","severity":"warning","items":[{"description":"Reference field of R2","pos":{"x":10.0,"y":20.0}}]},
+            {"type":"text_height","severity":"warning","items":[{"description":"Reference field of R20","pos":{"x":10.0,"y":20.0}}]},
+            {"type":"silk_overlap","severity":"warning","items":[{"description":"Reference field of R2","pos":{"x":10.0,"y":20.0}}]},
             {"type":"lib_footprint_issues","severity":"warning","items":[
-                {"description":"Footprint R2","pos":{"x":9.5,"y":20.0}},
-                {"description":"Footprint U1","pos":{"x":10.0,"y":20.0}}
+                {"description":"Footprint R2","pos":{"x":8.5,"y":20.0}},
+                {"description":"Footprint R2","pos":{"x":9.5,"y":20.0}}
             ]}
         ],"unconnected_items":[]}"#,
     )
     .unwrap();
-    // Moving R2 by (+1, -0.5) shifts both whitelisted kinds and re-sorts multi-item keys
-    // ("10.5" < "9.5" lexicographically, crossing "10.0").
+    // Moving R2 by (+1, -0.5) shifts both whitelisted kinds and flips the
+    // lexicographic order of identical-prefix items ("10.5" < "9.5").
     let moved_once = parse_report(
         r#"{"violations":[
             {"type":"text_height","severity":"warning","items":[{"description":"Reference field of R2","pos":{"x":11.0,"y":19.5}}]},
             {"type":"lib_footprint_issues","severity":"warning","items":[
-                {"description":"Footprint U1","pos":{"x":10.0,"y":20.0}},
+                {"description":"Footprint R2","pos":{"x":9.5,"y":19.5}},
                 {"description":"Footprint R2","pos":{"x":10.5,"y":19.5}}
             ]}
         ],"unconnected_items":[]}"#,
@@ -608,7 +610,8 @@ fn validate_translation_consumes_each_baseline_anchor_at_most_once() {
     .unwrap();
     assert!(moved_once.validate_translation(&before, "R2", 1.0, -0.5).is_ok());
 
-    // Prefix boundary: moving R2 must not translate R20 or non-whitelisted silk_overlap.
+    // Prefix boundary: moving R2 must not translate R20 or non-whitelisted silk_overlap,
+    // even when matching baseline findings exist at the unshifted position.
     let wrong_ref = parse_report(
         r#"{"violations":[
             {"type":"text_height","severity":"warning","items":[{"description":"Reference field of R20","pos":{"x":11.0,"y":19.5}}]}

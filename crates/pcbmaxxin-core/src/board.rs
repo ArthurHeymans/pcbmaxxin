@@ -1724,15 +1724,18 @@ pub struct Pour {
 
 fn clip_span(left: f64, right: f64, x0: f64, pitch: f64, width: usize) -> (usize, usize) {
     let column = |x: f64| {
-        if !x.is_finite() {
+        if x.is_nan() {
             return None;
         }
         let c = (x - x0) / pitch;
-        if !c.is_finite() || c <= 0. {
+        if c.is_nan() {
+            return None;
+        }
+        if c <= 0. {
             return Some(0);
         }
         let ceil = c.ceil();
-        if !ceil.is_finite() || ceil >= width as f64 {
+        if ceil >= width as f64 {
             return Some(width);
         }
         Some(ceil as usize)
@@ -1744,13 +1747,16 @@ fn clip_span(left: f64, right: f64, x0: f64, pitch: f64, width: usize) -> (usize
 }
 
 fn clip_rows(b: f64, v: f64, y0: f64, pitch: f64, height: usize) -> (usize, usize) {
-    if !b.is_finite() || !v.is_finite() {
+    if b.is_nan() || v.is_nan() {
         return (0, 0);
     }
     let lo_f = ((b.min(v) - y0) / pitch).floor();
     let hi_f = ((b.max(v) - y0) / pitch).ceil();
+    if lo_f.is_nan() || hi_f.is_nan() {
+        return (0, 0);
+    }
     let to_idx = |f: f64| {
-        if !f.is_finite() || f <= 0. {
+        if f <= 0. {
             0
         } else if f >= height as f64 {
             height
@@ -2452,10 +2458,13 @@ mod tests {
                 vec![(3.0, 3.0), (7.0, 3.0), (7.0, 7.0), (3.0, 7.0)],
             ],
         };
-        // Width 10, height 4, trailing 3 pixels must stay untouched.
-        let mut pixels = vec![false; 43];
+        // Width 10, height 10, trailing 3 pixels must stay untouched.
+        let mut pixels = vec![false; 103];
         pour.rasterize((0.0, 0.0), 1.0, 10, &mut pixels);
-        for y in 1..3 {
+        for y in 1..10 {
+            if y == 3 || y == 7 {
+                continue;
+            }
             for x in 1..10 {
                 if x == 3 || x == 7 {
                     continue;
@@ -2464,11 +2473,27 @@ mod tests {
                 assert_eq!(pixels[y * 10 + x], inside, "({x}, {y})");
             }
         }
-        assert_eq!(&pixels[40..], &[false, false, false]);
-        // Non-finite inputs must not panic.
+        // Cutout interior must stay false.
+        assert!(!pixels[5 * 10 + 5]);
+        assert_eq!(&pixels[100..], &[false, false, false]);
+        // Invalid calls must not panic or modify pixels.
+        let snapshot = pixels.clone();
         pour.rasterize((f64::NAN, 0.0), 1.0, 10, &mut pixels);
         pour.rasterize((0.0, 0.0), f64::INFINITY, 10, &mut pixels);
-        pour.rasterize((0.0, 0.0), 0.0, 10, &mut pixels);
+        pour.rasterize((0.0, 0.0), -1.0, 10, &mut pixels);
+        pour.rasterize((0.0, 0.0), 1.0, 0, &mut pixels);
+        let bad_pour = Pour {
+            layer: "F.Cu".into(),
+            priority: 0,
+            contours: vec![vec![(f64::NAN, 0.0), (f64::INFINITY, 5.0), (5.0, f64::NEG_INFINITY)]],
+        };
+        bad_pour.rasterize((0.0, 0.0), 1.0, 10, &mut pixels);
+        assert_eq!(pixels, snapshot);
+        // Overflow to +inf must clamp to limit, never 0.
+        assert_eq!(clip_span(5.0, 1e308, 0.0, 1e-10, 10), (10, 10));
+        assert_eq!(clip_span(0.5, 1e308, 0.0, 1.0, 10), (1, 10));
+        assert_eq!(clip_rows(-5.0, 1e308, 0.0, 1e-10, 10), (0, 10));
+        assert_eq!(clip_rows(5e-10, 1e308, 0.0, 1e-10, 10), (5, 10));
     }
 }
 
@@ -2521,5 +2546,12 @@ mod proofs {
         assert!(lo <= hi && hi <= limit);
         let (rlo, rhi) = clip_rows(a, b, origin, pitch, limit);
         assert!(rlo <= rhi && rhi <= limit);
+        // Overflow to +inf must saturate to `limit`, never wrap/reset to 0.
+        if limit > 0 {
+            let (ilo, ihi) = clip_span(origin, f64::INFINITY, origin, pitch, limit);
+            assert_eq!((ilo, ihi), (0, limit));
+            let (ir0, ir1) = clip_rows(origin, f64::INFINITY, origin, pitch, limit);
+            assert_eq!((ir0, ir1), (0, limit));
+        }
     }
 }

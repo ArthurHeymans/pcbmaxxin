@@ -1327,8 +1327,8 @@ mod tests {
         assert_eq!(index.conflicts(), [other_a].into_iter().collect());
 
         // Explicitly clear every route and verify zero conflicts remain.
-        for i in 0..ids.len() {
-            index.replace(&circuit, i, ids[i], Copper::default(), gap);
+        for (i, &id) in ids.iter().enumerate() {
+            index.replace(&circuit, i, id, Copper::default(), gap);
             assert_eq!(index.conflicts(), oracle(index.routes()));
         }
         assert!(index.conflicts().is_empty());

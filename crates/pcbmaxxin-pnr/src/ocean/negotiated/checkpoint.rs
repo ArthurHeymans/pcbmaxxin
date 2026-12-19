@@ -174,7 +174,10 @@ fn fingerprint(
 
 impl Snapshot {
     fn validate(&self, board: &Board, key: &str) -> Result<()> {
-        if self.key != key || self.positions.len() != board.footprints.len() {
+        if self.key != key
+            || self.positions.len() != board.footprints.len()
+            || self.positions.iter().any(|&(x, y)| !x.is_finite() || !y.is_finite())
+        {
             return Err("board, rules, settings or binary changed".into());
         }
         let r = board.outline;
