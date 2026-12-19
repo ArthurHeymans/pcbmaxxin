@@ -545,24 +545,84 @@ fn drc_policy_distinguishes_multiplicity_severity_and_net_conflict() {
     assert!(escalated.improves(&base));
     assert!(escalated.validate_against(&base).is_err());
     assert!(!escalated.clean_route_from(&base));
+
+    // A new ordinary non-blocking warning passes both blockers checks but fails improves.
+    let new_warning = parse_report(
+        r#"{"violations":[
+            {"type":"silk_overlap","severity":"warning","items":[{"description":"Ref R9","pos":{"x":5.0,"y":6.0}}]}
+        ],"unconnected_items":[]}"#,
+    )
+    .unwrap();
+    assert!(new_warning.validate_against(&base).is_ok());
+    assert!(new_warning.clean_route_from(&base));
+    assert!(!new_warning.improves(&base));
+
+    // track_dangling and via_dangling are treated as blocking even at warning severity.
+    for kind in ["track_dangling", "via_dangling"] {
+        let dangling = parse_report(&format!(
+            r#"{{"violations":[
+                {{"type":"{kind}","severity":"warning","items":[{{"description":"Track [A] on F.Cu","pos":{{"x":2.0,"y":2.0}}}}]}}
+            ],"unconnected_items":[]}}"#
+        ))
+        .unwrap();
+        assert!(dangling.validate_against(&base).is_err(), "{kind}");
+        assert!(!dangling.clean_route_from(&base), "{kind}");
+    }
+
+    // Even a pre-existing warning-severity net_conflict stays vetoed by clean_route_from.
+    let base_with_conflict = parse_report(
+        r#"{"violations":[
+            {"type":"net_conflict","severity":"warning","items":[{"description":"Pad 1 [A]","pos":{"x":0.0,"y":0.0}}]}
+        ],"unconnected_items":[
+            {"type":"unconnected_items","items":[{"description":"Pad 1 [A]","pos":{"x":0.0,"y":0.0}},{"description":"Pad 2 [A]","pos":{"x":1.0,"y":0.0}}]}
+        ]}"#,
+    )
+    .unwrap();
+    assert!(net_conflict.validate_against(&base_with_conflict).is_ok());
+    assert!(!net_conflict.clean_route_from(&base_with_conflict));
 }
 
 #[test]
 fn validate_translation_consumes_each_baseline_anchor_at_most_once() {
     let before = parse_report(
         r#"{"violations":[
-            {"type":"text_height","severity":"warning","items":[{"description":"Reference field of R2","pos":{"x":10.0,"y":20.0}}]}
+            {"type":"text_height","severity":"warning","items":[{"description":"Reference field of R2","pos":{"x":10.0,"y":20.0}}]},
+            {"type":"lib_footprint_issues","severity":"warning","items":[
+                {"description":"Footprint R2","pos":{"x":9.5,"y":20.0}},
+                {"description":"Footprint U1","pos":{"x":10.0,"y":20.0}}
+            ]}
         ],"unconnected_items":[]}"#,
     )
     .unwrap();
-    // Moving R2 by (+1, -0.5) shifts the anchor cleanly and matches once.
+    // Moving R2 by (+1, -0.5) shifts both whitelisted kinds and re-sorts multi-item keys
+    // ("10.5" < "9.5" lexicographically, crossing "10.0").
     let moved_once = parse_report(
         r#"{"violations":[
-            {"type":"text_height","severity":"warning","items":[{"description":"Reference field of R2","pos":{"x":11.0,"y":19.5}}]}
+            {"type":"text_height","severity":"warning","items":[{"description":"Reference field of R2","pos":{"x":11.0,"y":19.5}}]},
+            {"type":"lib_footprint_issues","severity":"warning","items":[
+                {"description":"Footprint U1","pos":{"x":10.0,"y":20.0}},
+                {"description":"Footprint R2","pos":{"x":10.5,"y":19.5}}
+            ]}
         ],"unconnected_items":[]}"#,
     )
     .unwrap();
     assert!(moved_once.validate_translation(&before, "R2", 1.0, -0.5).is_ok());
+
+    // Prefix boundary: moving R2 must not translate R20 or non-whitelisted silk_overlap.
+    let wrong_ref = parse_report(
+        r#"{"violations":[
+            {"type":"text_height","severity":"warning","items":[{"description":"Reference field of R20","pos":{"x":11.0,"y":19.5}}]}
+        ],"unconnected_items":[]}"#,
+    )
+    .unwrap();
+    assert!(wrong_ref.validate_translation(&before, "R2", 1.0, -0.5).is_err());
+    let wrong_kind = parse_report(
+        r#"{"violations":[
+            {"type":"silk_overlap","severity":"warning","items":[{"description":"Reference field of R2","pos":{"x":11.0,"y":19.5}}]}
+        ],"unconnected_items":[]}"#,
+    )
+    .unwrap();
+    assert!(wrong_kind.validate_translation(&before, "R2", 1.0, -0.5).is_err());
 
     // Two distinct coordinates that round to the same baseline anchor must not both consume it.
     let collision = parse_report(

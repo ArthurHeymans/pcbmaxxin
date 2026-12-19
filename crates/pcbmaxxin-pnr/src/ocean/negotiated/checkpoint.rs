@@ -189,12 +189,16 @@ impl Snapshot {
         if self.tracks.iter().any(|s| {
             !valid(s.net_id, s.x0, s.y0)
                 || !valid(s.net_id, s.x1, s.y1)
+                || !s.width.is_finite()
                 || s.width <= 0.
                 || !board.copper_layers.iter().any(|l| l.name == s.layer)
-        }) || self
-            .vias
-            .iter()
-            .any(|v| !valid(v.net_id, v.x, v.y) || v.drill <= 0. || v.size <= v.drill)
+        }) || self.vias.iter().any(|v| {
+            !valid(v.net_id, v.x, v.y)
+                || !v.drill.is_finite()
+                || !v.size.is_finite()
+                || v.drill <= 0.
+                || v.size <= v.drill
+        })
             || self.summary.total_segments != self.tracks.len()
             || self
                 .summary

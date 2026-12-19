@@ -1346,3 +1346,41 @@ pub fn bypass_loops(board: &Board) -> Vec<BypassLoop> {
     });
     results
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parallel_length_matches_coverage_oracle_on_overlaps_and_splits() {
+        let seg = |x0, y0, x1, y1| TrackSegment {
+            x0,
+            y0,
+            x1,
+            y1,
+            width: 0.2,
+            layer: "F.Cu".into(),
+            net_id: 1,
+        };
+        let wire = seg(0.0, 0.0, 10.0, 0.0);
+        // Reversed, overlapping, nested, touching, out-of-band, and wrong-layer mates.
+        let m1 = seg(3.0, 0.35, 1.0, 0.35);
+        let m2 = seg(2.0, 0.35, 5.0, 0.35);
+        let m3 = seg(5.0, 0.35, 6.0, 0.35);
+        let m4 = seg(8.0, 0.35, 12.0, 0.35);
+        let m_far = seg(0.0, 2.0, 10.0, 2.0);
+        let mut m_layer = seg(0.0, 0.35, 10.0, 0.35);
+        m_layer.layer = "B.Cu".into();
+        let mates = [&m1, &m2, &m3, &m4, &m_far, &m_layer];
+        let got = parallel_length(&wire, &mates, (0.0, 0.30));
+        // Union of [1, 3], [2, 5], [5, 6], [8, 10] has exact length 7.0.
+        assert!((got - 7.0).abs() < 1e-9, "got {got}");
+        assert!((0.0..=10.0).contains(&got));
+        // Splitting the reference wire must preserve total length.
+        let left = seg(0.0, 0.0, 4.0, 0.0);
+        let right = seg(4.0, 0.0, 10.0, 0.0);
+        let split = parallel_length(&left, &mates, (0.0, 0.30))
+            + parallel_length(&right, &mates, (0.0, 0.30));
+        assert!((split - got).abs() < 1e-9, "split {split} vs {got}");
+    }
+}

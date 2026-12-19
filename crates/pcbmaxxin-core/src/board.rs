@@ -1722,35 +1722,84 @@ pub struct Pour {
     contours: Vec<Vec<(f64, f64)>>,
 }
 
+fn clip_span(left: f64, right: f64, x0: f64, pitch: f64, width: usize) -> (usize, usize) {
+    let column = |x: f64| {
+        if !x.is_finite() {
+            return None;
+        }
+        let c = (x - x0) / pitch;
+        if !c.is_finite() || c <= 0. {
+            return Some(0);
+        }
+        let ceil = c.ceil();
+        if !ceil.is_finite() || ceil >= width as f64 {
+            return Some(width);
+        }
+        Some(ceil as usize)
+    };
+    let (Some(a), Some(b)) = (column(left), column(right)) else {
+        return (0, 0);
+    };
+    if a <= b { (a, b) } else { (b, a) }
+}
+
+fn clip_rows(b: f64, v: f64, y0: f64, pitch: f64, height: usize) -> (usize, usize) {
+    if !b.is_finite() || !v.is_finite() {
+        return (0, 0);
+    }
+    let lo_f = ((b.min(v) - y0) / pitch).floor();
+    let hi_f = ((b.max(v) - y0) / pitch).ceil();
+    let to_idx = |f: f64| {
+        if !f.is_finite() || f <= 0. {
+            0
+        } else if f >= height as f64 {
+            height
+        } else {
+            f as usize
+        }
+    };
+    let lo = to_idx(lo_f).min(height);
+    let hi = to_idx(hi_f).saturating_add(1).min(height);
+    if lo <= hi { (lo, hi) } else { (hi, lo) }
+}
+
 impl Pour {
     /// Rasterize filled copper using the same even-odd rule as disk queries.
     /// Only edges crossing a scanline contribute, including those of cutouts.
     pub fn rasterize(&self, origin: (f64, f64), pitch: f64, width: usize, pixels: &mut [bool]) {
-        if width == 0 || !pitch.is_finite() || pitch <= 0. {
+        let (x0, y0) = origin;
+        if width == 0
+            || !pitch.is_finite()
+            || pitch <= 0.
+            || !x0.is_finite()
+            || !y0.is_finite()
+        {
             return;
         }
-        let (x0, y0) = origin;
         let height = pixels.len() / width;
         let mut rows = vec![Vec::new(); height];
         for ring in &self.contours {
             for (&(a, b), &(u, v)) in ring.iter().zip(ring.iter().cycle().skip(1)) {
-                let lo = (((b.min(v) - y0) / pitch).floor() as usize).min(height);
-                let hi = (((b.max(v) - y0) / pitch).ceil() as usize)
-                    .saturating_add(1)
-                    .min(height);
+                if !a.is_finite() || !u.is_finite() {
+                    continue;
+                }
+                let (lo, hi) = clip_rows(b, v, y0, pitch, height);
                 for (offset, row) in rows[lo..hi].iter_mut().enumerate() {
                     let y = y0 + (lo + offset) as f64 * pitch;
                     if (b > y) != (v > y) {
-                        row.push(a + (u - a) * (y - b) / (v - b));
+                        let cut = a + (u - a) * (y - b) / (v - b);
+                        if cut.is_finite() {
+                            row.push(cut);
+                        }
                     }
                 }
             }
         }
-        let column = |x: f64| (((x - x0) / pitch).ceil() as usize).min(width);
         for (row, mut cuts) in pixels.chunks_exact_mut(width).zip(rows) {
             cuts.sort_by(f64::total_cmp);
             for &[left, right] in cuts.as_chunks::<2>().0 {
-                row[column(left)..column(right)].fill(true);
+                let (lo, hi) = clip_span(left, right, x0, pitch, width);
+                row[lo..hi].fill(true);
             }
         }
     }
@@ -2392,6 +2441,35 @@ mod tests {
 )"#;
         assert!(load_str("overflow-zone", bad_zone).is_err());
     }
+
+    #[test]
+    fn pour_rasterize_matches_containment_and_ignores_invalid_inputs() {
+        let pour = Pour {
+            layer: "F.Cu".into(),
+            priority: 0,
+            contours: vec![
+                vec![(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)],
+                vec![(3.0, 3.0), (7.0, 3.0), (7.0, 7.0), (3.0, 7.0)],
+            ],
+        };
+        // Width 10, height 4, trailing 3 pixels must stay untouched.
+        let mut pixels = vec![false; 43];
+        pour.rasterize((0.0, 0.0), 1.0, 10, &mut pixels);
+        for y in 1..3 {
+            for x in 1..10 {
+                if x == 3 || x == 7 {
+                    continue;
+                }
+                let inside = pour.contains_disk(x as f64, y as f64, 0.05);
+                assert_eq!(pixels[y * 10 + x], inside, "({x}, {y})");
+            }
+        }
+        assert_eq!(&pixels[40..], &[false, false, false]);
+        // Non-finite inputs must not panic.
+        pour.rasterize((f64::NAN, 0.0), 1.0, 10, &mut pixels);
+        pour.rasterize((0.0, 0.0), f64::INFINITY, 10, &mut pixels);
+        pour.rasterize((0.0, 0.0), 0.0, 10, &mut pixels);
+    }
 }
 
 #[cfg(kani)]
@@ -2429,5 +2507,19 @@ mod proofs {
                 assert_eq!(next, before);
             }
         }
+    }
+
+    #[kani::proof]
+    fn raster_clip_indices_always_in_bounds() {
+        let a: f64 = kani::any();
+        let b: f64 = kani::any();
+        let origin: f64 = kani::any();
+        let pitch: f64 = kani::any();
+        let limit: usize = kani::any();
+        kani::assume(pitch.is_finite() && pitch > 0. && origin.is_finite());
+        let (lo, hi) = clip_span(a, b, origin, pitch, limit);
+        assert!(lo <= hi && hi <= limit);
+        let (rlo, rhi) = clip_rows(a, b, origin, pitch, limit);
+        assert!(rlo <= rhi && rhi <= limit);
     }
 }

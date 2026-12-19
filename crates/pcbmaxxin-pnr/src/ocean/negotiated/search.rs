@@ -843,8 +843,8 @@ mod proofs {
             assert_eq!(Mode::Follow { field: &[], weight: 0 }.price(0, cell, net), None);
         }
         for mode in [Mode::Negotiate(price), Mode::Rescue(price)] {
-            if let Some(total) = mode.price(0, cell, net) {
-                assert!(!foreign);
+            if !foreign {
+                let total = mode.price(0, cell, net).expect("non-foreign cell must be priced");
                 assert!(total >= u32::from(history));
                 if demand > 0 {
                     assert!(total >= price);
@@ -863,8 +863,8 @@ mod proofs {
         }
         if blocked_cell {
             assert_eq!(avoid.price(0, cell, net), None);
-            if let Some(total) = cross.price(0, cell, net) {
-                assert!(!foreign);
+            if !foreign {
+                let total = cross.price(0, cell, net).expect("CrossAt must price non-foreign cell");
                 assert!(total >= u32::from(history));
                 assert!(total >= cross_price.get());
             }

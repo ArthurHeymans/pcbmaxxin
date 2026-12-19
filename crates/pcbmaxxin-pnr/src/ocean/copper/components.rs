@@ -1,15 +1,12 @@
-//! Disjoint-set union-find with path halving, plus the linear no-split check
-//! used when validating candidate routing edits.
+//! Disjoint-set union-find with path halving.
 //!
 //! Verus verifies the executable code directly with zero runtime overhead:
 //! acyclicity, termination, root fixed points, equivalence-class preservation
-//! under path halving, exact class merging under `join`, and no-split
-//! monotonicity under `preserves`.
+//! under path halving, and exact class merging under `join`.
 
 #[cfg(verus_only)]
 use vstd::prelude::*;
 
-#[derive(Default)]
 #[cfg_attr(verus_only, verus_verify)]
 pub(crate) struct Components(Vec<usize>);
 

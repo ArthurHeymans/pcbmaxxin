@@ -8,14 +8,35 @@
 
 #[path = "src/ocean/copper/components.rs"]
 mod components;
+#[path = "src/ocean/negotiated/plan/score/geom.rs"]
+mod score_geom;
 #[path = "src/ocean/negotiated/plan/session/history.rs"]
 mod history;
 
 use components::Components;
 use history::{History, HistoryError};
+use score_geom::{Point, is_bend};
 use vstd::prelude::*;
 
 verus! {
+
+fn bend_symmetry_and_degeneracy(joint: Point, p: Point, q: Point) {
+    let ab = is_bend(joint, p, q);
+    let ba = is_bend(joint, q, p);
+    assert(ab == ba) by (nonlinear_arith)
+        requires
+            ab == ((p.0 as int - joint.0 as int) * (q.1 as int - joint.1 as int)
+                != (p.1 as int - joint.1 as int) * (q.0 as int - joint.0 as int)),
+            ba == ((q.0 as int - joint.0 as int) * (p.1 as int - joint.1 as int)
+                != (q.1 as int - joint.1 as int) * (p.0 as int - joint.0 as int));
+    let self_arm = is_bend(joint, joint, q);
+    assert(!self_arm);
+    let repeated = is_bend(joint, p, p);
+    assert(!repeated) by (nonlinear_arith)
+        requires
+            repeated == ((p.0 as int - joint.0 as int) * (p.1 as int - joint.1 as int)
+                != (p.1 as int - joint.1 as int) * (p.0 as int - joint.0 as int));
+}
 
 fn components_lifecycle() {
     let mut uf = Components::new();
@@ -39,6 +60,10 @@ fn components_lifecycle() {
     let r3 = uf.root(d);
     assert(r0 == r3);
     assert(uf.is_root_spec(r0 as int));
+
+    // Same-class join is a no-op on equivalence classes.
+    uf.join(a, d);
+    assert(uf.rep_spec(0) == uf.rep_spec(3));
 }
 
 fn history_lifecycle<T: Copy>(a: T, b: T, c: T, expected: u64) {
@@ -116,11 +141,12 @@ fn history_exhaustion_is_atomic<T: Copy>(mut h: History<T>, next: T) {
         Ok(rev) => {
             assert(before_last.is_some() && before_rev < u64::MAX);
             assert(rev == before_rev + 1);
+            assert(h.rev_spec() == rev);
             assert(h.last_spec() == before_prev && h.previous_spec().is_none());
         }
         Err(HistoryError::Empty) => {
             assert(before_last.is_none());
-            assert(h.rev_spec() == before_rev && h.previous_spec() == before_prev);
+            assert(h.rev_spec() == before_rev && h.last_spec() == before_last && h.previous_spec() == before_prev);
         }
         Err(HistoryError::RevisionExhausted) => {
             assert(before_last.is_some() && before_rev == u64::MAX);

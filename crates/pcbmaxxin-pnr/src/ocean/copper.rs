@@ -610,7 +610,7 @@ impl<'a> Circuit<'a> {
         net: u32,
         pours: &[pcbmaxxin_core::board::Pour],
     ) -> (Vec<bool>, Vec<Vec<usize>>) {
-        let mut groups = Components::default();
+        let mut groups = Components::new();
         let mut tree = RTree::<Entry>::new();
         let mut contacts = Vec::new();
         let mut pads = Vec::new();
@@ -900,7 +900,7 @@ impl<'a> Circuit<'a> {
         vias: &[Via],
         fills: &[(String, pcbmaxxin_core::board::Pour)],
     ) -> State {
-        let mut groups = Components::default();
+        let mut groups = Components::new();
         let mut tree = RTree::<Entry>::new();
         let mut sites = Vec::new();
         let mut conflicts = BTreeMap::new();
@@ -1262,15 +1262,20 @@ mod tests {
             layer: "F.Cu".into(),
             net_id,
         };
-        let pad_ref = circuit.fixed.iter().find(|b| b.pad().is_some()).unwrap();
+        let pad_ref = circuit
+            .fixed
+            .iter()
+            .find(|b| b.pad().is_some() && b.layers & 1 != 0)
+            .unwrap();
         let pad_net = pad_ref.net;
         let other_a = pad_net + 100;
         let other_b = pad_net + 101;
         let ids = [pad_net, other_a, other_b];
         let mut index = SpacingIndex::new(&circuit, ids.len(), 0.5);
-        // Two parallel contacts between other_a and other_b, plus one track clipping pad_ref.
+        // Three contacts between other_a and other_b (two track pairs + one via-via pair),
+        // one track on other_a clipping pad_ref, and one track on pad_net conflicting with other_b.
         let mut swaps: [Copper; 3] = [
-            (vec![seg(pad_net, 0., 0., 1., 0.)], vec![]),
+            (vec![seg(pad_net, 30., 21.6, 32., 21.6)], vec![]),
             (
                 vec![
                     seg(other_a, pad_ref.a.0, pad_ref.a.1, pad_ref.a.0 + 2., pad_ref.a.1),
@@ -1283,15 +1288,44 @@ mod tests {
                 vec![
                     seg(other_b, 20., 20.3, 22., 20.3),
                     seg(other_b, 20., 21.3, 22., 21.3),
+                    seg(other_b, 30., 21.3, 32., 21.3),
                 ],
                 vec![Via { x: 24.4, y: 20., size: 0.6, drill: 0.3, net_id: other_b }],
             ),
         ];
-        // Insert, replace pad_net (must keep pad conflict), clear other_b, and roll back.
-        for i in [0, 1, 2, 0, 2, 2, 1, 1] {
-            swaps[i] = index.replace(&circuit, i, ids[i], std::mem::take(&mut swaps[i]), gap);
-            assert_eq!(index.conflicts(), oracle(index.routes()), "step idx={i}");
-        }
+        // Insert pad_net (clean), other_a (clips pad_ref), other_b (conflicts with both).
+        swaps[0] = index.replace(&circuit, 0, ids[0], std::mem::take(&mut swaps[0]), gap);
+        assert_eq!(index.conflicts(), oracle(index.routes()));
+        assert!(index.conflicts().is_empty());
+
+        swaps[1] = index.replace(&circuit, 1, ids[1], std::mem::take(&mut swaps[1]), gap);
+        assert_eq!(index.conflicts(), oracle(index.routes()));
+        assert_eq!(index.conflicts(), [other_a].into_iter().collect());
+
+        swaps[2] = index.replace(&circuit, 2, ids[2], std::mem::take(&mut swaps[2]), gap);
+        assert_eq!(index.conflicts(), oracle(index.routes()));
+        assert_eq!(index.conflicts(), [pad_net, other_a, other_b].into_iter().collect());
+
+        // Non-empty -> non-empty replace on other_b: keep 1 of 3 contacts with other_a, clear pad_net.
+        let partial_b: Copper = (vec![seg(other_b, 20., 20.3, 22., 20.3)], vec![]);
+        let full_b = index.replace(&circuit, 2, ids[2], partial_b, gap);
+        assert_eq!(index.conflicts(), oracle(index.routes()));
+        assert_eq!(index.conflicts(), [other_a, other_b].into_iter().collect());
+
+        // Restore full_b (non-empty -> non-empty), then clear pad_net (pad conflict must survive).
+        index.replace(&circuit, 2, ids[2], full_b, gap);
+        assert_eq!(index.conflicts(), oracle(index.routes()));
+        assert_eq!(index.conflicts(), [pad_net, other_a, other_b].into_iter().collect());
+
+        swaps[0] = index.replace(&circuit, 0, ids[0], std::mem::take(&mut swaps[0]), gap);
+        assert_eq!(index.conflicts(), oracle(index.routes()));
+        assert_eq!(index.conflicts(), [other_a, other_b].into_iter().collect());
+
+        // Clear other_b: other_a's immutable-pad conflict must remain unmasked.
+        swaps[2] = index.replace(&circuit, 2, ids[2], Copper::default(), gap);
+        assert_eq!(index.conflicts(), oracle(index.routes()));
+        assert_eq!(index.conflicts(), [other_a].into_iter().collect());
+
         // Explicitly clear every route and verify zero conflicts remain.
         for i in 0..ids.len() {
             index.replace(&circuit, i, ids[i], Copper::default(), gap);
