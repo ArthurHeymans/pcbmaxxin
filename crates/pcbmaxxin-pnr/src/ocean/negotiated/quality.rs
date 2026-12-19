@@ -52,6 +52,26 @@ struct Layout {
     attempt: Attempt,
 }
 
+// KiCad can reconnect two fragments through another layer without
+// reporting an open. Count the refilled pieces on each layer separately.
+fn fill_counts(board: &Board) -> BTreeMap<(String, String), usize> {
+    let mut counts = BTreeMap::new();
+    for (_, fill) in board.saved_fills() {
+        // with_checked_fills already required unique zone IDs.
+        if let Some(id) = fill.zone_id {
+            *counts.entry((id, fill.layer)).or_default() += 1;
+        }
+    }
+    counts
+}
+
+fn split_or_lost(before: &Board, after: &Board) -> Option<(String, String)> {
+    let counts = fill_counts(after);
+    fill_counts(before).into_iter().find_map(|(key, count)| {
+        counts.get(&key).is_none_or(|&n| n > count).then_some(key)
+    })
+}
+
 impl Layout {
     fn geometry(&self) -> Geometry {
         Geometry {
@@ -321,11 +341,15 @@ impl Trials<'_> {
             return Ok(None);
         }
         let candidate = self.verify(board, summary, attempt)?;
-        if let (Some(old), Some(new)) = (baseline, &candidate)
-            && new.checked.new_findings(&old.checked).next().is_some()
-        {
-            eprintln!("[quality] rejected {attempt:?}: new KiCad finding");
-            return Ok(None);
+        if let (Some(old), Some(new)) = (baseline, &candidate) {
+            if new.checked.new_findings(&old.checked).next().is_some() {
+                eprintln!("[quality] rejected {attempt:?}: new KiCad finding");
+                return Ok(None);
+            }
+            if let Some((id, layer)) = split_or_lost(&old.board, &new.board) {
+                eprintln!("[quality] rejected {attempt:?}: split or lost zone {id} on {layer}");
+                return Ok(None);
+            }
         }
         Ok(candidate)
     }
@@ -370,8 +394,7 @@ pub fn route(
         &mut original,
         rules,
         trials.rounds,
-        &PlaneFeedback::default(),
-        None,
+        Run::Quality,
         &custom::Spacing::default(),
     )
     .ok_or("unsupported layer stack or grid too large")?;
@@ -424,6 +447,13 @@ pub fn route(
         recovered.ok_or("no quality candidate passed KiCad verification")?
     };
     eprintln!("[quality] selected {:?}", selected.attempt);
+    // The first complete route has no routed reference. Report new islands
+    // against the input, without treating unrouted polygons as a baseline.
+    for (kind, items) in selected.checked.new_findings(&trials.unrouted) {
+        if kind == "isolated_copper" {
+            eprintln!("[quality] new isolated copper: {}", items.join(", "));
+        }
+    }
     selected.summary.total_ms = trials.start.elapsed().as_secs_f64() * 1000.;
     let comparison = Comparison {
         selected: selected.attempt,
