@@ -490,3 +490,87 @@ fn fixing_ground_must_not_split_another_plane() {
     assert!(matches!(before.open_items["GND"][0][1], Endpoint::Zone));
     assert!(!after.improves(&before));
 }
+
+#[test]
+fn drc_policy_distinguishes_multiplicity_severity_and_net_conflict() {
+    let base = parse_report(
+        r#"{"violations":[
+            {"type":"clearance","severity":"error","items":[{"description":"Track [A] on F.Cu","pos":{"x":1.0,"y":2.0}}]},
+            {"type":"silk_overlap","severity":"warning","items":[{"description":"Ref R1","pos":{"x":3.0,"y":4.0}}]}
+        ],"unconnected_items":[
+            {"type":"unconnected_items","items":[{"description":"Pad 1 [A]","pos":{"x":0.0,"y":0.0}},{"description":"Pad 2 [A]","pos":{"x":1.0,"y":0.0}}]}
+        ]}"#,
+    )
+    .unwrap();
+    // Preserving the exact pre-existing blocker passes both validators once opens close.
+    let same_blocker = parse_report(
+        r#"{"violations":[
+            {"type":"clearance","severity":"error","items":[{"description":"Track [A] on F.Cu","pos":{"x":1.0,"y":2.0}}]},
+            {"type":"silk_overlap","severity":"warning","items":[{"description":"Ref R1","pos":{"x":3.0,"y":4.0}}]}
+        ],"unconnected_items":[]}"#,
+    )
+    .unwrap();
+    assert!(same_blocker.validate_against(&base).is_ok());
+    assert!(same_blocker.clean_route_from(&base));
+
+    // Raising multiplicity of the same blocking finding from 1 -> 2 is rejected by both.
+    let doubled = parse_report(
+        r#"{"violations":[
+            {"type":"clearance","severity":"error","items":[{"description":"Track [A] on F.Cu","pos":{"x":1.0,"y":2.0}}]},
+            {"type":"clearance","severity":"error","items":[{"description":"Track [A] on F.Cu","pos":{"x":1.0,"y":2.0}}]}
+        ],"unconnected_items":[]}"#,
+    )
+    .unwrap();
+    assert!(doubled.validate_against(&base).is_err());
+    assert!(!doubled.clean_route_from(&base));
+
+    // A warning-severity net_conflict is vetoed by clean_route_from but not validate_against.
+    let net_conflict = parse_report(
+        r#"{"violations":[
+            {"type":"net_conflict","severity":"warning","items":[{"description":"Pad 1 [A]","pos":{"x":0.0,"y":0.0}}]}
+        ],"unconnected_items":[]}"#,
+    )
+    .unwrap();
+    assert!(net_conflict.validate_against(&base).is_ok());
+    assert!(!net_conflict.clean_route_from(&base));
+
+    // Escalating severity (warning -> error) on an identical finding key passes improves
+    // (which tracks violations) but fails validate_against and clean_route_from (blocking).
+    let escalated = parse_report(
+        r#"{"violations":[
+            {"type":"silk_overlap","severity":"error","items":[{"description":"Ref R1","pos":{"x":3.0,"y":4.0}}]}
+        ],"unconnected_items":[]}"#,
+    )
+    .unwrap();
+    assert!(escalated.improves(&base));
+    assert!(escalated.validate_against(&base).is_err());
+    assert!(!escalated.clean_route_from(&base));
+}
+
+#[test]
+fn validate_translation_consumes_each_baseline_anchor_at_most_once() {
+    let before = parse_report(
+        r#"{"violations":[
+            {"type":"text_height","severity":"warning","items":[{"description":"Reference field of R2","pos":{"x":10.0,"y":20.0}}]}
+        ],"unconnected_items":[]}"#,
+    )
+    .unwrap();
+    // Moving R2 by (+1, -0.5) shifts the anchor cleanly and matches once.
+    let moved_once = parse_report(
+        r#"{"violations":[
+            {"type":"text_height","severity":"warning","items":[{"description":"Reference field of R2","pos":{"x":11.0,"y":19.5}}]}
+        ],"unconnected_items":[]}"#,
+    )
+    .unwrap();
+    assert!(moved_once.validate_translation(&before, "R2", 1.0, -0.5).is_ok());
+
+    // Two distinct coordinates that round to the same baseline anchor must not both consume it.
+    let collision = parse_report(
+        r#"{"violations":[
+            {"type":"text_height","severity":"warning","items":[{"description":"Reference field of R2","pos":{"x":11.0,"y":19.5}}]},
+            {"type":"text_height","severity":"warning","items":[{"description":"Reference field of R2","pos":{"x":11.0000001,"y":19.5}}]}
+        ],"unconnected_items":[]}"#,
+    )
+    .unwrap();
+    assert!(collision.validate_translation(&before, "R2", 1.0, -0.5).is_err());
+}

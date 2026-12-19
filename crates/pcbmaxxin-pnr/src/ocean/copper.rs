@@ -1217,4 +1217,86 @@ mod tests {
         assert_eq!(circuit.measure(&repaired, &vias).failed, 0);
         assert_eq!(vias.len(), 2);
     }
+
+    #[test]
+    fn spacing_index_matches_quadratic_oracle_with_pads_and_rollback() {
+        let board = Board::load(std::path::Path::new("tests/fixtures/rectangle.kicad_pcb")).unwrap();
+        let layers: Vec<_> = board.copper_layers.iter().map(|l| l.name.clone()).collect();
+        let circuit = Circuit::new(&board, &layers, &[], &Default::default(), &[], &[]);
+        let gap = |_: u32, _: u32, _: Option<&str>| 0.5;
+        let oracle = |routes: &[Copper]| {
+            let mut active = Vec::new();
+            for route in routes {
+                active.extend(circuit.bodies(route));
+            }
+            let mut pairs = std::collections::BTreeSet::new();
+            for (i, a) in active.iter().enumerate() {
+                for other in circuit.fixed.iter().chain(&active[i + 1..]) {
+                    if a.net == other.net || a.layers & other.layers == 0 {
+                        continue;
+                    }
+                    let layer = match (a.feature, other.feature) {
+                        (Feature::Track, Feature::Track) => circuit
+                            .layers
+                            .get(a.layers.trailing_zeros() as usize)
+                            .map(String::as_str),
+                        _ => None,
+                    };
+                    let required = gap(a.net, other.net, layer);
+                    if required > 0. && a.gap(*other) < required - 1e-6 {
+                        pairs.insert(a.net);
+                        if other.pad().is_none() {
+                            pairs.insert(other.net);
+                        }
+                    }
+                }
+            }
+            pairs
+        };
+        let seg = |net_id, x0, y0, x1, y1| TrackSegment {
+            x0,
+            y0,
+            x1,
+            y1,
+            width: 0.2,
+            layer: "F.Cu".into(),
+            net_id,
+        };
+        let pad_ref = circuit.fixed.iter().find(|b| b.pad().is_some()).unwrap();
+        let pad_net = pad_ref.net;
+        let other_a = pad_net + 100;
+        let other_b = pad_net + 101;
+        let ids = [pad_net, other_a, other_b];
+        let mut index = SpacingIndex::new(&circuit, ids.len(), 0.5);
+        // Two parallel contacts between other_a and other_b, plus one track clipping pad_ref.
+        let mut swaps: [Copper; 3] = [
+            (vec![seg(pad_net, 0., 0., 1., 0.)], vec![]),
+            (
+                vec![
+                    seg(other_a, pad_ref.a.0, pad_ref.a.1, pad_ref.a.0 + 2., pad_ref.a.1),
+                    seg(other_a, 20., 20., 22., 20.),
+                    seg(other_a, 20., 21., 22., 21.),
+                ],
+                vec![Via { x: 24., y: 20., size: 0.6, drill: 0.3, net_id: other_a }],
+            ),
+            (
+                vec![
+                    seg(other_b, 20., 20.3, 22., 20.3),
+                    seg(other_b, 20., 21.3, 22., 21.3),
+                ],
+                vec![Via { x: 24.4, y: 20., size: 0.6, drill: 0.3, net_id: other_b }],
+            ),
+        ];
+        // Insert, replace pad_net (must keep pad conflict), clear other_b, and roll back.
+        for i in [0, 1, 2, 0, 2, 2, 1, 1] {
+            swaps[i] = index.replace(&circuit, i, ids[i], std::mem::take(&mut swaps[i]), gap);
+            assert_eq!(index.conflicts(), oracle(index.routes()), "step idx={i}");
+        }
+        // Explicitly clear every route and verify zero conflicts remain.
+        for i in 0..ids.len() {
+            index.replace(&circuit, i, ids[i], Copper::default(), gap);
+            assert_eq!(index.conflicts(), oracle(index.routes()));
+        }
+        assert!(index.conflicts().is_empty());
+    }
 }
