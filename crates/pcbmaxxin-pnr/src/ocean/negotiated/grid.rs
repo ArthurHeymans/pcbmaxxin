@@ -467,6 +467,10 @@ impl Grid {
         // A grid too large for one bank per class routes every net with
         // the largest class dimensions.
         if grid.holes > 8_000_000 {
+            eprintln!(
+                "[grid] {} cells exceeds 8M multi-view cap; falling back to widest class (w={:.3} gap={:.3})",
+                grid.holes, top.width, top.gap
+            );
             return Self::build(board, rules, Some(top), grid.layers, deadline);
         }
         let mut profiles: Vec<(Profile, usize)> = Vec::new();
@@ -883,29 +887,54 @@ impl Grid {
             }
         }
         // Exclude the exterior, including outline notches. Only use parity
-        // when Edge.Cuts is a set of closed line contours.
+        // when Edge.Cuts is a set of closed line contours (1 um endpoint tolerance).
         let mut ends = std::collections::BTreeSet::new();
         for &(x, y, u, v) in &board.edge_cuts {
             for p in [(x, y), (u, v)] {
-                let key = ((p.0 * 1e6).round() as i64, (p.1 * 1e6).round() as i64);
+                let key = ((p.0 * 1e3).round() as i64, (p.1 * 1e3).round() as i64);
                 if !ends.insert(key) {
                     ends.remove(&key);
                 }
             }
         }
         let closed = ends.is_empty() && !board.edge_cuts.is_empty();
+        let mut row_cuts: Vec<Vec<f64>> = if closed {
+            let mut buckets = vec![Vec::new(); ny];
+            for &(x, a, u, b) in &board.edge_cuts {
+                if a == b {
+                    continue;
+                }
+                let lo = a.min(b);
+                let hi = a.max(b);
+                let r0 =
+                    (((lo - grid.origin.1) / pitch).floor() as isize).clamp(0, ny as isize) as usize;
+                let r1 = (((hi - grid.origin.1) / pitch).ceil() as isize).clamp(-1, ny as isize - 1);
+                if r1 < r0 as isize {
+                    continue;
+                }
+                for (row, bucket) in buckets.iter_mut().enumerate().take(r1 as usize + 1).skip(r0) {
+                    let y = grid.xy(row * nx).1;
+                    if (a > y) != (b > y) {
+                        bucket.push(x + (y - a) * (u - x) / (b - a));
+                    }
+                }
+            }
+            buckets
+        } else {
+            Vec::new()
+        };
         for row in 0..ny {
             if expired() {
                 return None;
             }
             let y = grid.xy(row * nx).1;
-            let mut cuts: Vec<_> = board
-                .edge_cuts
-                .iter()
-                .filter(|&&(_, a, _, b)| (a > y) != (b > y))
-                .map(|&(x, a, u, b)| x + (y - a) * (u - x) / (b - a))
-                .collect();
-            cuts.sort_by(f64::total_cmp);
+            let cuts: &[f64] = match row_cuts.get_mut(row) {
+                Some(v) => {
+                    v.sort_by(f64::total_cmp);
+                    v
+                }
+                None => &[],
+            };
             let mut i = 0;
             for col in 0..nx {
                 let id = row * nx + col;

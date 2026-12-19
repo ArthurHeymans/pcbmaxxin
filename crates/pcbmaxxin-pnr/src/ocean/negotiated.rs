@@ -693,7 +693,10 @@ impl Rules {
             f.pads
                 .iter()
                 .filter(|p| {
-                    p.corner_radius > 0. && p.size_x == 2. * p.corner_radius && !p.thru_hole
+                    p.corner_radius > 0.
+                        && (p.size_x - p.size_y).abs() < 1e-6
+                        && (p.size_x - 2. * p.corner_radius).abs() < 1e-6
+                        && !p.thru_hole
                 })
                 .count()
                 >= 36
@@ -739,6 +742,51 @@ impl Rules {
             && aligned_cells <= 8_000_000.
         {
             aligned
+        } else {
+            pitch
+        };
+        // On large multi-class boards, gently coarsen pitch within legal
+        // spacing bounds so at least 2-3 views fit inside the 16M cell budget
+        // instead of collapsing Default signals into the widest power class.
+        let pitch = if matches!(source, Dimensions::FromBoard)
+            && !dense
+            && let Some(c) = classes.as_ref()
+        {
+            let mut distinct = Vec::new();
+            for (_, p) in c.assigned() {
+                if !distinct.contains(&p) {
+                    distinct.push(p);
+                }
+            }
+            let desired_views = (1 + distinct.len()).min(3) as f64;
+            let max_view_cells = 16_000_000. / desired_views;
+            let routing_layers = Grid::routing_layers(board).count().max(1) as f64;
+            let view_cells = |p: f64| {
+                ((board.outline.width() / p).ceil() + 1.)
+                    * ((board.outline.height() / p).ceil() + 1.)
+                    * routing_layers
+            };
+            let max_pitch = ((normal.width + normal.gap) * 0.999).min(diameter / 3.5);
+            if view_cells(pitch) > max_view_cells && max_pitch > pitch {
+                let needed = (board.outline.width() * board.outline.height() * routing_layers
+                    / (max_view_cells * 0.92))
+                    .sqrt();
+                let coarse = ((needed * 1e6).ceil() / 1e6).clamp(pitch, max_pitch);
+                // Re-snap to an integer divisor of Default track spacing when
+                // that keeps the grid inside the multi-view cell budget.
+                let divs = (spacing / coarse + 1e-9).floor().max(1.);
+                let snapped = ((spacing / divs) * 1e6).ceil() / 1e6;
+                if snapped >= coarse
+                    && snapped <= max_pitch
+                    && view_cells(snapped) <= max_view_cells
+                {
+                    snapped
+                } else {
+                    coarse
+                }
+            } else {
+                pitch
+            }
         } else {
             pitch
         };
