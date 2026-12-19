@@ -17,15 +17,18 @@ pub(super) struct Timing {
 impl Timing {
     pub fn validate(&self, board: &Board, names: &[String]) -> Result<()> {
         if self.ps_per_mm.is_empty()
-            || self
-                .ps_per_mm
-                .iter()
-                .any(|(l, r)| !board.copper_layers.iter().any(|layer| layer.name == *l) || *r <= 0.)
+            || self.ps_per_mm.iter().any(|(l, r)| {
+                !board.copper_layers.iter().any(|layer| layer.name == *l)
+                    || !r.is_finite()
+                    || *r <= 0.
+            })
             || self
                 .package_ps
                 .iter()
-                .any(|(n, p)| !names.contains(n) || *p < 0.)
+                .any(|(n, p)| !names.contains(n) || !p.is_finite() || *p < 0.)
+            || !self.max_skew_ps.is_finite()
             || self.max_skew_ps < 0.
+            || !self.via_ps.is_finite()
             || self.via_ps < 0.
         {
             return Err("invalid timing: supply positive rates for named copper layers and non-negative package, via and skew values".into());

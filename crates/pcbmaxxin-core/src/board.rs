@@ -298,6 +298,31 @@ impl CopperSelection {
     }
 }
 
+/// Maximum legal net ID. `0` is unconnected and `u32::MAX` is reserved as the
+/// routing grid's obstacle wall sentinel.
+pub const MAX_NET_ID: u32 = u32::MAX - 1;
+
+fn parse_net_code(code: i32) -> Option<u32> {
+    u32::try_from(code).ok().filter(|&id| id <= MAX_NET_ID)
+}
+
+fn net_code_to_id(code: i32) -> Result<u32, CoreError> {
+    parse_net_code(code).ok_or_else(|| CoreError::Board(format!("invalid KiCad net code: {code}")))
+}
+
+fn next_net_id(next: &mut u32) -> Option<u32> {
+    let id = *next;
+    if id == 0 || id > MAX_NET_ID {
+        return None;
+    }
+    *next = id.saturating_add(1);
+    Some(id)
+}
+
+fn alloc_net_id(next: &mut u32) -> Result<u32, CoreError> {
+    next_net_id(next).ok_or_else(|| CoreError::Board("net ID space exhausted".into()))
+}
+
 impl Board {
     pub fn load(path: &Path) -> Result<Self, CoreError> {
         let doc = PcbFile::read(path)?;
@@ -330,38 +355,74 @@ impl Board {
             })
             .collect();
 
-        let mut nets: Vec<Net> = ast
-            .nets
+        let mut nets = Vec::new();
+        let mut net_id_by_name: HashMap<String, u32> = HashMap::new();
+        let mut quoted_top_level_nets: Vec<String> = Vec::new();
+        // Read top-level (net ...) declarations from the CST because kiutils_kicad
+        // strips quotes when parsing codes, turning KiCad 10 `(net "123")` into code 123.
+        if let Some(Node::List { items, .. }) = doc.cst().nodes.first() {
+            for net_node in children(items, "net") {
+                match net_node.get(1) {
+                    Some(Node::Atom {
+                        atom: Atom::Quoted(name),
+                        ..
+                    }) => {
+                        if !name.is_empty() {
+                            quoted_top_level_nets.push(name.clone());
+                        }
+                    }
+                    Some(Node::Atom {
+                        atom: Atom::Symbol(tok),
+                        ..
+                    }) => {
+                        if let Ok(code) = tok.parse::<i32>() {
+                            let id = net_code_to_id(code)?;
+                            let name = net_node
+                                .get(2)
+                                .and_then(atom_str)
+                                .unwrap_or_default()
+                                .to_owned();
+                            if !name.is_empty() {
+                                net_id_by_name.insert(name.clone(), id);
+                            }
+                            nets.push(Net { id, name });
+                        } else {
+                            let digits = tok.strip_prefix('-').unwrap_or(tok);
+                            if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                                return Err(CoreError::Board(format!(
+                                    "invalid KiCad net code: {tok}"
+                                )));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut next_net_id: u32 = nets
             .iter()
-            .filter_map(|n| {
-                Some(Net {
-                    id: n.code? as u32,
-                    name: n.name.clone().unwrap_or_default(),
-                })
-            })
-            .collect();
-        let mut net_id_by_name: HashMap<String, u32> = nets
-            .iter()
-            .filter(|n| !n.name.is_empty())
-            .map(|n| (n.name.clone(), n.id))
-            .collect();
-        let mut next_net_id: u32 = nets.iter().map(|n| n.id).max().unwrap_or(0) + 1;
-        let mut intern_net = |name: &str| -> u32 {
+            .map(|n| n.id)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        let mut intern_net = |name: &str| -> Result<u32, CoreError> {
             if name.is_empty() {
-                return 0;
+                return Ok(0);
             }
             if let Some(&id) = net_id_by_name.get(name) {
-                return id;
+                return Ok(id);
             }
-            let id = next_net_id;
-            next_net_id += 1;
+            let id = alloc_net_id(&mut next_net_id)?;
             net_id_by_name.insert(name.to_owned(), id);
             nets.push(Net {
                 id,
                 name: name.to_owned(),
             });
-            id
+            Ok(id)
         };
+        for name in quoted_top_level_nets {
+            intern_net(&name)?;
+        }
 
         // Extract per-footprint courtyard extents and KiCad 10 string pad nets from the lossless CST.
         let cst_courtyards = extract_courtyards_from_cst(doc.cst().nodes.first());
@@ -379,177 +440,170 @@ impl Board {
             _ => Vec::new(),
         };
 
-        let footprints: Vec<Footprint> = ast
-            .footprints
-            .iter()
-            .enumerate()
-            .map(|(index, fp)| {
-                let [x, y] = fp.at.unwrap_or([0.0, 0.0]);
-                let rot_deg = fp.rotation.unwrap_or(0.0);
-                let side = match fp.layer.as_deref() {
-                    Some("B.Cu") => Side::Back,
-                    _ => Side::Front,
+        let mut footprints = Vec::with_capacity(ast.footprints.len());
+        for (index, fp) in ast.footprints.iter().enumerate() {
+            let [x, y] = fp.at.unwrap_or([0.0, 0.0]);
+            let rot_deg = fp.rotation.unwrap_or(0.0);
+            let side = match fp.layer.as_deref() {
+                Some("B.Cu") => Side::Back,
+                _ => Side::Front,
+            };
+            let fp_clearance = local_clearances.get(index).copied().flatten();
+            let fp_cst_nets = cst_pad_nets.get(index);
+            let fp_cst_rots = cst_pad_rots.get(index);
+            let mut pads = Vec::with_capacity(fp.pads.len());
+            for (pad_idx, p) in fp
+                .pads
+                .iter()
+                .enumerate()
+                // Paste stencil apertures inside exposed pads have no copper.
+                // Keep the original CST index and retain mechanical drills.
+                .filter(|(_, p)| {
+                    p.drill.is_some()
+                        || p.layers.is_empty()
+                        || p.layers.iter().any(|layer| layer.ends_with(".Cu"))
+                })
+            {
+                let [local_x, local_y] = p.at.unwrap_or([0.0, 0.0]);
+                let [size_x, size_y] = p.size.unwrap_or([0.5, 0.5]);
+                let pad_rot = fp_cst_rots
+                    .and_then(|v| v.get(pad_idx).copied())
+                    .unwrap_or(0.0);
+                let thru_hole = matches!(
+                    p.pad_type.as_deref(),
+                    Some("thru_hole") | Some("np_thru_hole")
+                );
+                let cst_net = fp_cst_nets.and_then(|v| v.get(pad_idx)).and_then(Option::as_ref);
+                let net_id = if let Some(PadNet::Quoted(name)) = cst_net {
+                    intern_net(name)?
+                } else if let Some(code) = p.net.as_ref().and_then(|n| n.code) {
+                    net_code_to_id(code)?
+                } else if let Some(name) = p.net.as_ref().and_then(|n| n.name.as_deref()) {
+                    intern_net(name)?
+                } else if let Some(PadNet::LegacyName(name)) = cst_net {
+                    intern_net(name)?
+                } else {
+                    0
                 };
-                let fp_clearance = local_clearances.get(index).copied().flatten();
-                let fp_cst_nets = cst_pad_nets.get(index);
-                let fp_cst_rots = cst_pad_rots.get(index);
-                let pads: Vec<Pad> = fp
-                    .pads
-                    .iter()
-                    .enumerate()
-                    // Paste stencil apertures inside exposed pads have no copper.
-                    // Keep the original CST index and retain mechanical drills.
-                    .filter(|(_, p)| {
-                        p.drill.is_some()
-                            || p.layers.is_empty()
-                            || p.layers.iter().any(|layer| layer.ends_with(".Cu"))
-                    })
-                    .map(|(pad_idx, p)| {
-                        let [local_x, local_y] = p.at.unwrap_or([0.0, 0.0]);
-                        let [size_x, size_y] = p.size.unwrap_or([0.5, 0.5]);
-                        let pad_rot = fp_cst_rots
-                            .and_then(|v| v.get(pad_idx).copied())
-                            .unwrap_or(0.0);
-                        let thru_hole = matches!(
-                            p.pad_type.as_deref(),
-                            Some("thru_hole") | Some("np_thru_hole")
-                        );
-                        let net_id = if let Some(code) = p.net.as_ref().and_then(|n| n.code) {
-                            code as u32
-                        } else if let Some(name) = p.net.as_ref().and_then(|n| n.name.as_deref()) {
-                            intern_net(name)
-                        } else if let Some(Some(name)) = fp_cst_nets.and_then(|v| v.get(pad_idx)) {
-                            intern_net(name)
-                        } else {
-                            0
-                        };
-                        Pad {
-                            name: p.number.clone().unwrap_or_default(),
-                            local_x,
-                            local_y,
-                            size_x,
-                            size_y,
-                            corner_radius: size_x.min(size_y)
-                                * match p.shape.as_deref() {
-                                    Some("circle" | "oval") => 0.5,
-                                    Some("roundrect") => {
-                                        p.roundrect_rratio.unwrap_or(0.0).clamp(0.0, 0.5)
-                                    }
-                                    _ => 0.0,
-                                },
-                            heatsink: p.property.as_deref() == Some("pad_prop_heatsink"),
-                            mask_margin: p.solder_mask_margin.unwrap_or_default(),
-                            copper_side: p.layers.iter().find_map(|l| match l.as_str() {
-                                "F.Cu" => Some(Side::Front),
-                                "B.Cu" => Some(Side::Back),
-                                _ => None,
-                            }),
-                            clearance: p.clearance.or(fp_clearance).unwrap_or_default(),
-                            polygon_half_size: custom
-                                .get(&(index, pad_idx))
-                                .copied()
-                                .unwrap_or_default(),
-                            rot_deg: pad_rot,
-                            net_id,
-                            thru_hole,
-                        }
-                    })
-                    .collect();
+                pads.push(Pad {
+                    name: p.number.clone().unwrap_or_default(),
+                    local_x,
+                    local_y,
+                    size_x,
+                    size_y,
+                    corner_radius: size_x.min(size_y)
+                        * match p.shape.as_deref() {
+                            Some("circle" | "oval") => 0.5,
+                            Some("roundrect") => p.roundrect_rratio.unwrap_or(0.0).clamp(0.0, 0.5),
+                            _ => 0.0,
+                        },
+                    heatsink: p.property.as_deref() == Some("pad_prop_heatsink"),
+                    mask_margin: p.solder_mask_margin.unwrap_or_default(),
+                    copper_side: p.layers.iter().find_map(|l| match l.as_str() {
+                        "F.Cu" => Some(Side::Front),
+                        "B.Cu" => Some(Side::Back),
+                        _ => None,
+                    }),
+                    clearance: p.clearance.or(fp_clearance).unwrap_or_default(),
+                    polygon_half_size: custom
+                        .get(&(index, pad_idx))
+                        .copied()
+                        .unwrap_or_default(),
+                    rot_deg: pad_rot,
+                    net_id,
+                    thru_hole,
+                });
+            }
 
-                let (half_w, half_h) = cst_courtyards
-                    .get(index)
-                    .copied()
-                    .flatten()
-                    .unwrap_or_else(|| pad_half_extents(&pads));
+            let (half_w, half_h) = cst_courtyards
+                .get(index)
+                .copied()
+                .flatten()
+                .unwrap_or_else(|| pad_half_extents(&pads));
 
-                Footprint {
-                    index,
-                    refdes: fp
-                        .reference
-                        .clone()
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| format!("FP{index}")),
-                    value: fp.value.clone().unwrap_or_default(),
-                    lib_id: fp.lib_id.clone().unwrap_or_default(),
-                    side,
-                    x,
-                    y,
-                    rot_deg,
-                    half_w,
-                    half_h,
-                    pads,
-                }
-            })
-            .collect();
+            footprints.push(Footprint {
+                index,
+                refdes: fp
+                    .reference
+                    .clone()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| format!("FP{index}")),
+                value: fp.value.clone().unwrap_or_default(),
+                lib_id: fp.lib_id.clone().unwrap_or_default(),
+                side,
+                x,
+                y,
+                rot_deg,
+                half_w,
+                half_h,
+                pads,
+            });
+        }
 
         // The AST exposes only numeric segment and via nets. KiCad 10 stores
         // quoted names (including names that look like numbers) instead.
-        let mut route_nets = |kind: &str| {
+        let mut route_nets = |kind: &str| -> Result<Vec<Option<u32>>, CoreError> {
             let Some(Node::List { items, .. }) = doc.cst().nodes.first() else {
-                return Vec::new();
+                return Ok(Vec::new());
             };
-            children(items, kind)
-                .map(
-                    |object| match children(object, "net").next().and_then(|n| n.get(1)) {
-                        Some(Node::Atom {
-                            atom: Atom::Quoted(name),
-                            ..
-                        }) => Some(intern_net(name)),
-                        _ => None,
-                    },
-                )
-                .collect::<Vec<_>>()
+            let mut out = Vec::new();
+            for object in children(items, kind) {
+                let net = match children(object, "net").next().and_then(|n| n.get(1)) {
+                    Some(Node::Atom {
+                        atom: Atom::Quoted(name),
+                        ..
+                    }) => Some(intern_net(name)?),
+                    _ => None,
+                };
+                out.push(net);
+            }
+            Ok(out)
         };
-        let segment_nets = route_nets("segment");
-        let via_nets = route_nets("via");
+        let segment_nets = route_nets("segment")?;
+        let via_nets = route_nets("via")?;
         let net_name_by_id: HashMap<u32, String> =
             nets.iter().map(|n| (n.id, n.name.clone())).collect();
         let (zone_layers_by_net, pours) =
-            extract_zone_layers_from_cst(doc.cst().nodes.first(), &net_id_by_name);
+            extract_zone_layers_from_cst(doc.cst().nodes.first(), &net_id_by_name)?;
         let keepouts = extract_keepouts_from_cst(doc.cst().nodes.first());
 
-        let segments: Vec<TrackSegment> = ast
-            .segments
-            .iter()
-            .enumerate()
-            .filter_map(|(i, s)| {
-                let [x0, y0] = s.start?;
-                let [x1, y1] = s.end?;
-                Some(TrackSegment {
-                    x0,
-                    y0,
-                    x1,
-                    y1,
-                    width: s.width.unwrap_or(0.15),
-                    layer: s.layer.clone().unwrap_or_else(|| "F.Cu".into()),
-                    net_id: segment_nets
-                        .get(i)
-                        .copied()
-                        .flatten()
-                        .unwrap_or(s.net.unwrap_or(0) as u32),
-                })
-            })
-            .collect();
+        let mut segments = Vec::with_capacity(ast.segments.len());
+        for (i, s) in ast.segments.iter().enumerate() {
+            let (Some([x0, y0]), Some([x1, y1])) = (s.start, s.end) else {
+                continue;
+            };
+            let net_id = match segment_nets.get(i).copied().flatten() {
+                Some(id) => id,
+                None => net_code_to_id(s.net.unwrap_or(0))?,
+            };
+            segments.push(TrackSegment {
+                x0,
+                y0,
+                x1,
+                y1,
+                width: s.width.unwrap_or(0.15),
+                layer: s.layer.clone().unwrap_or_else(|| "F.Cu".into()),
+                net_id,
+            });
+        }
 
-        let vias: Vec<Via> = ast
-            .vias
-            .iter()
-            .enumerate()
-            .filter_map(|(i, v)| {
-                let [x, y] = v.at?;
-                Some(Via {
-                    x,
-                    y,
-                    size: v.size.unwrap_or(0.5),
-                    drill: v.drill.unwrap_or(0.25),
-                    net_id: via_nets
-                        .get(i)
-                        .copied()
-                        .flatten()
-                        .unwrap_or(v.net.unwrap_or(0) as u32),
-                })
-            })
-            .collect();
+        let mut vias = Vec::with_capacity(ast.vias.len());
+        for (i, v) in ast.vias.iter().enumerate() {
+            let Some([x, y]) = v.at else {
+                continue;
+            };
+            let net_id = match via_nets.get(i).copied().flatten() {
+                Some(id) => id,
+                None => net_code_to_id(v.net.unwrap_or(0))?,
+            };
+            vias.push(Via {
+                x,
+                y,
+                size: v.size.unwrap_or(0.5),
+                drill: v.drill.unwrap_or(0.25),
+                net_id,
+            });
+        }
 
         let mut edge_cuts = Vec::new();
         for g in ast
@@ -1254,7 +1308,9 @@ impl Board {
                             atom: Atom::Quoted(name),
                             ..
                         }) => names.get(name.as_str()).copied(),
-                        Some(n) => atom_str(n).and_then(|s| s.parse().ok()),
+                        Some(n) => atom_str(n)
+                            .and_then(|s| s.parse::<i32>().ok())
+                            .and_then(parse_net_code),
                         None => Some(0),
                     }
                     .ok_or_else(mismatch)?;
@@ -1699,35 +1755,91 @@ pub struct Pour {
     contours: Vec<Vec<(f64, f64)>>,
 }
 
+fn clip_span(left: f64, right: f64, x0: f64, pitch: f64, width: usize) -> (usize, usize) {
+    let column = |x: f64| {
+        if x.is_nan() {
+            return None;
+        }
+        let c = (x - x0) / pitch;
+        if c.is_nan() {
+            return None;
+        }
+        if c <= 0. {
+            return Some(0);
+        }
+        let ceil = c.ceil();
+        if ceil >= width as f64 {
+            return Some(width);
+        }
+        Some(ceil as usize)
+    };
+    let (Some(a), Some(b)) = (column(left), column(right)) else {
+        return (0, 0);
+    };
+    if a <= b { (a, b) } else { (b, a) }
+}
+
+fn clip_rows(b: f64, v: f64, y0: f64, pitch: f64, height: usize) -> (usize, usize) {
+    if b.is_nan() || v.is_nan() {
+        return (0, 0);
+    }
+    let lo_f = ((b.min(v) - y0) / pitch).floor();
+    let hi_f = ((b.max(v) - y0) / pitch).ceil();
+    if lo_f.is_nan() || hi_f.is_nan() {
+        return (0, 0);
+    }
+    let to_idx = |f: f64| {
+        if f <= 0. {
+            0
+        } else if f >= height as f64 {
+            height
+        } else {
+            f as usize
+        }
+    };
+    let lo = to_idx(lo_f).min(height);
+    let hi = to_idx(hi_f).saturating_add(1).min(height);
+    if lo <= hi { (lo, hi) } else { (hi, lo) }
+}
+
 impl Pour {
     /// Rasterize filled copper using the same even-odd rule as disk queries.
     /// Only edges crossing a scanline contribute, including those of cutouts.
     pub fn rasterize(&self, origin: (f64, f64), pitch: f64, width: usize, pixels: &mut [bool]) {
-        if width == 0 || !pitch.is_finite() || pitch <= 0. {
+        let (x0, y0) = origin;
+        if width == 0
+            || !pitch.is_finite()
+            || pitch <= 0.
+            || !x0.is_finite()
+            || !y0.is_finite()
+        {
             return;
         }
-        let (x0, y0) = origin;
         let height = pixels.len() / width;
         let mut rows = vec![Vec::new(); height];
         for ring in &self.contours {
             for (&(a, b), &(u, v)) in ring.iter().zip(ring.iter().cycle().skip(1)) {
-                let lo = (((b.min(v) - y0) / pitch).floor() as usize).min(height);
-                let hi = (((b.max(v) - y0) / pitch).ceil() as usize)
-                    .saturating_add(1)
-                    .min(height);
+                if !a.is_finite() || !u.is_finite() {
+                    continue;
+                }
+                let (lo, hi) = clip_rows(b, v, y0, pitch, height);
                 for (offset, row) in rows[lo..hi].iter_mut().enumerate() {
                     let y = y0 + (lo + offset) as f64 * pitch;
                     if (b > y) != (v > y) {
-                        row.push(a + (u - a) * (y - b) / (v - b));
+                        let t = (y - b) / (v - b);
+                        let cut = a * (1.0 - t) + u * t;
+                        if !cut.is_nan() {
+                            row.push(cut);
+                        }
                     }
                 }
             }
         }
-        let column = |x: f64| (((x - x0) / pitch).ceil() as usize).min(width);
         for (row, mut cuts) in pixels.chunks_exact_mut(width).zip(rows) {
             cuts.sort_by(f64::total_cmp);
             for &[left, right] in cuts.as_chunks::<2>().0 {
-                row[column(left)..column(right)].fill(true);
+                let (lo, hi) = clip_span(left, right, x0, pitch, width);
+                row[lo..hi].fill(true);
             }
         }
     }
@@ -1834,11 +1946,11 @@ type ZoneMap = (HashMap<u32, Vec<String>>, HashMap<u32, Vec<Pour>>);
 fn extract_zone_layers_from_cst(
     root: Option<&Node>,
     net_id_by_name: &HashMap<String, u32>,
-) -> ZoneMap {
+) -> Result<ZoneMap, CoreError> {
     let mut map: HashMap<u32, Vec<String>> = HashMap::new();
     let mut pours: HashMap<u32, Vec<Pour>> = HashMap::new();
     let Some(Node::List { items, .. }) = root else {
-        return (map, pours);
+        return Ok((map, pours));
     };
     for node in items {
         if list_head(node) != Some("zone") {
@@ -1884,15 +1996,40 @@ fn extract_zone_layers_from_cst(
                     }
                 }
                 Some("net") => {
-                    if let Node::List { items: ni, .. } = c
-                        && let Some(tok) = ni.get(1).and_then(atom_str)
-                    {
-                        if let Ok(code) = tok.parse::<u32>() {
-                            if code > 0 && net_id == 0 {
-                                net_id = code;
+                    if let Node::List { items: ni, .. } = c {
+                        match ni.get(1) {
+                            // KiCad 10 stores quoted net names (including numeric-looking names).
+                            Some(Node::Atom {
+                                atom: Atom::Quoted(name),
+                                ..
+                            }) => {
+                                if let Some(&id) = net_id_by_name.get(name) {
+                                    net_id = id;
+                                }
                             }
-                        } else if let Some(&id) = net_id_by_name.get(tok) {
-                            net_id = id;
+                            Some(Node::Atom {
+                                atom: Atom::Symbol(tok),
+                                ..
+                            }) => {
+                                if let Ok(code) = tok.parse::<i32>() {
+                                    let id = net_code_to_id(code)?;
+                                    if id > 0 && net_id == 0 {
+                                        net_id = id;
+                                    }
+                                } else {
+                                    let digits = tok.strip_prefix('-').unwrap_or(tok);
+                                    if !digits.is_empty()
+                                        && digits.bytes().all(|b| b.is_ascii_digit())
+                                    {
+                                        return Err(CoreError::Board(format!(
+                                            "invalid KiCad zone net code: {tok}"
+                                        )));
+                                    } else if let Some(&id) = net_id_by_name.get(tok) {
+                                        net_id = id;
+                                    }
+                                }
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -1929,7 +2066,7 @@ fn extract_zone_layers_from_cst(
             }
         }
     }
-    (map, pours)
+    Ok((map, pours))
 }
 
 fn custom_pad_bounds(root: Option<&Node>) -> HashMap<(usize, usize), [f64; 2]> {
@@ -2051,7 +2188,12 @@ fn extract_pad_rots_from_cst(root: Option<&Node>) -> Vec<Vec<f64>> {
         .collect()
 }
 
-fn extract_pad_nets_from_cst(root: Option<&Node>) -> Vec<Vec<Option<String>>> {
+enum PadNet {
+    Quoted(String),
+    LegacyName(String),
+}
+
+fn extract_pad_nets_from_cst(root: Option<&Node>) -> Vec<Vec<Option<PadNet>>> {
     let Some(Node::List { items, .. }) = root else {
         return Vec::new();
     };
@@ -2081,9 +2223,15 @@ fn extract_pad_nets_from_cst(root: Option<&Node>) -> Vec<Vec<Option<String>>> {
                         };
                         // KiCad 10: (net "NetName"); KiCad 8/9: (net 3 "NetName")
                         if n_items.len() == 2 {
-                            atom_str(&n_items[1]).map(str::to_owned)
+                            match &n_items[1] {
+                                Node::Atom {
+                                    atom: Atom::Quoted(name),
+                                    ..
+                                } => Some(PadNet::Quoted(name.clone())),
+                                other => atom_str(other).map(|s| PadNet::LegacyName(s.to_owned())),
+                            }
                         } else if n_items.len() >= 3 {
-                            atom_str(&n_items[2]).map(str::to_owned)
+                            atom_str(&n_items[2]).map(|s| PadNet::LegacyName(s.to_owned()))
                         } else {
                             None
                         }
@@ -2290,5 +2438,171 @@ mod tests {
         assert!(!zone.intersects_segment((60.0, 100.0), (70.0, 105.0), 0.1));
         assert!(zone.intersects_segment((50.5, 100.0), (60.0, 100.0), 0.1));
         assert!(zone.intersects_segment((50.2, 80.0), (50.3, 80.5), 0.01));
+    }
+
+    #[test]
+    fn kicad10_quoted_numeric_net_names_share_one_id_and_reject_negative_codes() {
+        let load_str = |name: &str, text: &str| {
+            let path = std::env::temp_dir()
+                .join(format!("pcbmaxxin-test-{}-{name}.kicad_pcb", std::process::id()));
+            std::fs::write(&path, text).unwrap();
+            let result = Board::load(&path);
+            let _ = std::fs::remove_file(&path);
+            result
+        };
+        let board = r#"(kicad_pcb (version 20260206) (generator "pcbnew")
+  (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+  (net "123")
+  (net "-1")
+  (footprint "R" (layer "F.Cu") (at 0 0)
+    (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net "123"))
+    (pad "2" smd rect (at 2 0) (size 1 1) (layers "F.Cu") (net "-1")))
+  (segment (start 0 0) (end 1 0) (width 0.2) (layer "F.Cu") (net "123"))
+  (via (at 1 0) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net "123"))
+  (zone (net "123") (layer "F.Cu")
+    (polygon (pts (xy 0 0) (xy 10 0) (xy 10 10) (xy 0 10))))
+)"#;
+        let parsed = load_str("quoted-numeric", board).unwrap();
+        let pad_id = parsed.footprints[0].pads[0].net_id;
+        assert_ne!(pad_id, 0);
+        assert!(pad_id <= MAX_NET_ID);
+        assert_eq!(parsed.net_name_by_id[&pad_id], "123");
+        assert_eq!(parsed.segments[0].net_id, pad_id);
+        assert_eq!(parsed.vias[0].net_id, pad_id);
+        assert!(parsed.zone_layers_by_net.contains_key(&pad_id));
+        let neg_id = parsed.footprints[0].pads[1].net_id;
+        assert_ne!(neg_id, 0);
+        assert_ne!(neg_id, pad_id);
+        assert_eq!(parsed.net_name_by_id[&neg_id], "-1");
+        assert_eq!(parsed.nets.len(), 2);
+
+        let bad = r#"(kicad_pcb (version 20240108) (generator "pcbnew")
+  (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+  (net -1 "BAD")
+)"#;
+        assert!(load_str("negative-code", bad).is_err());
+
+        let bad_zone = r#"(kicad_pcb (version 20240108) (generator "pcbnew")
+  (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+  (zone (net 4294967295) (layer "F.Cu")
+    (polygon (pts (xy 0 0) (xy 10 0) (xy 10 10) (xy 0 10))))
+)"#;
+        assert!(load_str("overflow-zone", bad_zone).is_err());
+    }
+
+    #[test]
+    fn pour_rasterize_matches_containment_and_ignores_invalid_inputs() {
+        let pour = Pour {
+            layer: "F.Cu".into(),
+            priority: 0,
+            contours: vec![
+                vec![(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)],
+                vec![(3.0, 3.0), (7.0, 3.0), (7.0, 7.0), (3.0, 7.0)],
+            ],
+        };
+        // Width 10, height 10, trailing 3 pixels must stay untouched.
+        let mut pixels = vec![false; 103];
+        pour.rasterize((0.0, 0.0), 1.0, 10, &mut pixels);
+        for y in 1..10 {
+            if y == 3 || y == 7 {
+                continue;
+            }
+            for x in 1..10 {
+                if x == 3 || x == 7 {
+                    continue;
+                }
+                let inside = pour.contains_disk(x as f64, y as f64, 0.05);
+                assert_eq!(pixels[y * 10 + x], inside, "({x}, {y})");
+            }
+        }
+        // Cutout interior must stay false.
+        assert!(!pixels[5 * 10 + 5]);
+        assert_eq!(&pixels[100..], &[false, false, false]);
+        // Invalid calls must not panic or modify pixels.
+        let snapshot = pixels.clone();
+        pour.rasterize((f64::NAN, 0.0), 1.0, 10, &mut pixels);
+        pour.rasterize((0.0, 0.0), f64::INFINITY, 10, &mut pixels);
+        pour.rasterize((0.0, 0.0), -1.0, 10, &mut pixels);
+        pour.rasterize((0.0, 0.0), 1.0, 0, &mut pixels);
+        let bad_pour = Pour {
+            layer: "F.Cu".into(),
+            priority: 0,
+            contours: vec![vec![(f64::NAN, 0.0), (f64::INFINITY, 5.0), (5.0, f64::NEG_INFINITY)]],
+        };
+        bad_pour.rasterize((0.0, 0.0), 1.0, 10, &mut pixels);
+        assert_eq!(pixels, snapshot);
+        // Overflow to +inf must clamp to limit, never 0.
+        assert_eq!(clip_span(5.0, 1e308, 0.0, 1e-10, 10), (10, 10));
+        assert_eq!(clip_span(0.5, 1e308, 0.0, 1.0, 10), (1, 10));
+        assert_eq!(clip_rows(-5.0, 1e308, 0.0, 1e-10, 10), (0, 10));
+        assert_eq!(clip_rows(5e-10, 1e308, 0.0, 1e-10, 10), (5, 10));
+        // Finite triangle whose huge x-span used to overflow `(u - a) * (y - b) / (v - b)`.
+        let tri = Pour {
+            layer: "F.Cu".into(),
+            priority: 0,
+            contours: vec![vec![(0.0, 0.0), (1e308, 10.0), (0.0, 10.0)]],
+        };
+        let mut row_pixels = vec![false; 10 * 5];
+        tri.rasterize((0.0, 0.0), 1.0, 10, &mut row_pixels);
+        assert!(row_pixels[2 * 10..3 * 10].iter().all(|&p| p));
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn net_code_never_returns_wall_sentinel() {
+        let code: i32 = kani::any();
+        match parse_net_code(code) {
+            Some(id) => {
+                assert!(code >= 0);
+                assert_eq!(id, code as u32);
+                assert!(id <= MAX_NET_ID);
+                assert_ne!(id, u32::MAX);
+            }
+            None => {
+                assert!(code < 0);
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn alloc_net_id_reserves_zero_and_wall() {
+        let mut next: u32 = kani::any();
+        let before = next;
+        match next_net_id(&mut next) {
+            Some(id) => {
+                assert!(id >= 1 && id <= MAX_NET_ID);
+                assert_eq!(id, before);
+                assert_eq!(next, before + 1);
+            }
+            None => {
+                assert!(before == 0 || before > MAX_NET_ID);
+                assert_eq!(next, before);
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn raster_clip_indices_always_in_bounds() {
+        let a: f64 = kani::any();
+        let b: f64 = kani::any();
+        let origin: f64 = kani::any();
+        let pitch: f64 = kani::any();
+        let limit: usize = kani::any();
+        kani::assume(pitch.is_finite() && pitch > 0. && origin.is_finite());
+        let (lo, hi) = clip_span(a, b, origin, pitch, limit);
+        assert!(lo <= hi && hi <= limit);
+        let (rlo, rhi) = clip_rows(a, b, origin, pitch, limit);
+        assert!(rlo <= rhi && rhi <= limit);
+        // Overflow to +inf must saturate to `limit`, never wrap/reset to 0.
+        if limit > 0 {
+            let (ilo, ihi) = clip_span(origin, f64::INFINITY, origin, pitch, limit);
+            assert_eq!((ilo, ihi), (0, limit));
+            let (ir0, ir1) = clip_rows(origin, f64::INFINITY, origin, pitch, limit);
+            assert_eq!((ir0, ir1), (0, limit));
+        }
     }
 }

@@ -6024,3 +6024,25 @@ fn micro_zero_clearance(
     eprintln!("[ocean] micro_zero_clearance (0.0625mm): fixed={} remaining_score={:.3}", fixed, final_total);
     fixed
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn distance_primitives_handle_degenerate_and_boundary_cases() {
+        // Degenerate zero-length segments.
+        assert_eq!(pt_seg_dist((3.0, 4.0), (0.0, 0.0), (0.0, 0.0)), 5.0);
+        assert_eq!(seg_seg_dist((0.0, 0.0), (0.0, 0.0), (3.0, 4.0), (3.0, 4.0)), 5.0);
+        // Crossing and reversed segments are symmetric.
+        let d1 = seg_seg_dist((0.0, 0.0), (2.0, 2.0), (0.0, 2.0), (2.0, 0.0));
+        let d2 = seg_seg_dist((2.0, 0.0), (0.0, 2.0), (2.0, 2.0), (0.0, 0.0));
+        assert_eq!(d1, 0.0);
+        assert_eq!(d2, 0.0);
+        // Box containment (both endpoints inside, and segment crossing corner).
+        assert_eq!(seg_box_dist((1.0, 1.0), (2.0, 2.0), 0.0, 0.0, 5.0, 5.0), 0.0);
+        assert_eq!(seg_box_dist((-1.0, 1.0), (1.0, -1.0), 0.0, 0.0, 5.0, 5.0), 0.0);
+        // Outside parallel segment matches perpendicular distance.
+        assert!((seg_box_dist((0.0, 7.0), (5.0, 7.0), 0.0, 0.0, 5.0, 5.0) - 2.0).abs() < 1e-12);
+    }
+}

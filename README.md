@@ -286,3 +286,25 @@ cargo run --release --features gpu -- place board.kicad_pcb -o placed.kicad_pcb 
 cargo run --release -- ocean placed.kicad_pcb -o routed.kicad_pcb \
   --solver negotiated --auto-feedback --drc --render routed.png
 ```
+
+## Formal verification
+
+Critical integer, state-machine, and boundary invariants are checked directly against the production implementations (no separate shadow models). Tested with `Kani 0.68.0` (`CBMC 6.11.0`) and `Verus 0.2026.12.13` on Rust `1.100.1`:
+
+```sh
+cargo kani -p pcbmaxxin-core
+cargo kani -p pcbmaxxin-pnr
+verus --edition=2024 --crate-type=lib --no-cheating crates/pcbmaxxin-pnr/verus.rs
+```
+
+### Scope
+
+- **Kani (`pcbmaxxin-core`)**: `board::parse_net_code` accepts `0..=MAX_NET_ID` and rejects negative codes; `next_net_id` reserves `0` and `u32::MAX` (`grid::WALL`); `Pour` raster clipping (`clip_span`, `clip_rows`) keeps indices in `lo <= hi <= limit` and saturates `+inf` to `limit` across all `f64` cut inputs.
+- **Kani (`pcbmaxxin-pnr`)**: `grid::block_owner` monotonic join laws, `grid_dims` overflow/bounds freedom across all `f64` dimensions, `stencil_radius` bounds/overflow freedom across all `f64` inputs, `step_from_indices` symmetry/adjacency/direction (5x4x3 grid), `offset_xy_index` exact `i128` index identity and bank safety (9x7x3 grid, unbounded `dx`/`dy`), `search::pack_frontier_key` round-trip/order, `promising` pruning soundness under saturating costs, `Mode::price`/`step_price` ownership and hard exclusions (omitting `Guided`), `score::canonical_track` direction independence, and `score_geom::delta` exactness over all `i64`.
+- **Verus (`crates/pcbmaxxin-pnr/verus.rs`)**: `History<T>` atomic checked revision transitions and two-step rollback-to-source semantics, `Components` union-find forest acyclicity/termination/path-halving/exact `join` class merging (zero runtime overhead), and `score_geom::is_bend` exact mathematical collinearity over all `(i64, i64)` triples.
+
+### Intentionally out of scope
+
+- `State::preserves` keeps its linear `HashMap` (`entry().or_insert()`) implementation: our loop-invariant proof attempt using `HashMap::insert` failed to recover `old_map.contains_key` / value postconditions under Verus 0.2026.12's `vstd::std_specs::hash`, so it remains test-covered instead.
+- `search::Search` reserves `u32::MAX` as its unseen-cell sentinel, so saturated intermediate path costs are intentionally dropped as unreachable.
+- Full `f64` geometry distance proofs, R-tree candidate completeness, `electrical.rs` CG convergence, CUDA kernels in `pcbmaxxin-gpu`, and `kicad-cli`/CST I/O are covered by unit tests, differential oracles, and KiCad DRC benchmarks instead.

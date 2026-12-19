@@ -624,3 +624,31 @@ fn orin_class_clearances() {
         0.
     );
 }
+
+#[test]
+fn wildcard_named_and_gap_symmetry() {
+    assert!(matches_name("GND", "GND"));
+    assert!(!matches_name("GND", "GNDD"));
+    assert!(matches_name("USB_*", "USB_DP"));
+    assert!(matches_name("*_P", "ETH_P"));
+    assert!(matches_name("*CLK*", "MCLK_IN"));
+    assert_eq!(named("A.NetClass == 'HV'", "A.NetClass"), Some("HV"));
+    assert_eq!(named("A.NetClass == 'bad'quote'", "A.NetClass"), None);
+
+    let g1 = Nets::from([1]);
+    let g2 = Nets::from([2]);
+    let mut spacing = Spacing::default();
+    spacing.rules.push((Selector::Between(g1, g2), 0.4));
+    spacing
+        .rules
+        .push((Selector::UncoupledTracks(Nets::from([3, 4]), Layers::Inner), 0.25));
+    spacing.pairs.insert(3, 4);
+    spacing.pairs.insert(4, 3);
+    assert_eq!(spacing.gap(1, 2, None), spacing.gap(2, 1, None));
+    assert_eq!(spacing.gap(1, 2, None), 0.4);
+    assert_eq!(spacing.gap(1, 1, None), 0.0);
+    assert_eq!(spacing.gap(0, 2, None), 0.0);
+    assert_eq!(spacing.gap(3, 4, Some("In1.Cu")), 0.0);
+    assert_eq!(spacing.gap(3, 5, Some("In1.Cu")), 0.25);
+    assert_eq!(spacing.gap(3, 5, Some("F.Cu")), 0.0);
+}

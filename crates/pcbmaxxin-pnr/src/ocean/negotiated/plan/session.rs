@@ -1,5 +1,8 @@
 //! Keep two successful candidates for one-step undo. Only a fresh refill of
 //! the exact current candidate can authorize exporting its unnormalized CST.
+mod history;
+use history::{History, HistoryError};
+
 use super::{Board, Plan, Result, local, prepare};
 use pcbmaxxin_core::{TrackSegment, Via};
 use std::{
@@ -51,9 +54,7 @@ pub struct PreviewSession {
     source: Board,
     rules: [Option<Vec<u8>>; 2],
     rounds: usize,
-    last: Option<Accepted>,
-    previous: Option<Accepted>,
-    revision: u64,
+    history: History<Accepted>,
 }
 
 fn rules(input: &Path) -> std::io::Result<[Option<Vec<u8>>; 2]> {
@@ -75,15 +76,13 @@ impl PreviewSession {
             source: Board::load(input)?,
             rules: rules(input)?,
             rounds,
-            last: None,
-            previous: None,
-            revision: 0,
+            history: History::new(),
         })
     }
     pub fn preview(&mut self, spec: &str) -> Result<serde_json::Value> {
         let start = Instant::now();
         if matches!(
-            self.last.as_ref().map(|old| &old.origin),
+            self.history.last().map(|old| &old.origin),
             Some(Origin::Repaired { .. } | Origin::Refined(_))
         ) {
             return Err("apply starts over from the original board; roll back the repair or start a new session first".into());
@@ -96,7 +95,7 @@ impl PreviewSession {
         let mut prefix = Prefix::new();
         // In keep mode, even a later task can change the initial obstacle
         // set. Full plans strip everything before routing the first task.
-        if let Some(old) = &self.last
+        if let Some(old) = self.history.last()
             && let Origin::Planned {
                 plan: prior,
                 selected,
@@ -120,16 +119,18 @@ impl PreviewSession {
         let export = tempfile::Builder::new().suffix(".kicad_pcb").tempfile()?;
         prepared.board.save(export.path())?;
         report["preview_seconds"] = start.elapsed().as_secs_f64().into();
-        self.previous = self.last.replace(Accepted {
-            export,
-            origin: Origin::Planned {
-                selected: prepared.selected,
-                groups: prefix,
-                plan: Arc::new(plan),
-            },
-        });
-        self.revision += 1;
-        report["revision"] = self.revision.into();
+        let revision = self
+            .history
+            .accept(Accepted {
+                export,
+                origin: Origin::Planned {
+                    selected: prepared.selected,
+                    groups: prefix,
+                    plan: Arc::new(plan),
+                },
+            })
+            .map_err(|_| "preview revision exhausted")?;
+        report["revision"] = revision.into();
         Ok(report)
     }
 
@@ -145,20 +146,20 @@ impl PreviewSession {
     pub fn explore(&self, request: super::Explore) -> Result<serde_json::Value> {
         let start = Instant::now();
         self.check_source()?;
-        let plan = self.last.as_ref().and_then(|old| old.origin.plan());
+        let plan = self.history.last().and_then(|old| old.origin.plan());
         request.run(
             &self.current()?,
             &self.input,
             self.rounds,
             start,
-            self.revision,
+            self.history.revision(),
             plan.map(Arc::as_ref),
         )
     }
 
     pub fn repair(&mut self, request: super::Repair) -> Result<serde_json::Value> {
         let start = Instant::now();
-        if request.revision.is_some_and(|r| r != self.revision) {
+        if request.revision.is_some_and(|r| r != self.history.revision()) {
             return Err("stale preview revision".into());
         }
         let deadline = request.deadline(start)?;
@@ -172,8 +173,8 @@ impl PreviewSession {
             ..
         } = request.run(&current, &self.input, self.rounds, deadline)?;
         let plan = self
-            .last
-            .as_ref()
+            .history
+            .last()
             .and_then(|old| old.origin.plan())
             .cloned();
         super::repair::check_plan(plan.as_deref(), &actual)?;
@@ -183,36 +184,35 @@ impl PreviewSession {
         if Instant::now() >= deadline {
             return Err("repair budget exhausted".into());
         }
-        self.previous = self.last.replace(Accepted {
-            export,
-            origin: Origin::Repaired {
-                plan,
-                patch: Box::new(patch),
-            },
-        });
-        self.revision += 1;
+        self.history
+            .accept(Accepted {
+                export,
+                origin: Origin::Repaired {
+                    plan,
+                    patch: Box::new(patch),
+                },
+            })
+            .map_err(|_| "preview revision exhausted")?;
         report["preview_seconds"] = start.elapsed().as_secs_f64().into();
         Ok(report)
     }
 
     fn current(&self) -> Result<Board> {
-        match &self.last {
+        match self.history.last() {
             Some(candidate) => Ok(Board::load(candidate.export.path())?),
             None => Ok(self.source.clone()),
         }
     }
 
     pub fn revision(&self) -> u64 {
-        self.revision
+        self.history.revision()
     }
 
     pub fn rollback(&mut self) -> Result<()> {
-        if self.last.is_none() {
-            return Err("no preview to roll back".into());
-        }
-        self.last = self.previous.take();
-        self.revision += 1;
-        Ok(())
+        self.history.rollback().map(|_| ()).map_err(|e| match e {
+            HistoryError::Empty => "no preview to roll back".into(),
+            HistoryError::RevisionExhausted => "preview revision exhausted".into(),
+        })
     }
 
     pub fn score(&self) -> Result<serde_json::Value> {
@@ -243,7 +243,7 @@ impl PreviewSession {
 
     pub fn refine_zones(&mut self, revision: u64, budget_ms: u64) -> Result<serde_json::Value> {
         let start = Instant::now();
-        if revision != self.revision {
+        if revision != self.history.revision() {
             return Err("stale preview revision".into());
         }
         if !(1..=60000).contains(&budget_ms) {
@@ -253,7 +253,7 @@ impl PreviewSession {
         let Some(Accepted {
             export,
             origin: Origin::Repaired { plan, patch },
-        }) = &self.last
+        }) = self.history.last()
         else {
             return Err("refine_zones requires a regional repair".into());
         };
@@ -297,8 +297,9 @@ impl PreviewSession {
         self.check_source()?;
         time()?;
         let origin = Origin::Refined(plan.clone());
-        self.previous = self.last.replace(Accepted { export, origin });
-        self.revision += 1;
+        self.history
+            .accept(Accepted { export, origin })
+            .map_err(|_| "preview revision exhausted")?;
         Ok(
             serde_json::json!({"verified":false,"refined_islands":attempts.len(),"attempts":attempts,"drc":checked.report,
             "diff":assessment.diff,"geometry_id":assessment.geometry.to_string(),
@@ -308,10 +309,13 @@ impl PreviewSession {
 
     pub fn verify(&self, revision: u64) -> Result<Verified<'_>> {
         let start = Instant::now();
-        let candidate = self.last.as_ref().ok_or("apply a plan or repair first")?;
-        if revision != self.revision {
-            return Err("stale preview revision".into());
+        if self.history.last().is_none() {
+            return Err("apply a plan or repair first".into());
         }
+        let candidate = self
+            .history
+            .check_revision(revision)
+            .ok_or("stale preview revision")?;
         let dir = tempfile::tempdir()?;
         let scratch = dir.path().join("candidate.kicad_pcb");
         let before = self.baseline(&scratch)?;
