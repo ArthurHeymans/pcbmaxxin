@@ -1,7 +1,7 @@
 //! Verified alternatives for fixed-placement, unrouted signal boards. A tree
 //! produced here is only valid for export, never for a checkpoint or repair.
 use super::*;
-use crate::drc::{Checked, DrcReport, check_routes_until};
+use crate::drc::{Checked, DrcReport, Refill, check_routes_until};
 use std::path::Path as File;
 use std::time::Duration;
 
@@ -108,7 +108,7 @@ fn via_growth(before: &Board, after: &Board, protected: &HashSet<u32>) -> bool {
     false
 }
 
-fn check(board: &Board, project: &File, timeout: Duration) -> Result<Checked> {
+fn check(board: &mut Board, project: &File, timeout: Duration) -> Result<Checked> {
     let scratch = tempfile::tempdir()?;
     let path = scratch.path().join("trial.kicad_pcb");
     let project = project.with_extension("kicad_pro");
@@ -116,7 +116,20 @@ fn check(board: &Board, project: &File, timeout: Duration) -> Result<Checked> {
         std::fs::copy(project, path.with_extension("kicad_pro"))?;
     }
     board.save(&path)?;
-    Ok(check_routes_until(&path, timeout)?)
+    let refill = if board.doc.ast().zones.iter().any(|z| !z.has_keepout) {
+        Refill::SaveBoard
+    } else {
+        Refill::ReportOnly
+    };
+    let checked = check_routes_until(&path, timeout, refill)?;
+    if refill == Refill::SaveBoard {
+        // KiCad rewrites the entire scratch project. Take only the fill cache
+        // back into the source document; pending tracks and vias stay on Board.
+        let filled = board.with_checked_fills(&Board::load(&path)?)?;
+        std::fs::write(&path, filled)?;
+        board.doc = Board::load(&path)?.doc;
+    }
+    Ok(checked)
 }
 
 struct Trials<'a> {
@@ -135,7 +148,7 @@ impl Trials<'_> {
     }
     fn verify(
         &self,
-        board: Board,
+        mut board: Board,
         summary: OceanSummary,
         attempt: Attempt,
     ) -> Result<Option<Layout>> {
@@ -146,7 +159,7 @@ impl Trials<'_> {
                 .saturating_duration_since(Instant::now())
                 .max(Duration::from_secs(10))
         };
-        let checked = check(&board, self.project, timeout)?;
+        let checked = check(&mut board, self.project, timeout)?;
         let clean = checked.clean_route_from(&self.unrouted);
         let mm = length(&board.segments);
         eprintln!(
@@ -330,11 +343,10 @@ pub fn route(
     if !board.segments.is_empty()
         || !board.vias.is_empty()
         || !board.doc.ast().arcs.is_empty()
-        || board.doc.ast().zones.iter().any(|z| !z.has_keepout)
         || project.with_extension("kicad_dru").try_exists()?
         || rules.pair_gap.is_some()
     {
-        return Err("quality routing requires an unrouted board without pours, custom rules or explicit pair fitting".into());
+        return Err("quality routing requires an unrouted board without custom rules or explicit pair fitting".into());
     }
     for name in protect {
         if !board.net_name_by_id.values().any(|n| n == name) {
@@ -344,8 +356,9 @@ pub fn route(
     let start = Instant::now();
     // Keep total quality-mode optimization and retries bounded. A verified
     // clean baseline is always returned even if optional optimization expires.
+    let mut original = board.clone();
     let trials = Trials {
-        unrouted: check(board, project, Duration::from_secs(90))?,
+        unrouted: check(&mut original, project, Duration::from_secs(90))?,
         input: board,
         project,
         start,
@@ -353,7 +366,6 @@ pub fn route(
         rounds: rounds.clamp(1, 1000),
         watched: watched(board, protect),
     };
-    let mut original = board.clone();
     let (summary, nets) = solve(
         &mut original,
         rules,

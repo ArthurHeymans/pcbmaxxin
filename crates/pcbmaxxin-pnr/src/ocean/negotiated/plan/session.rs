@@ -238,7 +238,7 @@ impl PreviewSession {
             }
         }
         fs::write(scratch, self.source.doc.cst().to_lossless_string())?;
-        Ok(crate::drc::check(scratch, false)?)
+        Ok(crate::drc::check(scratch)?)
     }
 
     pub fn refine_zones(&mut self, revision: u64, budget_ms: u64) -> Result<serde_json::Value> {

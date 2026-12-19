@@ -833,7 +833,7 @@ pub fn run(input: &Path, spec: &Path, scratch: &Path, rounds: usize) -> Result<(
         let check = Instant::now();
         if before.is_none() {
             fs::copy(input, scratch)?;
-            before = Some(crate::drc::check(scratch, false)?);
+            before = Some(crate::drc::check(scratch)?);
         }
         board.save(scratch)?;
         let mut checked = crate::drc::refill_copy(scratch)?;
