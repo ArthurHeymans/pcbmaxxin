@@ -249,9 +249,41 @@ pub(crate) fn check_routes(board_path: &Path) -> Result<Checked, PnrError> {
     run_check(board_path, false, true)
 }
 
+fn drc_cli_flags() -> (bool, bool) {
+    use std::sync::OnceLock;
+    static FLAGS: OnceLock<(bool, bool)> = OnceLock::new();
+    *FLAGS.get_or_init(|| {
+        let Ok(out) = Command::new("kicad-cli")
+            .args(["pcb", "drc", "--help"])
+            .output()
+        else {
+            return (true, true);
+        };
+        let help = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (
+            help.contains("--refill-zones"),
+            help.contains("--save-board"),
+        )
+    })
+}
+
 fn run_check(board_path: &Path, save: bool, all_tracks: bool) -> Result<Checked, PnrError> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
+    let (supports_refill, supports_save) = drc_cli_flags();
+    if save && (!supports_refill || !supports_save) {
+        let board =
+            pcbmaxxin_core::Board::load(board_path).map_err(|e| PnrError::Drc(e.to_string()))?;
+        if board.doc.ast().zones.iter().any(|z| !z.has_keepout) {
+            return Err(PnrError::Drc(
+                "kicad-cli lacks --refill-zones/--save-board required to refill board zones".into(),
+            ));
+        }
+    }
     let tmp = std::env::temp_dir().join(format!(
         "pcbmaxxin-drc-{}-{}.json",
         std::process::id(),
@@ -260,16 +292,10 @@ fn run_check(board_path: &Path, save: bool, all_tracks: bool) -> Result<Checked,
     // Never consume an old report after a failed invocation.
     std::fs::File::create_new(&tmp).map_err(|e| PnrError::Drc(e.to_string()))?;
     let status = Command::new("kicad-cli")
-        .args([
-            "pcb",
-            "drc",
-            "--format",
-            "json",
-            "--severity-all",
-            "--refill-zones",
-        ])
+        .args(["pcb", "drc", "--format", "json", "--severity-all"])
+        .args(supports_refill.then_some("--refill-zones"))
         .args(all_tracks.then_some("--all-track-errors"))
-        .args(save.then_some("--save-board"))
+        .args((save && supports_refill && supports_save).then_some("--save-board"))
         .arg("-o")
         .arg(&tmp)
         .arg(board_path)

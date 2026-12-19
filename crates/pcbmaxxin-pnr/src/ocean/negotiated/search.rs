@@ -229,6 +229,30 @@ impl FixedCenters {
     }
 }
 
+/// Structured reason a single branch search produced no path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RouteFailure {
+    BudgetZero,
+    NoStartCell,
+    Deadline,
+    ExpansionCap,
+    Unreachable,
+    DrillSpacing,
+}
+
+impl RouteFailure {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::BudgetZero => "budget_zero",
+            Self::NoStartCell => "no_start",
+            Self::Deadline => "deadline",
+            Self::ExpansionCap => "expansion_cap",
+            Self::Unreachable => "unreachable",
+            Self::DrillSpacing => "drill_spacing",
+        }
+    }
+}
+
 pub(super) struct Search {
     pub(super) deadline: Option<std::time::Instant>,
     // Shared across speculative paths and every blocker they displace.
@@ -328,19 +352,41 @@ impl Search {
         mode: Mode,
         reverse: bool,
     ) -> Option<Path> {
-        self.route_from(grid, board, rules, job, mode, reverse, &[])
+        self.route_from_checked(grid, board, rules, job, mode, reverse, &[])
+            .ok()
     }
 
     // Additional starts must already belong to the same connected net.
     // The caller reserves its drills and owns the entire tree until export.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn route_from(
-        &mut self, grid: &Grid, board: &Board, rules: &Rules, job: &Job,
-        mode: Mode, reverse: bool, connected: &[usize],
+        &mut self,
+        grid: &Grid,
+        board: &Board,
+        rules: &Rules,
+        job: &Job,
+        mode: Mode,
+        reverse: bool,
+        connected: &[usize],
     ) -> Option<Path> {
+        self.route_from_checked(grid, board, rules, job, mode, reverse, connected)
+            .ok()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn route_from_checked(
+        &mut self,
+        grid: &Grid,
+        board: &Board,
+        rules: &Rules,
+        job: &Job,
+        mode: Mode,
+        reverse: bool,
+        connected: &[usize],
+    ) -> Result<Path, RouteFailure> {
         let limit = rules.expansions.min(self.remaining);
         if limit == 0 {
-            return None;
+            return Err(RouteFailure::BudgetZero);
         }
         self.heap.clear();
         for i in self.touched.drain(..) {
@@ -377,6 +423,7 @@ impl Search {
                 (10 * dx.max(dy) + 4 * dx.min(dy)) * weight / 10
             })
         };
+        let mut seeded = false;
         for layer in 0..grid.layers.len() {
             let id = start.cell + area * layer;
             if start.mask & (1 << layer) != 0
@@ -384,17 +431,23 @@ impl Search {
                 && mode.price(id, grid.cells[id], net).is_some()
             {
                 self.step(u32::MAX as usize, id, 0, 0);
+                seeded = true;
             }
         }
         for &id in connected {
             let xy = id % area;
             if !blocked(id / area) && mode.price(id, grid.cells[id], net).is_some() {
                 self.step(u32::MAX as usize, id, 0, estimate(xy % nx, xy / nx));
+                seeded = true;
             }
+        }
+        if !seeded {
+            return Err(RouteFailure::NoStartCell);
         }
         let mut end = None;
         let mut best = u32::MAX;
         let mut expanded = 0;
+        let mut timed_out = false;
         while let Some((f, g, id)) = self.heap.pop() {
             if f >= best {
                 break;
@@ -407,7 +460,8 @@ impl Search {
                     .deadline
                     .is_some_and(|end| std::time::Instant::now() >= end)
             {
-                return None;
+                timed_out = true;
+                break;
             }
             if expanded == limit {
                 break;
@@ -553,7 +607,16 @@ impl Search {
             }
         }
         self.remaining -= expanded;
-        let (mut id, plane) = end?;
+        if timed_out {
+            return Err(RouteFailure::Deadline);
+        }
+        let Some((mut id, plane)) = end else {
+            return Err(if expanded == limit {
+                RouteFailure::ExpansionCap
+            } else {
+                RouteFailure::Unreachable
+            });
+        };
         let mut path = Path::default();
         if plane {
             path.drills.push(grid.holes + id % area);
@@ -574,13 +637,13 @@ impl Search {
                     (p.0 - q.0).hypot(p.1 - q.1) + 1e-7
                         < grid.profile.diameter.max(grid.profile.drill + rules.drill_spacing)
                 }) {
-                    return None;
+                    return Err(RouteFailure::DrillSpacing);
                 }
                 path.drills.push(grid.holes + xy);
             }
             id = prev;
         }
         path.nodes.reverse();
-        Some(path)
+        Ok(path)
     }
 }

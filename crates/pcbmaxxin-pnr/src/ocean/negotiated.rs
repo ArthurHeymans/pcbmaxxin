@@ -17,7 +17,7 @@ use pcbmaxxin_core::{
     Side,
     metrics::{PairMetrics, differential_pairs},
 };
-use search::{Mode, ProbeCosts, ProbePolicy, Search};
+use search::{Mode, ProbeCosts, ProbePolicy, RouteFailure, Search};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::time::Instant;
 
@@ -75,17 +75,72 @@ impl std::fmt::Debug for NetClasses {
     }
 }
 
+/// True when `s` contains a KiCad bus group `{A B}` (whitespace inside braces)
+/// or unbalanced braces outside `~{...}` overbars.
+fn has_bus_group(s: &str) -> bool {
+    let mut rest = s;
+    while let Some(i) = rest.find('{') {
+        let Some(j) = rest[i + 1..].find('}') else {
+            return true;
+        };
+        let inside = &rest[i + 1..i + 1 + j];
+        if inside.contains('{') || inside.chars().any(char::is_whitespace) {
+            return true;
+        }
+        rest = &rest[i + 2 + j..];
+    }
+    rest.contains('}')
+}
+
+/// Validate that every `{...}` in `pattern` is a KiCad `~{...}` overbar (never
+/// a bus group or regex quantifier) and return whether Tcl `wxRegEx` accepts it.
+fn check_braces(pattern: &str) -> Option<bool> {
+    if !pattern.contains(['{', '}']) {
+        return Some(true);
+    }
+    let bytes = pattern.as_bytes();
+    let mut i = 0;
+    let mut tcl_regex_ok = true;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' => {
+                if i == 0 || bytes[i - 1] != b'~' {
+                    return None;
+                }
+                let close = pattern[i + 1..].find('}')? + i + 1;
+                let inside = &pattern[i + 1..close];
+                if inside.contains('{') || inside.chars().any(char::is_whitespace) {
+                    return None;
+                }
+                // In Tcl ARE (wxRegEx), `{` followed by a digit starts a bound
+                // quantifier (valid like `{2}` or syntax error like `{3CY}`).
+                // Refuse valid bounds; treat invalid `{3CY}` as wildcard-only.
+                if inside.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+                    if inside.bytes().all(|b| b.is_ascii_digit() || b == b',') {
+                        return None;
+                    }
+                    tcl_regex_ok = false;
+                }
+                i = close + 1;
+            }
+            b'}' => return None,
+            _ => i += 1,
+        }
+    }
+    Some(tcl_regex_ok)
+}
+
 /// The regexes that together match at least every net KiCad 9 assigns
 /// with `pattern`. KiCad tries an anchored regex and an anchored wildcard
 /// (EDA_COMBINED_MATCHER, CTX_NETCLASS). `None` when KiCad could match
 /// more than these can show: it expands bus vectors and groups first, and
-/// its Tcl regex syntax reads escapes, braces, bracket expressions and
+/// its Tcl regex syntax reads escapes, numeric braces, bracket expressions and
 /// lookaround differently from this crate.
 fn net_selector(pattern: &str) -> Option<Vec<String>> {
-    if pattern.is_empty() || pattern.contains(['\\', '{', '}', '[', ']']) || pattern.contains("(?")
-    {
+    if pattern.is_empty() || pattern.contains(['\\', '[', ']']) || pattern.contains("(?") {
         return None;
     }
+    let tcl_regex_ok = check_braces(pattern)?;
     let mut wildcard = String::from("^");
     for c in pattern.chars() {
         match c {
@@ -96,12 +151,13 @@ fn net_selector(pattern: &str) -> Option<Vec<String>> {
     }
     wildcard.push('$');
     let mut selector = vec![wildcard];
-    // Tcl rejects a leading quantifier ('+5V'), so only the wildcard
-    // applies there. Any other regex this crate cannot read is refused.
-    if !pattern.starts_with(['*', '+', '?']) {
-        let head = if pattern.starts_with('^') { "" } else { "^" };
-        let tail = if pattern.ends_with('$') { "" } else { "$" };
-        let anchored = format!("{head}{pattern}{tail}");
+    // Tcl rejects a leading quantifier ('+5V') and `{<digit><non-digit>}`
+    // overbars like `~{3CY}`, so only the wildcard applies there.
+    if tcl_regex_ok && !pattern.starts_with(['*', '+', '?']) {
+        let escaped = pattern.replace('{', "\\{").replace('}', "\\}");
+        let head = if escaped.starts_with('^') { "" } else { "^" };
+        let tail = if escaped.ends_with('$') { "" } else { "$" };
+        let anchored = format!("{head}{escaped}{tail}");
         regex::Regex::new(&anchored).ok()?;
         selector.push(anchored);
     }
@@ -185,7 +241,7 @@ impl NetClasses {
         if board
             .net_name_by_id
             .values()
-            .any(|n| n.contains("..") && n.contains('[') || n.contains('{') && n.contains(' '))
+            .any(|n| (n.contains("..") && n.contains('[')) || has_bus_group(n))
         {
             return None;
         }
@@ -386,6 +442,80 @@ impl Rules {
             Dimensions::FromBoard
         };
         Self::resolve(board, knobs, project, requested_pitch, source)
+    }
+
+    /// Apply partial task overrides without downgrading unoverridden netclass
+    /// dimensions to the Default class or altering unrelated `Rules` fields.
+    pub(super) fn with_task_overrides(
+        &self,
+        project: &std::path::Path,
+        width_mm: Option<f64>,
+        via: Option<[f64; 2]>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        if width_mm.is_none() && via.is_none() {
+            return Ok(self.clone());
+        }
+        let pro = project.with_extension("kicad_pro");
+        let json: serde_json::Value = if pro.try_exists()? {
+            serde_json::from_slice(&std::fs::read(pro)?)?
+        } else {
+            serde_json::Value::Null
+        };
+        let limits = &json["board"]["design_settings"]["rules"];
+        let min = |key: &str, default: f64| limits[key].as_f64().unwrap_or(default);
+        let min_width = min("min_track_width", 0.);
+        let min_drill = min("min_through_hole_diameter", 0.3);
+        let min_ring = min("min_via_annular_width", 0.1);
+        let min_dia = min("min_via_diameter", 0.4);
+        let width = width_mm.unwrap_or(self.width);
+        let [diameter, drill] = via.unwrap_or([self.diameter, self.drill]);
+        if !(0.01..=5.).contains(&width)
+            || !(0.01..=5.).contains(&drill)
+            || !(0.05..=10.).contains(&diameter)
+            || width < min_width
+            || drill < min_drill
+            || diameter <= drill
+            || diameter < min_dia
+            || diameter + 1e-8 < drill + 2. * min_ring
+        {
+            return Err(format!(
+                "invalid routing dimensions or dimensions below fabrication limits: requested width {width}, via {diameter}/{drill} mm; minimum width {min_width}, via {min_dia}, drill {min_drill}, annular ring {min_ring} mm"
+            )
+            .into());
+        }
+        let mut rules = self.clone();
+        rules.width = width;
+        rules.diameter = diameter;
+        rules.drill = drill;
+        let close = 0.5 * (diameter - drill) + 1e-7 < rules.clearance;
+        rules.annulus = if close {
+            Annulus::AllowContact
+        } else {
+            Annulus::Separate
+        };
+        rules.hole_clearance =
+            min("min_hole_clearance", 0.25).max(if close { rules.clearance } else { 0. });
+        if let Some(classes) = &self.classes {
+            let patch = |p: Profile| Profile {
+                width: width_mm.unwrap_or(p.width),
+                diameter: via.map_or(p.diameter, |[d, _]| d),
+                drill: via.map_or(p.drill, |[_, d]| d),
+                gap: p.gap,
+            };
+            let normal = patch(classes.normal);
+            let exceptions: Vec<(u32, Profile)> = classes
+                .assigned()
+                .filter_map(|(id, p)| {
+                    let q = patch(p);
+                    (q != normal).then_some((id, q))
+                })
+                .collect();
+            rules.classes = (!exceptions.is_empty()).then(|| NetClasses {
+                normal,
+                exceptions: exceptions.into(),
+            });
+        }
+        Ok(rules)
     }
 
     fn resolve(
@@ -1076,6 +1206,7 @@ impl Edges {
 struct NetRoute {
     paths: Vec<Path>,
     halos: Vec<Vec<u32>>,
+    failures: Vec<(usize, RouteFailure)>,
 }
 impl NetRoute {
     fn used(&self) -> impl Iterator<Item = usize> + '_ {
@@ -1270,10 +1401,18 @@ fn selected_requests(
                 }
             }
             let pins = groups.entry(pad.net_id).or_default();
-            if !pins
-                .iter()
-                .any(|p| p.center == center && p.terminal_mask & mask != 0)
-            {
+            if let Some(existing) = pins.iter_mut().find(|p| {
+                (p.center.0 - center.0).hypot(p.center.1 - center.1) < 1e-6
+                    && p.terminal_mask & mask != 0
+            }) {
+                existing.terminal_mask |= mask;
+                if (access & !existing.mask) != 0 {
+                    if allowed(cell) {
+                        existing.cell = cell;
+                    }
+                    existing.mask |= access;
+                }
+            } else {
                 pins.push(Pin {
                     center,
                     terminal_mask: mask,
@@ -1406,8 +1545,11 @@ impl<'a> Solver<'a> {
     }
 
     fn propose(&mut self, net: &Net, mode: Mode, reverse: bool) -> NetRoute {
-        let paths = self.route_tasks(net, &net.routable, mode, reverse, self.rules);
-        self.stamp_paths(net.id, paths)
+        let (paths, failures) =
+            self.route_tasks_checked(net, &net.routable, mode, reverse, self.rules);
+        let mut route = self.stamp_paths(net.id, paths);
+        route.failures = failures;
+        route
     }
 
     fn route_tasks(
@@ -1418,30 +1560,48 @@ impl<'a> Solver<'a> {
         reverse: bool,
         rules: &Rules,
     ) -> Vec<Path> {
+        self.route_tasks_checked(net, tasks, mode, reverse, rules).0
+    }
+
+    fn route_tasks_checked(
+        &mut self,
+        net: &Net,
+        tasks: &[usize],
+        mode: Mode,
+        reverse: bool,
+        rules: &Rules,
+    ) -> (Vec<Path>, Vec<(usize, RouteFailure)>) {
         let grid = self.grid.for_net(net.id);
         let mut paths = Vec::new();
+        let mut failures = Vec::new();
         for &index in tasks {
             let mut task = net.tasks[index];
             let mut attempt = |job: &Job| {
                 self.search
-                    .route(grid, self.board, rules, job, mode, reverse)
+                    .route_from_checked(grid, self.board, rules, job, mode, reverse, &[])
             };
-            let path = attempt(&task).or_else(|| {
-                task.crossover.take()?;
-                attempt(&task)
+            let result = attempt(&task).or_else(|err| {
+                if task.crossover.take().is_some() {
+                    attempt(&task)
+                } else {
+                    Err(err)
+                }
             });
-            if let Some(mut path) = path {
-                path.task = index;
-                // Within one net only drill separation matters, at the
-                // size of the net's own via.
-                self.search.reserve(grid, &path, true);
-                paths.push(path);
+            match result {
+                Ok(mut path) => {
+                    path.task = index;
+                    // Within one net only drill separation matters, at the
+                    // size of the net's own via.
+                    self.search.reserve(grid, &path, true);
+                    paths.push(path);
+                }
+                Err(err) => failures.push((index, err)),
             }
         }
         for p in &paths {
             self.search.reserve(grid, p, false);
         }
-        paths
+        (paths, failures)
     }
 
     // The old route is off the grid. Retain the drill reservations of
@@ -1479,7 +1639,11 @@ impl<'a> Solver<'a> {
             .views()
             .map(|observer| Self::stamp(observer, source, &mut self.stamp, &paths))
             .collect();
-        NetRoute { paths, halos }
+        NetRoute {
+            paths,
+            halos,
+            failures: Vec::new(),
+        }
     }
 
     fn stamp(grid: &Grid, source: usize, stamp: &mut [bool], paths: &[Path]) -> Vec<u32> {
@@ -3096,12 +3260,34 @@ fn emit_with_leads(
         total += net.tasks.len();
         let mut edges = Edges::new(&net.route.paths);
         if net.tasks.len() != net.route.paths.len() {
-            eprintln!(
-                "[negotiate] incomplete {}: {}/{}",
-                board.net_name_by_id[&net.id],
-                net.route.paths.len(),
-                net.tasks.len()
-            );
+            let mut counts: BTreeMap<&'static str, usize> = BTreeMap::new();
+            let trapped = net.tasks.len().saturating_sub(net.routable.len());
+            if trapped > 0 {
+                counts.insert("trapped", trapped);
+            }
+            for &(_, cause) in &net.route.failures {
+                *counts.entry(cause.label()).or_default() += 1;
+            }
+            let detail: Vec<String> = counts
+                .into_iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect();
+            if detail.is_empty() {
+                eprintln!(
+                    "[negotiate] incomplete {}: {}/{}",
+                    board.net_name_by_id[&net.id],
+                    net.route.paths.len(),
+                    net.tasks.len()
+                );
+            } else {
+                eprintln!(
+                    "[negotiate] incomplete {}: {}/{} ({})",
+                    board.net_name_by_id[&net.id],
+                    net.route.paths.len(),
+                    net.tasks.len(),
+                    detail.join(", ")
+                );
+            }
         }
         for path in &net.route.paths {
             if matches!(net.tasks[0].goal, Goal::Plane) {
@@ -3183,6 +3369,10 @@ fn net_class_patterns_match_as_kicad_reads_them() {
         ("D+", "DD", true),
         ("+3V?", "+3V3", true),
         ("/CPU/*", "/CPU/~{RESET}", true),
+        ("/CPU/~{RESET}", "/CPU/~{RESET}", true),
+        ("/CPU/~{RESET}", "/CPU/~{RST}", false),
+        ("/Clocks & CRTC/~{3CY}", "/Clocks & CRTC/~{3CY}", true),
+        ("/Address decode/~{HIADDR}", "/Address decode/~{HIADDR}", true),
         ("HT", "HT2", false),
     ];
     for (pattern, net, expected) in cases {
@@ -3191,11 +3381,14 @@ fn net_class_patterns_match_as_kicad_reads_them() {
     for refused in [
         "/IN[0..7]",
         "X{A B}",
+        "~{A B}",
+        "A{2}",
         "USB_(D)\\1",
         "(?=USB)USB.*",
-        "/CPU/~{RESET}",
         "SIG[AB&&BC]",
     ] {
         assert!(net_selector(refused).is_none(), "{refused}");
     }
+    assert!(!has_bus_group("/Address decode/~{HIADDR}"));
+    assert!(has_bus_group("BUS{A B}"));
 }

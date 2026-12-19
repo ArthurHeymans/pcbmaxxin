@@ -242,11 +242,15 @@ fn polygon_boxes(board: &Board, pitch: f64) -> std::collections::BTreeMap<(usize
         .zip(lists(items, "footprint"))
         .enumerate()
     {
-        if !fp
+        let has_custom = fp
             .pads
             .iter()
-            .any(|p| p.size_x.max(p.size_y) < pitch && p.polygon_half_size != [0., 0.])
-        {
+            .any(|p| p.size_x.max(p.size_y) < pitch && p.polygon_half_size != [0., 0.]);
+        let has_offset = fp
+            .pads
+            .iter()
+            .any(|p| p.thru_hole && p.polygon_half_size != [0., 0.]);
+        if !has_custom && !has_offset {
             continue;
         }
         // Match Board's copper-only pad indices, not raw stencil apertures.
@@ -260,13 +264,45 @@ fn polygon_boxes(board: &Board, pitch: f64) -> std::collections::BTreeMap<(usize
                 .then_some(raw)
             });
         for (pi, (p, raw)) in fp.pads.iter().zip(lands).enumerate() {
+            if raw.get(1).and_then(text) != Some(p.name.as_str()) {
+                continue;
+            }
             if !p.thru_hole
-                && raw.get(1).and_then(text) == Some(p.name.as_str())
                 && p.size_x.max(p.size_y) < pitch
                 && raw.get(3).and_then(text) == Some("custom")
                 && let Some(rect) = bounds(raw, p.size_x * 0.5, p.size_y * 0.5)
             {
                 boxes.insert((fi, pi), rect);
+            } else if p.thru_hole
+                && raw.get(3).and_then(text) != Some("custom")
+                && let Some(offset) = lists(raw, "drill")
+                    .flat_map(|d| lists(d, "offset"))
+                    .next()
+                && let (Some(ox), Some(oy)) = (
+                    offset.get(1).and_then(text).and_then(|s| s.parse::<f64>().ok()),
+                    offset.get(2).and_then(text).and_then(|s| s.parse::<f64>().ok()),
+                )
+            {
+                let (dx, dy) = lists(raw, "rect_delta")
+                    .next()
+                    .and_then(|d| {
+                        Some((
+                            d.get(1).and_then(text)?.parse::<f64>().ok()?,
+                            d.get(2).and_then(text)?.parse::<f64>().ok()?,
+                        ))
+                    })
+                    .unwrap_or((0., 0.));
+                let hx = p.size_x * 0.5 + dy.abs() * 0.5;
+                let hy = p.size_y * 0.5 + dx.abs() * 0.5;
+                boxes.insert(
+                    (fi, pi),
+                    Rect {
+                        x0: ox - hx,
+                        y0: oy - hy,
+                        x1: ox + hx,
+                        y1: oy + hy,
+                    },
+                );
             }
         }
     }
