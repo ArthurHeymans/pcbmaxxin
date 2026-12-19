@@ -262,11 +262,13 @@ See [the routing checks](benchmarks/README.md) for pinned inputs and the pass cr
   --quality --protect-net /RCLK --json
 ```
 
-`--quality` requires KiCad 10 on `PATH`, fixed placement, a new output file and an unrouted board without pours or a custom `.kicad_dru`. Use it separately from classic, checkpoints, plane feedback and `--pair-gap`. It runs the ordinary negotiated solver first. A second solve charges roughly 4 mm of planar travel per new drill instead of 2 mm. Cleanup retries whole nets against fixed copper, can attach a pin to an existing branch and can move up to three blocking nets together. `--rounds` applies to each negotiation, not the total run.
+`--quality` requires KiCad 10 on `PATH`, fixed placement, a new output file and an unrouted board without a custom `.kicad_dru`. KiCad refills board-level copper zones on the input and each candidate it checks. The export keeps the winning fill polygons, not the input's cached copper. Each zone must have a unique ID that survives the refill. Quality mode does not repair split planes.
+
+Use it separately from classic, checkpoints, plane feedback and `--pair-gap`. It runs the ordinary negotiated solver first. A second solve charges roughly 4 mm of planar travel per new drill instead of 2 mm. Cleanup retries whole nets against fixed copper, can attach a pin to an existing branch and can move up to three blocking nets together. `--rounds` applies to each negotiation, not the total run.
 
 When the ordinary route passes, a replacement must have fewer vias, at most 5% more trace length and no new KiCad findings. If it fails those checks, Ocean tries cleaning up the ordinary route and otherwise keeps it. `--protect-net` takes an exact net name and can be repeated. It prevents extra vias on that net relative to a clean ordinary route, not a change of path. Ocean also watches recognized pairs and common interface and clock names. Other nets can gain vias. This is not a timing, current or return-path constraint.
 
-If the ordinary route fails, Ocean can retry with the grid aligned to a dense pad row or with short full-width leads near pad ends. These recovery routes have no clean baseline for via or length limits. Every published route must pass KiCad refill with no opens, errors, dangling copper or net conflicts. `quality.selected` identifies the winner. `quality.baseline` is null for a recovery. `quality.result` reports via count and planar length. If nothing passes, the command fails without exporting a board.
+If the ordinary route fails, Ocean can retry with the grid aligned to a dense pad row or with short full-width leads near pad ends. These recovery routes have no clean baseline for via or length limits. Every published route must pass KiCad refill with no opens or net conflicts and no new errors or dangling copper relative to the unrouted board. `quality.selected` identifies the winner. `quality.baseline` is null for a recovery. `quality.result` reports via count and planar length. If nothing passes, the command fails without exporting a board.
 
 ## Project rules and output safety
 

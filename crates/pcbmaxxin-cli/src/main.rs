@@ -163,7 +163,7 @@ enum Cmd {
         gpu_wave: bool,
         #[arg(long, value_enum, default_value_t = Solver::Auto)]
         solver: Solver,
-        /// Compare verified via-saving routes and retry dense pad rows (unrouted boards without pours).
+        /// Compare verified via-saving routes on unrouted boards, refilling any pours with KiCad.
         #[arg(long, conflicts_with_all = ["plane_feedback", "plane_snapshot", "auto_feedback", "checkpoint", "resume", "gpu_wave", "escape_shift_mm", "pair_gap"])]
         quality: bool,
         /// Reject extra vias on this net versus a clean baseline. Repeat for more nets.

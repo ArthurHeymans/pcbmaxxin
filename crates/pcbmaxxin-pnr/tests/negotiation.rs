@@ -58,6 +58,29 @@ fn quality_keeps_a_clean_planar_solution_and_rejects_routed_input() {
 
 #[test]
 #[ignore = "requires kicad-cli with zone refill support"]
+fn quality_exports_the_refilled_inner_plane() {
+    use pcbmaxxin_pnr::ocean::negotiated::quality;
+    let file = Path::new("tests/fixtures/ulx3s-plane.kicad_pcb");
+    let mut board = Board::load(file).unwrap();
+    let version = board.doc.ast().version;
+    assert!(board.saved_fills().is_empty());
+    let rules = Rules::for_project(&board, &Knobs::default(), file, 0.1, false).unwrap();
+    quality::route(&mut board, &rules, file, 4, &[]).unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("routed.kicad_pcb");
+    board.save(&out).unwrap();
+    let routed = Board::load(&out).unwrap();
+    assert_eq!(routed.doc.ast().version, version);
+    assert!(routed.saved_fills().iter().any(|(net, fill)| {
+        net == "GND" && fill.layer == "In2.Cu" && fill.contains_disk(150., 80., 0.5)
+    }));
+    let report = pcbmaxxin_pnr::run_kicad_drc(&out).unwrap();
+    assert_eq!(report.unconnected_count, 0);
+}
+
+#[test]
+#[ignore = "requires kicad-cli with zone refill support"]
 fn opposite_face_ground_lands_need_a_stitching_via() {
     // ULX3S C54 and C59 with their actual pad stacks and ground zone.
     let file = Path::new("tests/fixtures/ulx3s-plane.kicad_pcb");

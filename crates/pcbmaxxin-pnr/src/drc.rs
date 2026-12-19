@@ -206,7 +206,7 @@ fn isolated_check(path: &Path) -> Result<Checked, PnrError> {
             std::fs::copy(rules, copy.with_extension(ext)).map_err(io)?;
         }
     }
-    check(&copy, false)
+    check(&copy)
 }
 
 pub fn score_report(board: &Path) -> Result<serde_json::Value, PnrError> {
@@ -237,23 +237,30 @@ pub fn compare(before: &Path, after: &Path) -> Result<serde_json::Value, PnrErro
 
 /// Run `kicad-cli pcb drc --format json` and parse violation counts.
 pub fn run_kicad_drc(board_path: &Path) -> Result<DrcReport, PnrError> {
-    Ok(check(board_path, false)?.report)
+    Ok(check(board_path)?.report)
 }
 
-/// The caller must pass a scratch copy. KiCad rewrites the document on refill.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Refill {
+    ReportOnly,
+    /// KiCad rewrites the board. Only use on a scratch copy.
+    SaveBoard,
+}
+
 pub(crate) fn refill_copy(path: &Path) -> Result<Checked, PnrError> {
-    check(path, true)
+    run_check_with_timeout(path, Refill::SaveBoard, false, Duration::from_secs(90))
 }
 
-pub(crate) fn check(board_path: &Path, save: bool) -> Result<Checked, PnrError> {
-    run_check_with_timeout(board_path, save, false, Duration::from_secs(90))
+pub(crate) fn check(board_path: &Path) -> Result<Checked, PnrError> {
+    run_check_with_timeout(board_path, Refill::ReportOnly, false, Duration::from_secs(90))
 }
 
 pub(crate) fn check_routes_until(
     board_path: &Path,
     timeout: Duration,
+    refill: Refill,
 ) -> Result<Checked, PnrError> {
-    run_check_with_timeout(board_path, false, true, timeout)
+    run_check_with_timeout(board_path, refill, true, timeout)
 }
 
 fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<Output, PnrError> {
@@ -344,12 +351,12 @@ fn drc_cli_flags() -> (bool, bool) {
 
 fn run_check_with_timeout(
     board_path: &Path,
-    save: bool,
+    refill: Refill,
     all_tracks: bool,
     timeout: Duration,
 ) -> Result<Checked, PnrError> {
     let (supports_refill, supports_save) = drc_cli_flags();
-    if save && (!supports_refill || !supports_save) {
+    if refill == Refill::SaveBoard && (!supports_refill || !supports_save) {
         let board =
             pcbmaxxin_core::Board::load(board_path).map_err(|e| PnrError::Drc(e.to_string()))?;
         if board.doc.ast().zones.iter().any(|z| !z.has_keepout) {
@@ -364,7 +371,7 @@ fn run_check_with_timeout(
     cmd.args(["pcb", "drc", "--format", "json", "--severity-all"])
         .args(supports_refill.then_some("--refill-zones"))
         .args(all_tracks.then_some("--all-track-errors"))
-        .args((save && supports_refill && supports_save).then_some("--save-board"))
+        .args((refill == Refill::SaveBoard && supports_refill && supports_save).then_some("--save-board"))
         .arg("-o")
         .arg(&tmp)
         .arg(board_path);
