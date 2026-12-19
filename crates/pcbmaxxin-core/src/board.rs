@@ -531,7 +531,7 @@ impl Board {
         let net_name_by_id: HashMap<u32, String> =
             nets.iter().map(|n| (n.id, n.name.clone())).collect();
         let (zone_layers_by_net, pours) =
-            extract_zone_layers_from_cst(doc.cst().nodes.first(), &net_id_by_name);
+            extract_zone_layers_from_cst(doc.cst().nodes.first(), &net_id_by_name)?;
         let keepouts = extract_keepouts_from_cst(doc.cst().nodes.first());
 
         let mut segments = Vec::with_capacity(ast.segments.len());
@@ -1275,7 +1275,9 @@ impl Board {
                             atom: Atom::Quoted(name),
                             ..
                         }) => names.get(name.as_str()).copied(),
-                        Some(n) => atom_str(n).and_then(|s| s.parse().ok()),
+                        Some(n) => atom_str(n)
+                            .and_then(|s| s.parse::<i32>().ok())
+                            .and_then(parse_net_code),
                         None => Some(0),
                     }
                     .ok_or_else(mismatch)?;
@@ -1855,11 +1857,11 @@ type ZoneMap = (HashMap<u32, Vec<String>>, HashMap<u32, Vec<Pour>>);
 fn extract_zone_layers_from_cst(
     root: Option<&Node>,
     net_id_by_name: &HashMap<String, u32>,
-) -> ZoneMap {
+) -> Result<ZoneMap, CoreError> {
     let mut map: HashMap<u32, Vec<String>> = HashMap::new();
     let mut pours: HashMap<u32, Vec<Pour>> = HashMap::new();
     let Some(Node::List { items, .. }) = root else {
-        return (map, pours);
+        return Ok((map, pours));
     };
     for node in items {
         if list_head(node) != Some("zone") {
@@ -1921,12 +1923,20 @@ fn extract_zone_layers_from_cst(
                                 ..
                             }) => {
                                 if let Ok(code) = tok.parse::<i32>() {
-                                    if let Ok(id) = net_code_to_id(code)
-                                        && id > 0
-                                        && net_id == 0
-                                    {
+                                    let id = net_code_to_id(code)?;
+                                    if id > 0 && net_id == 0 {
                                         net_id = id;
                                     }
+                                } else if tok
+                                    .strip_prefix('-')
+                                    .unwrap_or(tok)
+                                    .bytes()
+                                    .all(|b| b.is_ascii_digit())
+                                    && !tok.is_empty()
+                                {
+                                    return Err(CoreError::Board(format!(
+                                        "invalid KiCad zone net code: {tok}"
+                                    )));
                                 } else if let Some(&id) = net_id_by_name.get(tok) {
                                     net_id = id;
                                 }
@@ -1968,7 +1978,7 @@ fn extract_zone_layers_from_cst(
             }
         }
     }
-    (map, pours)
+    Ok((map, pours))
 }
 
 fn custom_pad_bounds(root: Option<&Node>) -> HashMap<(usize, usize), [f64; 2]> {
@@ -2375,6 +2385,13 @@ mod tests {
   (net -1 "BAD")
 )"#;
         assert!(load_str("negative-code", bad).is_err());
+
+        let bad_zone = r#"(kicad_pcb (version 20240108) (generator "pcbnew")
+  (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+  (zone (net 4294967295) (layer "F.Cu")
+    (polygon (pts (xy 0 0) (xy 10 0) (xy 10 10) (xy 0 10))))
+)"#;
+        assert!(load_str("overflow-zone", bad_zone).is_err());
     }
 }
 

@@ -6,6 +6,7 @@ use pcbmaxxin_core::{Board, Rect, Side};
 use std::sync::Arc;
 
 pub(super) const WALL: u32 = u32::MAX;
+const _: () = assert!(pcbmaxxin_core::board::MAX_NET_ID < WALL);
 
 #[derive(Default, Clone, Copy)]
 pub(super) struct Cell {
@@ -72,16 +73,7 @@ impl Step {
     }
 
     pub(super) fn from_cells(grid: &Grid, a: usize, b: usize) -> Option<Self> {
-        if a / grid.area != b / grid.area {
-            return None;
-        }
-        let (axy, bxy) = (a % grid.area, b % grid.area);
-        let dx = (bxy % grid.nx) as isize - (axy % grid.nx) as isize;
-        let dy = (bxy / grid.nx) as isize - (axy / grid.nx) as isize;
-        if dx.abs() > 1 || dy.abs() > 1 {
-            return None;
-        }
-        Self::canonical(a, b, dx, dy)
+        step_from_indices(grid.nx, grid.area, a, b)
     }
 
     pub(super) fn midpoint(self, grid: &Grid) -> Point {
@@ -407,6 +399,61 @@ pub(super) struct Grid {
     sources: Vec<Stencil>,
 }
 
+fn step_from_indices(nx: usize, area: usize, a: usize, b: usize) -> Option<Step> {
+    if nx == 0 || area == 0 || a / area != b / area {
+        return None;
+    }
+    let (axy, bxy) = (a % area, b % area);
+    let dx = isize::try_from(bxy % nx).ok()? - isize::try_from(axy % nx).ok()?;
+    let dy = isize::try_from(bxy / nx).ok()? - isize::try_from(axy / nx).ok()?;
+    if dx.abs() > 1 || dy.abs() > 1 {
+        return None;
+    }
+    Step::canonical(a, b, dx, dy)
+}
+
+fn grid_dims(
+    width: f64,
+    height: f64,
+    pitch: f64,
+    layers: usize,
+) -> Option<(usize, usize, usize, usize)> {
+    const MAX_HOLES: usize = 16_000_000;
+    if !(2..=8).contains(&layers)
+        || !pitch.is_finite()
+        || pitch <= 0.
+        || !width.is_finite()
+        || !height.is_finite()
+        || width < 0.
+        || height < 0.
+    {
+        return None;
+    }
+    let nx_f = (width / pitch).ceil();
+    let ny_f = (height / pitch).ceil();
+    if !nx_f.is_finite()
+        || !ny_f.is_finite()
+        || nx_f < 0.
+        || ny_f < 0.
+        || nx_f >= MAX_HOLES as f64
+        || ny_f >= MAX_HOLES as f64
+    {
+        return None;
+    }
+    let nx = (nx_f as usize).checked_add(1)?;
+    let ny = (ny_f as usize).checked_add(1)?;
+    let area = nx.checked_mul(ny)?;
+    let holes = area.checked_mul(layers)?;
+    (nx >= 4 && ny >= 4 && holes <= MAX_HOLES).then_some((nx, ny, area, holes))
+}
+
+#[inline]
+fn offset_xy_index(x: isize, y: isize, nx: usize, ny: usize, dx: isize, dy: isize) -> Option<usize> {
+    let xx = usize::try_from(x.checked_add(dx)?).ok()?;
+    let yy = usize::try_from(y.checked_add(dy)?).ok()?;
+    (xx < nx && yy < ny).then(|| yy * nx + xx)
+}
+
 /// Merge sorted class profiles, each with its net count, into at most
 /// `budget` views of neighbours. Pick the grouping that widens the fewest
 /// nets the least. Returns the views and the view of each profile.
@@ -589,13 +636,8 @@ impl Grid {
             return None;
         }
         let pitch = rules.pitch;
-        let nx = (board.outline.width() / pitch).ceil() as usize + 1;
-        let ny = (board.outline.height() / pitch).ceil() as usize + 1;
-        let area = nx.checked_mul(ny)?;
-        let holes = area.checked_mul(layers.len())?;
-        if nx < 4 || ny < 4 || holes > 16_000_000 {
-            return None;
-        }
+        let (nx, ny, area, holes) =
+            grid_dims(board.outline.width(), board.outline.height(), pitch, layers.len())?;
         // Fit the routing lattice to pad rows, not to the location of the
         // surrounding sheet. Keep the two axes independent.
         let phases = Self::pad_phase(board, pitch);
@@ -1431,11 +1473,9 @@ impl Grid {
             &stencil.wire
         };
         for &(dx, dy, wire) in offsets {
-            let (xx, yy) = ((x + dx) as usize, (y + dy) as usize);
-            if xx >= self.nx || yy >= self.ny {
+            let Some(at) = offset_xy_index(x, y, self.nx, self.ny, dx, dy) else {
                 continue;
-            }
-            let at = yy * self.nx + xx;
+            };
             f(self.holes + at);
             if wire {
                 if via {
@@ -1614,6 +1654,105 @@ mod tests {
         assert!(probe_wall.contains(Resource::Wire(f)));
         assert!(!probe_wall.contains(Resource::Step(ef_step)));
     }
+
+    #[test]
+    fn stencil_fringe_matches_union_of_consecutive_full_stamps() {
+        use std::collections::BTreeSet;
+        let file = Path::new("tests/fixtures/rectangle.kicad_pcb");
+        let board = Board::load(file).unwrap();
+        let rules = Rules::for_project(&board, &Knobs::default(), file, 0.08, false).unwrap();
+        let narrow = Profile { width: 0.15, diameter: 0.5, drill: 0.25, gap: 0.15 };
+        let wide = Profile { width: 0.40, diameter: 0.8, drill: 0.40, gap: 0.25 };
+        for (source, observer) in [(narrow, narrow), (narrow, wide), (wide, narrow)] {
+            let stencil = Stencil::new(0.08, &rules, source, observer);
+            let stamp_at = |offsets: &[(isize, isize, bool)], ox: isize, oy: isize| {
+                let mut drills = BTreeSet::new();
+                let mut wires = BTreeSet::new();
+                for &(dx, dy, wire) in offsets {
+                    drills.insert((ox + dx, oy + dy));
+                    if wire {
+                        wires.insert((ox + dx, oy + dy));
+                    }
+                }
+                (wires, drills)
+            };
+            let (base_w, base_d) = stamp_at(&stencil.wire, 0, 0);
+            for dy in -1isize..=1 {
+                for dx in -1isize..=1 {
+                    let fringe = &stencil.fringe[(4 + dx + 3 * dy) as usize];
+                    let (step_w, step_d) = stamp_at(&stencil.wire, dx, dy);
+                    let expected_w: BTreeSet<_> = base_w.union(&step_w).copied().collect();
+                    let expected_d: BTreeSet<_> = base_d.union(&step_d).copied().collect();
+                    let (fringe_w, fringe_d) = stamp_at(fringe, dx, dy);
+                    let got_w: BTreeSet<_> = base_w.union(&fringe_w).copied().collect();
+                    let got_d: BTreeSet<_> = base_d.union(&fringe_d).copied().collect();
+                    assert_eq!(got_w, expected_w, "wire mismatch for step ({dx}, {dy})");
+                    assert_eq!(got_d, expected_d, "drill mismatch for step ({dx}, {dy})");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn merge_views_matches_exhaustive_contiguous_partitions() {
+        let profile = |width| Profile { width, diameter: 0.7, drill: 0.3, gap: 0.2 };
+        let profiles = [
+            (profile(0.20), 5),
+            (profile(0.25), 20),
+            (profile(0.40), 3),
+            (profile(0.75), 12),
+            (profile(1.20), 1),
+        ];
+        let waste_of = |slice: &[(Profile, usize)]| {
+            let top = slice.iter().fold(slice[0].0, |a, &(b, _)| a.max(b));
+            slice
+                .iter()
+                .map(|&(p, nets)| {
+                    nets as f64 * (top.width - p.width + top.gap - p.gap + top.diameter - p.diameter)
+                })
+                .sum::<f64>()
+        };
+        let n = profiles.len();
+        for budget in 1..=n {
+            let (views, of) = merge_views(&profiles, budget);
+            assert!(!views.is_empty() && views.len() <= budget);
+            assert_eq!(of.len(), n);
+            for (i, &(p, _)) in profiles.iter().enumerate() {
+                assert!(of[i] < views.len());
+                assert_eq!(views[of[i]].max(p), views[of[i]]);
+            }
+            // Compute actual waste of the returned contiguous grouping.
+            let mut got_waste = 0.;
+            let mut start = 0;
+            while start < n {
+                let g = of[start];
+                let mut end = start;
+                while end < n && of[end] == g {
+                    end += 1;
+                }
+                got_waste += waste_of(&profiles[start..end]);
+                start = end;
+            }
+            // Enumerate all contiguous partitions into at most `budget` groups.
+            let mut best_waste = f64::INFINITY;
+            for mask in 0u32..(1 << (n - 1)) {
+                if mask.count_ones() as usize + 1 > budget {
+                    continue;
+                }
+                let mut total = 0.;
+                let mut lo = 0;
+                for i in 0..n - 1 {
+                    if (mask & (1 << i)) != 0 {
+                        total += waste_of(&profiles[lo..=i]);
+                        lo = i + 1;
+                    }
+                }
+                total += waste_of(&profiles[lo..n]);
+                best_waste = best_waste.min(total);
+            }
+            assert!((got_waste - best_waste).abs() <= 1e-12, "budget={budget}: {got_waste} vs {best_waste}");
+        }
+    }
 }
 
 #[cfg(kani)]
@@ -1621,7 +1760,7 @@ mod proofs {
     use super::*;
 
     #[kani::proof]
-    fn block_owner_forms_bounded_lattice() {
+    fn block_owner_is_monotonic_join() {
         let init: u32 = kani::any();
         let a: u32 = kani::any();
         let b: u32 = kani::any();
@@ -1642,6 +1781,24 @@ mod proofs {
         block_owner(&mut twice, a);
         assert_eq!(once, twice);
 
+        // Open cell acquires a valid net owner.
+        if a != 0 && a != WALL {
+            let mut open = 0;
+            block_owner(&mut open, a);
+            assert_eq!(open, a);
+
+            // Same-owner blocking preserves ownership.
+            let mut same = a;
+            block_owner(&mut same, a);
+            assert_eq!(same, a);
+        }
+
+        // Monotonicity: once non-zero, never clears or switches to a different valid net.
+        if init != 0 {
+            assert_ne!(once, 0);
+            assert!(once == init || once == WALL);
+        }
+
         // WALL is absorbing.
         let mut wall = WALL;
         block_owner(&mut wall, a);
@@ -1655,6 +1812,85 @@ mod proofs {
         // Distinct valid nonzero owners produce WALL.
         if init != 0 && init != WALL && a != 0 && a != WALL && init != a {
             assert_eq!(once, WALL);
+        }
+    }
+
+    #[kani::proof]
+    fn grid_dims_bounds_and_overflow_freedom() {
+        let width: f64 = kani::any();
+        let height: f64 = kani::any();
+        let pitch: f64 = kani::any();
+        let layers: usize = kani::any();
+        if let Some((nx, ny, area, holes)) = grid_dims(width, height, pitch, layers) {
+            assert!((2..=8).contains(&layers));
+            assert!(pitch.is_finite() && pitch > 0.);
+            assert!(width.is_finite() && width >= 0.);
+            assert!(height.is_finite() && height >= 0.);
+            assert!(nx >= 4 && ny >= 4);
+            assert_eq!(area, nx * ny);
+            assert_eq!(holes, area * layers);
+            assert!(holes <= 16_000_000);
+        }
+    }
+
+    #[kani::proof]
+    fn step_from_indices_symmetric_and_rejects_bad_pairs() {
+        const NX: usize = 5;
+        const NY: usize = 5;
+        const LAYERS: usize = 3;
+        const AREA: usize = NX * NY;
+        const HOLES: usize = AREA * LAYERS;
+        let a: usize = kani::any();
+        let b: usize = kani::any();
+        kani::assume(a < HOLES && b < HOLES);
+
+        let ab = step_from_indices(NX, AREA, a, b);
+        let ba = step_from_indices(NX, AREA, b, a);
+        assert_eq!(ab, ba);
+
+        let (la, axy) = (a / AREA, a % AREA);
+        let (lb, bxy) = (b / AREA, b % AREA);
+        let dx = (bxy % NX) as isize - (axy % NX) as isize;
+        let dy = (bxy / NX) as isize - (axy / NX) as isize;
+        let adjacent = la == lb && a != b && dx.abs() <= 1 && dy.abs() <= 1;
+        assert_eq!(ab.is_some(), adjacent);
+        if let Some(step) = ab {
+            assert!(step.from < HOLES);
+            assert_eq!(step.from / AREA, la);
+            assert!(step.from == a || step.from == b);
+        }
+    }
+
+    #[kani::proof]
+    fn offset_xy_index_in_bounds_and_resource_bank_safe() {
+        const NX: usize = 9;
+        const NY: usize = 7;
+        const LAYERS: usize = 3;
+        const AREA: usize = NX * NY;
+        const HOLES: usize = AREA * LAYERS;
+        let layer: usize = kani::any();
+        kani::assume(layer < LAYERS);
+        let x: usize = kani::any();
+        let y: usize = kani::any();
+        kani::assume(x < NX && y < NY);
+        let dx: isize = kani::any();
+        let dy: isize = kani::any();
+        kani::assume((-16..=16).contains(&dx) && (-16..=16).contains(&dy));
+
+        let center = y * NX + x;
+        let id = layer * AREA + center;
+        let res = offset_xy_index(x as isize, y as isize, NX, NY, dx, dy);
+        let sx = x as isize + dx;
+        let sy = y as isize + dy;
+        let inside = sx >= 0 && sx < NX as isize && sy >= 0 && sy < NY as isize;
+        assert_eq!(res.is_some(), inside);
+        if let Some(at) = res {
+            assert!(at < AREA);
+            // Drill resource bank.
+            assert!(HOLES + at >= HOLES && HOLES + at < HOLES + AREA);
+            // Wire resource bank on the same layer.
+            let wire_idx = id - center + at;
+            assert!(wire_idx < HOLES && wire_idx / AREA == layer);
         }
     }
 }
