@@ -311,10 +311,22 @@ pub(super) struct Stencil {
     drill: Vec<(isize, isize, bool)>,
 }
 
+fn stencil_radius(reach: f64, pitch: f64) -> Option<isize> {
+    const MAX_RADIUS: f64 = 1024.0;
+    if !reach.is_finite() || !pitch.is_finite() || pitch <= 0. || reach < 0. {
+        return None;
+    }
+    let cells = (reach / pitch).ceil();
+    if !cells.is_finite() || cells > MAX_RADIUS {
+        return None;
+    }
+    Some(cells as isize + 1)
+}
+
 impl Stencil {
     /// What `source` copper reserves on a grid that routes `observer`.
     /// Two nets keep the larger gap; hole clearance applies to each drill.
-    fn new(pitch: f64, rules: &Rules, source: Profile, observer: Profile) -> Self {
+    fn new(pitch: f64, rules: &Rules, source: Profile, observer: Profile) -> Option<Self> {
         let gap = source.gap.max(observer.gap);
         let hole = rules.hole_clearance;
         let land = |p: Profile| (p.diameter * 0.5 + gap).max(p.drill * 0.5 + hole);
@@ -327,7 +339,7 @@ impl Stencil {
             .max((observer.diameter + source.drill) * 0.5 + hole)
             .max((source.drill + observer.drill) * 0.5 + rules.drill_spacing);
         let reach = [track_track, track_via, via_track, via_via].into_iter().fold(0., f64::max);
-        let range = (reach / pitch).ceil() as isize + 1;
+        let range = stencil_radius(reach, pitch)?;
         let mut stencil = Self::default();
         for y in -range..=range {
             for x in -range..=range {
@@ -364,7 +376,7 @@ impl Stencil {
                 }
             }
         }
-        stencil
+        Some(stencil)
     }
 }
 
@@ -542,13 +554,16 @@ impl Grid {
             grid.wider[of[i]].members.push(id);
         }
         let profiles: Vec<_> = grid.views().map(|g| g.profile).collect();
-        let stencils = |view: &Grid| {
+        let stencils = |view: &Grid| -> Option<Vec<Stencil>> {
             let observer = view.profile;
-            profiles.iter().map(|&source| Stencil::new(view.pitch, rules, source, observer)).collect()
+            profiles
+                .iter()
+                .map(|&source| Stencil::new(view.pitch, rules, source, observer))
+                .collect()
         };
-        grid.sources = stencils(&grid);
+        grid.sources = stencils(&grid)?;
         for i in 0..grid.wider.len() {
-            grid.wider[i].sources = stencils(&grid.wider[i]);
+            grid.wider[i].sources = stencils(&grid.wider[i])?;
         }
         Some(grid)
     }
@@ -1050,7 +1065,7 @@ impl Grid {
                 return None;
             }
         }
-        grid.stencil = Stencil::new(pitch, rules, profile, profile);
+        grid.stencil = Stencil::new(pitch, rules, profile, profile)?;
         grid.cells = cells;
         grid.solid = solid;
         grid.steps = Arc::new(steps);
@@ -1664,7 +1679,7 @@ mod tests {
         let narrow = Profile { width: 0.15, diameter: 0.5, drill: 0.25, gap: 0.15 };
         let wide = Profile { width: 0.40, diameter: 0.8, drill: 0.40, gap: 0.25 };
         for (source, observer) in [(narrow, narrow), (narrow, wide), (wide, narrow)] {
-            let stencil = Stencil::new(0.08, &rules, source, observer);
+            let stencil = Stencil::new(0.08, &rules, source, observer).unwrap();
             let stamp_at = |offsets: &[(isize, isize, bool)], ox: isize, oy: isize| {
                 let mut drills = BTreeSet::new();
                 let mut wires = BTreeSet::new();
@@ -1899,6 +1914,17 @@ mod proofs {
             // Wire resource bank on the same layer.
             let wire_idx = id - center + at;
             assert!(wire_idx < HOLES && wire_idx / AREA == layer);
+        }
+    }
+
+    #[kani::proof]
+    fn stencil_radius_bounded_and_overflow_free() {
+        let reach: f64 = kani::any();
+        let pitch: f64 = kani::any();
+        if let Some(r) = stencil_radius(reach, pitch) {
+            assert!(reach.is_finite() && reach >= 0.);
+            assert!(pitch.is_finite() && pitch > 0.);
+            assert!((1..=1025).contains(&r));
         }
     }
 }

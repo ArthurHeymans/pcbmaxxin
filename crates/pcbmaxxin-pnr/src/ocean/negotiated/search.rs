@@ -353,6 +353,8 @@ impl Search {
     }
     #[inline]
     fn step(&mut self, from: usize, to: usize, cost: u32, heuristic: u32) {
+        // `u32::MAX` is the unseen sentinel, so saturated intermediate costs
+        // are intentionally treated as unreachable and never enter the frontier.
         if cost < self.cost[to] {
             if self.cost[to] == u32::MAX {
                 self.touched.push(to as u32);

@@ -355,20 +355,50 @@ impl Board {
             })
             .collect();
 
-        let mut nets = Vec::with_capacity(ast.nets.len());
-        for n in &ast.nets {
-            if let Some(code) = n.code {
-                nets.push(Net {
-                    id: net_code_to_id(code)?,
-                    name: n.name.clone().unwrap_or_default(),
-                });
+        let mut nets = Vec::new();
+        let mut net_id_by_name: HashMap<String, u32> = HashMap::new();
+        let mut quoted_top_level_nets: Vec<String> = Vec::new();
+        // Read top-level (net ...) declarations from the CST because kiutils_kicad
+        // strips quotes when parsing codes, turning KiCad 10 `(net "123")` into code 123.
+        if let Some(Node::List { items, .. }) = doc.cst().nodes.first() {
+            for net_node in children(items, "net") {
+                match net_node.get(1) {
+                    Some(Node::Atom {
+                        atom: Atom::Quoted(name),
+                        ..
+                    }) => {
+                        if !name.is_empty() {
+                            quoted_top_level_nets.push(name.clone());
+                        }
+                    }
+                    Some(Node::Atom {
+                        atom: Atom::Symbol(tok),
+                        ..
+                    }) => {
+                        if let Ok(code) = tok.parse::<i32>() {
+                            let id = net_code_to_id(code)?;
+                            let name = net_node
+                                .get(2)
+                                .and_then(atom_str)
+                                .unwrap_or_default()
+                                .to_owned();
+                            if !name.is_empty() {
+                                net_id_by_name.insert(name.clone(), id);
+                            }
+                            nets.push(Net { id, name });
+                        } else {
+                            let digits = tok.strip_prefix('-').unwrap_or(tok);
+                            if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                                return Err(CoreError::Board(format!(
+                                    "invalid KiCad net code: {tok}"
+                                )));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
-        let mut net_id_by_name: HashMap<String, u32> = nets
-            .iter()
-            .filter(|n| !n.name.is_empty())
-            .map(|n| (n.name.clone(), n.id))
-            .collect();
         let mut next_net_id: u32 = nets
             .iter()
             .map(|n| n.id)
@@ -390,6 +420,9 @@ impl Board {
             });
             Ok(id)
         };
+        for name in quoted_top_level_nets {
+            intern_net(&name)?;
+        }
 
         // Extract per-footprint courtyard extents and KiCad 10 string pad nets from the lossless CST.
         let cst_courtyards = extract_courtyards_from_cst(doc.cst().nodes.first());
@@ -1793,8 +1826,9 @@ impl Pour {
                 for (offset, row) in rows[lo..hi].iter_mut().enumerate() {
                     let y = y0 + (lo + offset) as f64 * pitch;
                     if (b > y) != (v > y) {
-                        let cut = a + (u - a) * (y - b) / (v - b);
-                        if cut.is_finite() {
+                        let t = (y - b) / (v - b);
+                        let cut = a * (1.0 - t) + u * t;
+                        if !cut.is_nan() {
                             row.push(cut);
                         }
                     }
@@ -2418,8 +2452,11 @@ mod tests {
         };
         let board = r#"(kicad_pcb (version 20260206) (generator "pcbnew")
   (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+  (net "123")
+  (net "-1")
   (footprint "R" (layer "F.Cu") (at 0 0)
-    (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net "123")))
+    (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net "123"))
+    (pad "2" smd rect (at 2 0) (size 1 1) (layers "F.Cu") (net "-1")))
   (segment (start 0 0) (end 1 0) (width 0.2) (layer "F.Cu") (net "123"))
   (via (at 1 0) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net "123"))
   (zone (net "123") (layer "F.Cu")
@@ -2433,6 +2470,11 @@ mod tests {
         assert_eq!(parsed.segments[0].net_id, pad_id);
         assert_eq!(parsed.vias[0].net_id, pad_id);
         assert!(parsed.zone_layers_by_net.contains_key(&pad_id));
+        let neg_id = parsed.footprints[0].pads[1].net_id;
+        assert_ne!(neg_id, 0);
+        assert_ne!(neg_id, pad_id);
+        assert_eq!(parsed.net_name_by_id[&neg_id], "-1");
+        assert_eq!(parsed.nets.len(), 2);
 
         let bad = r#"(kicad_pcb (version 20240108) (generator "pcbnew")
   (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
@@ -2494,6 +2536,15 @@ mod tests {
         assert_eq!(clip_span(0.5, 1e308, 0.0, 1.0, 10), (1, 10));
         assert_eq!(clip_rows(-5.0, 1e308, 0.0, 1e-10, 10), (0, 10));
         assert_eq!(clip_rows(5e-10, 1e308, 0.0, 1e-10, 10), (5, 10));
+        // Finite triangle whose huge x-span used to overflow `(u - a) * (y - b) / (v - b)`.
+        let tri = Pour {
+            layer: "F.Cu".into(),
+            priority: 0,
+            contours: vec![vec![(0.0, 0.0), (1e308, 10.0), (0.0, 10.0)]],
+        };
+        let mut row_pixels = vec![false; 10 * 5];
+        tri.rasterize((0.0, 0.0), 1.0, 10, &mut row_pixels);
+        assert!(row_pixels[2 * 10..3 * 10].iter().all(|&p| p));
     }
 }
 
