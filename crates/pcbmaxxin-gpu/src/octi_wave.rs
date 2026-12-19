@@ -30,6 +30,7 @@ pub struct GpuOctiWaveResult {
 }
 
 #[cfg(not(feature = "gpu"))]
+#[allow(clippy::too_many_arguments)]
 pub fn run_gpu_octi_wave_batch(
     _nx: u32,
     _ny: u32,
