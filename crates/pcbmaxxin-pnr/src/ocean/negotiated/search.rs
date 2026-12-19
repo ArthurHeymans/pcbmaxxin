@@ -233,22 +233,26 @@ impl FixedCenters {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum RouteFailure {
     BudgetZero,
+    BudgetExhausted,
     NoStartCell,
     Deadline,
     ExpansionCap,
     Unreachable,
     DrillSpacing,
+    KeepoutDrop,
 }
 
 impl RouteFailure {
     pub(super) fn label(self) -> &'static str {
         match self {
             Self::BudgetZero => "budget_zero",
+            Self::BudgetExhausted => "budget_exhausted",
             Self::NoStartCell => "no_start",
             Self::Deadline => "deadline",
             Self::ExpansionCap => "expansion_cap",
             Self::Unreachable => "unreachable",
             Self::DrillSpacing => "drill_spacing",
+            Self::KeepoutDrop => "keepout_drop",
         }
     }
 }
@@ -386,7 +390,11 @@ impl Search {
     ) -> Result<Path, RouteFailure> {
         let limit = rules.expansions.min(self.remaining);
         if limit == 0 {
-            return Err(RouteFailure::BudgetZero);
+            return Err(if self.remaining == 0 {
+                RouteFailure::BudgetExhausted
+            } else {
+                RouteFailure::BudgetZero
+            });
         }
         self.heap.clear();
         for i in self.touched.drain(..) {
@@ -611,7 +619,9 @@ impl Search {
             return Err(RouteFailure::Deadline);
         }
         let Some((mut id, plane)) = end else {
-            return Err(if expanded == limit {
+            return Err(if self.remaining == 0 {
+                RouteFailure::BudgetExhausted
+            } else if expanded == limit {
                 RouteFailure::ExpansionCap
             } else {
                 RouteFailure::Unreachable

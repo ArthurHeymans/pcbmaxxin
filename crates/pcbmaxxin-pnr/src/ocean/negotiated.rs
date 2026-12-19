@@ -1599,8 +1599,17 @@ impl<'a> Solver<'a> {
     }
 
     fn propose(&mut self, net: &Net, mode: Mode, reverse: bool) -> NetRoute {
-        let (paths, failures) =
-            self.route_tasks_checked(net, &net.routable, mode, reverse, self.rules);
+        self.propose_with_rules(net, mode, reverse, self.rules)
+    }
+
+    fn propose_with_rules(
+        &mut self,
+        net: &Net,
+        mode: Mode,
+        reverse: bool,
+        rules: &Rules,
+    ) -> NetRoute {
+        let (paths, failures) = self.route_tasks_checked(net, &net.routable, mode, reverse, rules);
         let mut route = self.stamp_paths(net.id, paths);
         route.failures = failures;
         route
@@ -1681,7 +1690,15 @@ impl<'a> Solver<'a> {
         }
         paths.extend_from_slice(kept);
         paths.sort_by_key(|p| p.task);
-        Some(self.stamp_paths(net.id, paths))
+        let mut route = self.stamp_paths(net.id, paths);
+        route.failures = net
+            .route
+            .failures
+            .iter()
+            .copied()
+            .filter(|(t, _)| !route.paths.iter().any(|p| p.task == *t))
+            .collect();
+        Some(route)
     }
 
     fn stamp_paths(&mut self, net: u32, paths: Vec<Path>) -> NetRoute {
@@ -1787,7 +1804,16 @@ impl<'a> Solver<'a> {
                             .map(String::as_str)
                             .unwrap_or("?")
                     );
+                    let mut failures: Vec<(usize, RouteFailure)> = net
+                        .route
+                        .failures
+                        .iter()
+                        .copied()
+                        .filter(|(t, _)| !replace_tasks.contains(t))
+                        .collect();
+                    failures.extend(replace_tasks.iter().map(|&t| (t, RouteFailure::KeepoutDrop)));
                     net.route = self.stamp_paths(id, paths);
+                    net.route.failures = failures;
                 }
                 net.route.occupy(&mut self.grid, true);
                 if let (Some(spacing), Some(emitted)) = (custom, routes.as_mut()) {
@@ -2705,8 +2731,19 @@ impl<'a> Solver<'a> {
         let mut max_blockers = 4;
         let prices: &[u32] = match policy {
             Exchange::Whole => &[150],
-            Exchange::Branch { detour: None, .. } => {
-                rules.expansions = rules.expansions.div_ceil(4);
+            Exchange::Branch {
+                task, detour: None, ..
+            } => {
+                let capped = nets[idx]
+                    .route
+                    .failures
+                    .iter()
+                    .any(|&(t, cause)| t == task && cause == RouteFailure::ExpansionCap);
+                rules.expansions = if capped {
+                    (self.grid.holes * 2).min(1_600_000).max(rules.expansions)
+                } else {
+                    rules.expansions.div_ceil(4)
+                };
                 &[60, 150]
             }
             Exchange::Branch {
@@ -2913,6 +2950,12 @@ impl<'a> Solver<'a> {
     }
 
     fn legalize(&mut self, nets: &mut [Net], order: &[usize]) {
+        // Scale the final Legal expansion cap with grid size so large boards
+        // don't drop a single long branch after negotiation settles.
+        let mut legal_rules = self.rules.clone();
+        legal_rules.expansions = (self.grid.holes * 2)
+            .min(3_200_000)
+            .max(self.rules.expansions);
         // Take out one competing net at a time. Previously legal paths remain
         // untouched. Only demand-free cells may be used for the last pass.
         for &idx in order {
@@ -2921,7 +2964,7 @@ impl<'a> Solver<'a> {
                 continue;
             }
             net.route.occupy(&mut self.grid, false);
-            net.route = self.propose(net, Mode::Legal, false);
+            net.route = self.propose_with_rules(net, Mode::Legal, false, &legal_rules);
             net.route.occupy(&mut self.grid, true);
         }
         for net in nets
@@ -2929,7 +2972,7 @@ impl<'a> Solver<'a> {
             .filter(|n| n.routable.len() != n.route.paths.len())
         {
             net.route.occupy(&mut self.grid, false);
-            let trial = self.propose(net, Mode::Legal, true);
+            let trial = self.propose_with_rules(net, Mode::Legal, true, &legal_rules);
             if trial.paths.len() > net.route.paths.len() {
                 net.route = trial;
             }
