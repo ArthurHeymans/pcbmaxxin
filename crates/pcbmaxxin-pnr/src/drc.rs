@@ -38,6 +38,7 @@ struct RawItem {
 
 #[derive(Deserialize)]
 struct DrcItem {
+    uuid: Option<String>,
     description: String,
     pos: Option<Position>,
 }
@@ -73,6 +74,7 @@ struct Position {
 
 #[derive(Clone)]
 pub(crate) struct Thermal {
+    pub zone_id: Option<String>,
     pub isolated: bool,
     pub layer: String,
     pub center: (f64, f64),
@@ -398,7 +400,9 @@ pub(crate) fn parse_report(text: &str) -> Result<Checked, PnrError> {
             })
             && let Some(p) = &pad.pos
         {
+            let zone = item.items.iter().find(|i| i.description.starts_with("Zone "));
             thermals.push(Thermal {
+                zone_id: zone.and_then(|z| z.uuid.clone()),
                 isolated: item.description.contains("connected to isolated island"),
                 layer: layer.to_owned(),
                 center: (p.x, p.y),
@@ -439,6 +443,7 @@ pub(crate) fn parse_report(text: &str) -> Result<Checked, PnrError> {
             .then_with(|| a.center.0.total_cmp(&b.center.0))
             .then_with(|| a.center.1.total_cmp(&b.center.1))
             .then_with(|| a.item.cmp(&b.item))
+            .then_with(|| a.zone_id.cmp(&b.zone_id))
     });
     let report = DrcReport {
         violation_count: raw.violations.len(),

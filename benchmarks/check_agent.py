@@ -196,6 +196,13 @@ def main():
                 'refinement touched an unrelated net')
         print('Neo6502: refined', refined['refined_islands'], 'islands in', refined['preview_seconds'], 's')
 
+        # U2 has overlapping solid and thermal GND zones on both faces.
+        repaired = root/'neo-planes.kicad_pcb'
+        cli('--json', 'repair-planes', dest, '-o', repaired)
+        checked = cli('diff', dest, repaired, '--drc')['drc']
+        require(not checked['after']['by_type'].get('starved_thermal') and
+                not checked['after']['unconnected_count'] and not checked['added'], checked)
+
 
 if __name__ == '__main__':
     main()

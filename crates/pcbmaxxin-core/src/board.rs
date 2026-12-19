@@ -1010,6 +1010,7 @@ impl Board {
             else {
                 continue;
             };
+            let id = zone_id(zone);
             for polygon in children(zone, "filled_polygon") {
                 let layer = children(polygon, "layer")
                     .chain(children(zone, "layer"))
@@ -1031,6 +1032,7 @@ impl Board {
                     fills.push((
                         name.to_owned(),
                         Pour {
+                            zone_id: id.map(str::to_owned),
                             layer: layer.to_owned(),
                             priority: 0,
                             contours,
@@ -1107,9 +1109,7 @@ impl Board {
                 if children(items, "keepout").next().is_some() {
                     continue;
                 }
-                let id = children(items, "uuid")
-                    .chain(children(items, "tstamp"))
-                    .find_map(|args| args.get(1).and_then(atom_str))
+                let id = zone_id(items)
                     .ok_or_else(|| CoreError::Board("missing zone identity".into()))?;
                 if zones.insert(id, zone).is_some() {
                     return Err(CoreError::Board("duplicate zone identity".into()));
@@ -1748,8 +1748,16 @@ pub struct ZoneRemnant {
     pub fill: Vec<(f64, f64)>,
 }
 
+fn zone_id(zone: &[Node]) -> Option<&str> {
+    children(zone, "uuid")
+        .chain(children(zone, "tstamp"))
+        .find_map(|args| args.get(1).and_then(atom_str))
+}
+
 #[derive(Clone, Debug)]
 pub struct Pour {
+    /// All filled islands of a zone share its KiCad identifier.
+    pub zone_id: Option<String>,
     pub layer: String,
     pub priority: u32,
     contours: Vec<Vec<(f64, f64)>>,
@@ -2058,6 +2066,7 @@ fn extract_zone_layers_from_cst(
                         .and_then(|s| s.parse().ok())
                         .unwrap_or_default();
                     pours.entry(net_id).or_default().push(Pour {
+                        zone_id: zone_id(z_items).map(str::to_owned),
                         layer: lname.to_owned(),
                         priority,
                         contours: contours.clone(),
@@ -2493,6 +2502,7 @@ mod tests {
     #[test]
     fn pour_rasterize_matches_containment_and_ignores_invalid_inputs() {
         let pour = Pour {
+            zone_id: None,
             layer: "F.Cu".into(),
             priority: 0,
             contours: vec![
@@ -2525,6 +2535,7 @@ mod tests {
         pour.rasterize((0.0, 0.0), -1.0, 10, &mut pixels);
         pour.rasterize((0.0, 0.0), 1.0, 0, &mut pixels);
         let bad_pour = Pour {
+            zone_id: None,
             layer: "F.Cu".into(),
             priority: 0,
             contours: vec![vec![(f64::NAN, 0.0), (f64::INFINITY, 5.0), (5.0, f64::NEG_INFINITY)]],
@@ -2538,6 +2549,7 @@ mod tests {
         assert_eq!(clip_rows(5e-10, 1e308, 0.0, 1e-10, 10), (5, 10));
         // Finite triangle whose huge x-span used to overflow `(u - a) * (y - b) / (v - b)`.
         let tri = Pour {
+            zone_id: None,
             layer: "F.Cu".into(),
             priority: 0,
             contours: vec![vec![(0.0, 0.0), (1e308, 10.0), (0.0, 10.0)]],

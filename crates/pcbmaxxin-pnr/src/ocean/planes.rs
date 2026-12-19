@@ -300,6 +300,14 @@ pub(super) fn repair_checked(
     Ok(state)
 }
 
+impl crate::drc::Thermal {
+    // Overlapping zones on the same net can have different pad connections.
+    // Only the zone KiCad reported can supply the missing thermal spoke.
+    fn matches_fill(&self, fill: &pcbmaxxin_core::board::Pour) -> bool {
+        fill.layer == self.layer && (self.zone_id.is_none() || fill.zone_id == self.zone_id)
+    }
+}
+
 /// Adding a spoke on an isolated island doesn't connect the island.
 /// Try a short trace on the opposite face of a plated pad and return
 /// through a via in the actual fill. KiCad decides whether it helped.
@@ -375,7 +383,7 @@ fn stitch_isolated_thermal(
                 };
                 if circuit.blocks_stitch(&via)
                     || !state.fills.iter().any(|(n, p)| {
-                        n == name && p.layer == t.layer && p.contains_disk(u, v, radius)
+                        n == name && t.matches_fill(p) && p.contains_disk(u, v, radius)
                     })
                 {
                     continue;
@@ -589,7 +597,7 @@ fn restore_spokes(
             let name = &board.net_name_by_id[&pad.net_id];
             let islands: Vec<_> = fills
                 .iter()
-                .filter(|(n, p)| n == name && p.layer == thermal.layer)
+                .filter(|(n, p)| n == name && thermal.matches_fill(p))
                 .collect();
             if islands.is_empty() {
                 continue;
