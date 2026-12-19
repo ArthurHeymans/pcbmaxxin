@@ -1615,3 +1615,46 @@ mod tests {
         assert!(!probe_wall.contains(Resource::Step(ef_step)));
     }
 }
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn block_owner_forms_bounded_lattice() {
+        let init: u32 = kani::any();
+        let a: u32 = kani::any();
+        let b: u32 = kani::any();
+
+        // Commutativity: order of blocking two nets never matters.
+        let mut ab = init;
+        block_owner(&mut ab, a);
+        block_owner(&mut ab, b);
+        let mut ba = init;
+        block_owner(&mut ba, b);
+        block_owner(&mut ba, a);
+        assert_eq!(ab, ba);
+
+        // Idempotence: blocking the same net twice equals blocking once.
+        let mut once = init;
+        block_owner(&mut once, a);
+        let mut twice = once;
+        block_owner(&mut twice, a);
+        assert_eq!(once, twice);
+
+        // WALL is absorbing.
+        let mut wall = WALL;
+        block_owner(&mut wall, a);
+        assert_eq!(wall, WALL);
+
+        // Blocking with 0 (unowned/shared drill conflict) always produces WALL.
+        let mut zero = init;
+        block_owner(&mut zero, 0);
+        assert_eq!(zero, WALL);
+
+        // Distinct valid nonzero owners produce WALL.
+        if init != 0 && init != WALL && a != 0 && a != WALL && init != a {
+            assert_eq!(once, WALL);
+        }
+    }
+}

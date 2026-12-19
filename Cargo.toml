@@ -30,6 +30,7 @@ viahop = "0.2"
 
 [workspace.lints.rust]
 unsafe_code = "warn"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)", "cfg(verus_only)"] }
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
