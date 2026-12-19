@@ -1,8 +1,9 @@
 //! Verified alternatives for fixed-placement, unrouted signal boards. A tree
 //! produced here is only valid for export, never for a checkpoint or repair.
 use super::*;
-use crate::drc::{Checked, DrcReport, check_routes};
+use crate::drc::{Checked, DrcReport, check_routes_until};
 use std::path::Path as File;
+use std::time::Duration;
 
 mod access;
 mod polish;
@@ -107,7 +108,7 @@ fn via_growth(before: &Board, after: &Board, protected: &HashSet<u32>) -> bool {
     false
 }
 
-fn check(board: &Board, project: &File) -> Result<Checked> {
+fn check(board: &Board, project: &File, timeout: Duration) -> Result<Checked> {
     let scratch = tempfile::tempdir()?;
     let path = scratch.path().join("trial.kicad_pcb");
     let project = project.with_extension("kicad_pro");
@@ -115,7 +116,7 @@ fn check(board: &Board, project: &File) -> Result<Checked> {
         std::fs::copy(project, path.with_extension("kicad_pro"))?;
     }
     board.save(&path)?;
-    Ok(check_routes(&path)?)
+    Ok(check_routes_until(&path, timeout)?)
 }
 
 struct Trials<'a> {
@@ -124,17 +125,28 @@ struct Trials<'a> {
     project: &'a File,
     watched: HashSet<u32>,
     start: Instant,
+    deadline: Instant,
     rounds: usize,
 }
 
 impl Trials<'_> {
+    fn expired(&self) -> bool {
+        Instant::now() >= self.deadline
+    }
     fn verify(
         &self,
         board: Board,
         summary: OceanSummary,
         attempt: Attempt,
     ) -> Result<Option<Layout>> {
-        let checked = check(&board, self.project)?;
+        let timeout = if matches!(attempt, Attempt::Original) {
+            Duration::from_secs(90)
+        } else {
+            self.deadline
+                .saturating_duration_since(Instant::now())
+                .max(Duration::from_secs(10))
+        };
+        let checked = check(&board, self.project, timeout)?;
         let clean = checked.clean_route_from(&self.unrouted);
         let mm = length(&board.segments);
         eprintln!(
@@ -157,6 +169,10 @@ impl Trials<'_> {
         attempt: Attempt,
         baseline: Option<&Layout>,
     ) -> Result<Option<Layout>> {
+        if self.expired() {
+            eprintln!("[quality] skipped {attempt:?}: deadline reached");
+            return Ok(None);
+        }
         let started = Instant::now();
         let mut rules = base.clone();
         if matches!(attempt, Attempt::Aligned | Attempt::AlignedOrdinary) {
@@ -172,7 +188,7 @@ impl Trials<'_> {
             Some(mm) => (10. * mm / rules.pitch).round() as u32,
             None => (f64::from(base.via_steps) * base.pitch / rules.pitch).round() as u32,
         };
-        let Some(mut solver) = Solver::new(self.input, &rules) else {
+        let Some(mut solver) = Solver::new_until(self.input, &rules, Some(self.deadline)) else {
             return Ok(None);
         };
         let mut nets = requests(&solver.grid, self.input, &rules);
@@ -187,6 +203,16 @@ impl Trials<'_> {
         } else {
             Vec::new()
         };
+        // Every quality candidate must close all nets; fail fast before
+        // spending 160 negotiation rounds when static traps remain.
+        let trapped = nets
+            .iter()
+            .filter(|n| n.routable.len() < n.tasks.len())
+            .count();
+        if trapped > 0 {
+            eprintln!("[quality] skipped {attempt:?}: {trapped} nets still statically trapped");
+            return Ok(None);
+        }
         solver.negotiate(&mut nets, self.rounds, &PlaneFeedback::default(), None);
         solver.straighten(&mut nets);
         solver.repair_forbidden_steps(&mut nets, None);
@@ -200,7 +226,11 @@ impl Trials<'_> {
             eprintln!("[quality] rejected {attempt:?}: {open} nets open or in conflict");
             return Ok(None);
         }
-        if matches!(attempt, Attempt::FewerVias) {
+        if matches!(
+            attempt,
+            Attempt::FewerVias | Attempt::AlignedOrdinary | Attempt::PadEndsOrdinary
+        ) && !self.expired()
+        {
             let limit = baseline.map(|old| old.mm);
             polish::optimize(&mut solver, &mut nets, &self.watched, limit);
         }
@@ -215,8 +245,11 @@ impl Trials<'_> {
         mut nets: Vec<Net>,
         baseline: &Layout,
     ) -> Result<Option<Layout>> {
+        if self.expired() {
+            return Ok(None);
+        }
         let started = Instant::now();
-        let Some(mut solver) = Solver::new(self.input, rules) else {
+        let Some(mut solver) = Solver::new_until(self.input, rules, Some(self.deadline)) else {
             return Ok(None);
         };
         for n in &mut nets {
@@ -270,6 +303,10 @@ impl Trials<'_> {
             eprintln!("[quality] rejected {attempt:?}: via or length budget");
             return Ok(None);
         }
+        if baseline.is_some() && self.expired() {
+            eprintln!("[quality] rejected {attempt:?}: deadline reached before verification");
+            return Ok(None);
+        }
         let candidate = self.verify(board, summary, attempt)?;
         if let (Some(old), Some(new)) = (baseline, &candidate)
             && new.checked.new_findings(&old.checked).next().is_some()
@@ -304,11 +341,15 @@ pub fn route(
             return Err(format!("unknown protected net {name}").into());
         }
     }
+    let start = Instant::now();
+    // Keep total quality-mode optimization and retries bounded. A verified
+    // clean baseline is always returned even if optional optimization expires.
     let trials = Trials {
-        unrouted: check(board, project)?,
+        unrouted: check(board, project, Duration::from_secs(90))?,
         input: board,
         project,
-        start: Instant::now(),
+        start,
+        deadline: start + Duration::from_secs(90),
         rounds: rounds.clamp(1, 1000),
         watched: watched(board, protect),
     };
@@ -346,14 +387,18 @@ pub fn route(
     } else {
         drop(nets);
         let mut recovered = None;
-        // Dearer vias first, as they give fewer. Ordinary ones settle more
-        // congested boards.
+        // Try ordinary via pricing first so congested recoveries converge
+        // quickly, then polish if clean; keep 4 mm via retries as fallback.
         for attempt in [
-            Attempt::Aligned,
-            Attempt::PadEnds,
             Attempt::AlignedOrdinary,
             Attempt::PadEndsOrdinary,
+            Attempt::Aligned,
+            Attempt::PadEnds,
         ] {
+            if trials.expired() {
+                eprintln!("[quality] stopping retries: deadline reached");
+                break;
+            }
             match trials.alternative(rules, attempt, None) {
                 Ok(Some(layout)) => {
                     recovered = Some(layout);

@@ -693,7 +693,10 @@ impl Rules {
             f.pads
                 .iter()
                 .filter(|p| {
-                    p.corner_radius > 0. && p.size_x == 2. * p.corner_radius && !p.thru_hole
+                    p.corner_radius > 0.
+                        && (p.size_x - p.size_y).abs() < 1e-6
+                        && (p.size_x - 2. * p.corner_radius).abs() < 1e-6
+                        && !p.thru_hole
                 })
                 .count()
                 >= 36
@@ -739,6 +742,51 @@ impl Rules {
             && aligned_cells <= 8_000_000.
         {
             aligned
+        } else {
+            pitch
+        };
+        // On large multi-class boards, gently coarsen pitch within legal
+        // spacing bounds so at least 2-3 views fit inside the 16M cell budget
+        // instead of collapsing Default signals into the widest power class.
+        let pitch = if matches!(source, Dimensions::FromBoard)
+            && !dense
+            && let Some(c) = classes.as_ref()
+        {
+            let mut distinct = Vec::new();
+            for (_, p) in c.assigned() {
+                if !distinct.contains(&p) {
+                    distinct.push(p);
+                }
+            }
+            let desired_views = (1 + distinct.len()).min(3) as f64;
+            let max_view_cells = 16_000_000. / desired_views;
+            let routing_layers = Grid::routing_layers(board).count().max(1) as f64;
+            let view_cells = |p: f64| {
+                ((board.outline.width() / p).ceil() + 1.)
+                    * ((board.outline.height() / p).ceil() + 1.)
+                    * routing_layers
+            };
+            let max_pitch = ((normal.width + normal.gap) * 0.999).min(diameter / 3.5);
+            if view_cells(pitch) > max_view_cells && max_pitch > pitch {
+                let needed = (board.outline.width() * board.outline.height() * routing_layers
+                    / (max_view_cells * 0.92))
+                    .sqrt();
+                let coarse = ((needed * 1e6).ceil() / 1e6).clamp(pitch, max_pitch);
+                // Re-snap to an integer divisor of Default track spacing when
+                // that keeps the grid inside the multi-view cell budget.
+                let divs = (spacing / coarse + 1e-9).floor().max(1.);
+                let snapped = ((spacing / divs) * 1e6).ceil() / 1e6;
+                if snapped >= coarse
+                    && snapped <= max_pitch
+                    && view_cells(snapped) <= max_view_cells
+                {
+                    snapped
+                } else {
+                    coarse
+                }
+            } else {
+                pitch
+            }
         } else {
             pitch
         };
@@ -795,9 +843,14 @@ impl Rules {
         let mut pitch = pitch;
         if matches!(source, Dimensions::FromBoard)
             && !dense
-            && classes.is_none()
-            && let Some((aligned, phase)) =
-                escape::align_leads(board, pitch, width, clearance, pad_floor)
+            && let Some((aligned, phase)) = escape::align_leads(
+                board,
+                pitch,
+                width,
+                clearance,
+                pad_floor,
+                classes.as_ref(),
+            )
         {
             pitch = aligned;
             lead_phase = phase;
@@ -1321,6 +1374,82 @@ fn requests(grid: &Grid, board: &Board, rules: &Rules) -> Vec<Net> {
     selected_requests(grid, board, rules, |_| true)
 }
 
+pub(super) fn pad_sdf(center: Point, pad: &pcbmaxxin_core::Pad, p: Point) -> f64 {
+    let (sin, cos) = pad.rot_deg.to_radians().sin_cos();
+    let (x, y) = (p.0 - center.0, p.1 - center.1);
+    let dx = ((cos * x - sin * y).abs() - pad.size_x * 0.5 + pad.corner_radius).max(0.);
+    let dy = ((sin * x + cos * y).abs() - pad.size_y * 0.5 + pad.corner_radius).max(0.);
+    dx.hypot(dy) - pad.corner_radius
+}
+
+fn pt_seg_dist(p: Point, a: Point, b: Point) -> f64 {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let d2 = dx * dx + dy * dy;
+    if d2 <= 1e-18 {
+        return (p.0 - a.0).hypot(p.1 - a.1);
+    }
+    let t = (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / d2).clamp(0., 1.);
+    (p.0 - (a.0 + t * dx)).hypot(p.1 - (a.1 + t * dy))
+}
+
+fn seg_seg_dist(a: Point, b: Point, c: Point, d: Point) -> f64 {
+    let cross = |o: Point, u: Point, v: Point| (u.0 - o.0) * (v.1 - o.1) - (u.1 - o.1) * (v.0 - o.0);
+    let (c1, c2) = (cross(a, b, c), cross(a, b, d));
+    let (c3, c4) = (cross(c, d, a), cross(c, d, b));
+    if c1 * c2 < 0. && c3 * c4 < 0. {
+        return 0.;
+    }
+    pt_seg_dist(a, c, d)
+        .min(pt_seg_dist(b, c, d))
+        .min(pt_seg_dist(c, a, b))
+        .min(pt_seg_dist(d, a, b))
+}
+
+/// True when two copper pads of the same footprint physically touch or overlap.
+/// Uses exact rounded-OBB distance to avoid false positives on diagonal round
+/// pads (e.g. BGA balls) and false negatives on crossing rotated lands.
+fn pads_overlap(
+    ca: Point,
+    a: &pcbmaxxin_core::Pad,
+    cb: Point,
+    b: &pcbmaxxin_core::Pad,
+) -> bool {
+    if (ca.0 - cb.0).hypot(ca.1 - cb.1) < 1e-6 {
+        return true;
+    }
+    // Custom or drill-offset pads have copper centers offset from `pad_world_pos`.
+    if a.polygon_half_size != [0., 0.] || b.polygon_half_size != [0., 0.] {
+        return false;
+    }
+    let inner_obb = |c: Point, p: &pcbmaxxin_core::Pad| {
+        let r = p.corner_radius.min(p.size_x * 0.5).min(p.size_y * 0.5).max(0.);
+        let hx = (p.size_x * 0.5 - r).max(0.);
+        let hy = (p.size_y * 0.5 - r).max(0.);
+        let (sin, cos) = p.rot_deg.to_radians().sin_cos();
+        let corners = [(-hx, -hy), (hx, -hy), (hx, hy), (-hx, hy)]
+            .map(|(lx, ly)| (c.0 + cos * lx + sin * ly, c.1 - sin * lx + cos * ly));
+        (corners, hx, hy, r, sin, cos)
+    };
+    let (va, hxa, hya, ra, sina, cosa) = inner_obb(ca, a);
+    let (vb, hxb, hyb, rb, sinb, cosb) = inner_obb(cb, b);
+    let in_inner = |c: Point, hx: f64, hy: f64, sin: f64, cos: f64, pt: Point| {
+        let (dx, dy) = (pt.0 - c.0, pt.1 - c.1);
+        (cos * dx - sin * dy).abs() <= hx + 1e-9 && (sin * dx + cos * dy).abs() <= hy + 1e-9
+    };
+    if in_inner(ca, hxa, hya, sina, cosa, cb) || in_inner(cb, hxb, hyb, sinb, cosb, ca) {
+        return true;
+    }
+    let mut dist = f64::INFINITY;
+    for i in 0..4 {
+        let ea = (va[i], va[(i + 1) % 4]);
+        for j in 0..4 {
+            let eb = (vb[j], vb[(j + 1) % 4]);
+            dist = dist.min(seg_seg_dist(ea.0, ea.1, eb.0, eb.1));
+        }
+    }
+    dist <= ra + rb + 1e-6
+}
+
 fn selected_requests(
     grid: &Grid,
     board: &Board,
@@ -1330,95 +1459,143 @@ fn selected_requests(
     let pairs = differential_pairs(board);
     let mut groups = BTreeMap::<u32, Vec<Pin>>::new();
     let all = (1 << grid.layers.len()) - 1;
+    let pad_mask = |fp: &pcbmaxxin_core::Footprint, pad: &pcbmaxxin_core::Pad| {
+        if pad.thru_hole {
+            all
+        } else if pad.copper_side.unwrap_or(fp.side) == Side::Front {
+            1
+        } else {
+            1 << (grid.layers.len() - 1)
+        }
+    };
     for fp in &board.footprints {
-        for pad in &fp.pads {
-            if pad.net_id == 0 || !include(pad.net_id) {
+        // Group physically overlapping same-net copper pads in this footprint
+        // (e.g. stacked thermal vias or combo 0805/0603/0402/0201 lands) into
+        // one electrical terminal instead of routing impossible internal edges.
+        let n = fp.pads.len();
+        let centers: Vec<Point> = fp.pads.iter().map(|p| fp.pad_world_pos(p)).collect();
+        let masks: Vec<u32> = fp.pads.iter().map(|p| pad_mask(fp, p)).collect();
+        let mut visited = vec![false; n];
+        for start_idx in 0..n {
+            if visited[start_idx] {
                 continue;
             }
-            let grid = grid.for_net(pad.net_id);
-            let center = fp.pad_world_pos(pad);
-            let mut cell = grid.at(center);
-            let mask = if pad.thru_hole {
-                all
-            } else if pad.copper_side.unwrap_or(fp.side) == Side::Front {
-                1
-            } else {
-                1 << (grid.layers.len() - 1)
-            };
-            // Never punch a start through a neighbouring pad. Select the
-            // closest accessible grid point inside the actual terminal.
-            let allowed = |i: usize| {
-                !grid.solid[i]
-                    && (0..grid.layers.len()).any(|l| {
-                        let owner = grid.cells[l * grid.area + i].owner;
-                        mask & (1 << l) != 0 && (owner == 0 || owner == pad.net_id)
-                    })
-            };
-            let mut access = mask;
-            if !allowed(cell) {
-                let mut best = f64::INFINITY;
-                let (sin, cos) = pad.rot_deg.to_radians().sin_cos();
-                let distance = |p: Point| {
-                    let (x, y) = (p.0 - center.0, p.1 - center.1);
-                    let dx =
-                        ((cos * x - sin * y).abs() - pad.size_x * 0.5 + pad.corner_radius).max(0.);
-                    let dy =
-                        ((sin * x + cos * y).abs() - pad.size_y * 0.5 + pad.corner_radius).max(0.);
-                    dx.hypot(dy) - pad.corner_radius
-                };
-                let reach =
-                    ((pad.size_x.max(pad.size_y) * 0.75 / grid.pitch).ceil() as i32).clamp(3, 80);
-                for i in -reach..=reach {
-                    for j in -reach..=reach {
-                        let id = grid.at((
-                            center.0 + i as f64 * grid.pitch,
-                            center.1 + j as f64 * grid.pitch,
-                        ));
-                        let p = grid.xy(id);
-                        let (x, y) = (p.0 - center.0, p.1 - center.1);
-                        let d = x.hypot(y);
-                        if d < best && distance(p) <= 0. && allowed(id) {
-                            best = d;
-                            cell = id;
-                        }
+            let net_id = fp.pads[start_idx].net_id;
+            if net_id == 0 || !include(net_id) {
+                visited[start_idx] = true;
+                continue;
+            }
+            let mut component = Vec::new();
+            let mut stack = vec![start_idx];
+            visited[start_idx] = true;
+            while let Some(i) = stack.pop() {
+                component.push(i);
+                for j in 0..n {
+                    if !visited[j]
+                        && fp.pads[j].net_id == net_id
+                        && (masks[i] & masks[j]) != 0
+                        && pads_overlap(centers[i], &fp.pads[i], centers[j], &fp.pads[j])
+                    {
+                        visited[j] = true;
+                        stack.push(j);
                     }
-                }
-                // A solder jumper can cover the entire SMD land with fixed
-                // artwork. Enter through an overlapping plated land of the
-                // same pin instead. Never assume equal numbers imply contact.
-                if best.is_infinite()
-                    && !pad.thru_hole
-                    && !pad.name.is_empty()
-                    && let Some(hole) = fp.pads.iter().find(|p| {
-                        p.thru_hole
-                            && p.net_id == pad.net_id
-                            && p.name == pad.name
-                            && distance(fp.pad_world_pos(p)) + 1e-6 < p.corner_radius
-                    })
-                {
-                    cell = grid.at(fp.pad_world_pos(hole));
-                    access = all;
                 }
             }
-            let pins = groups.entry(pad.net_id).or_default();
-            if let Some(existing) = pins.iter_mut().find(|p| {
-                (p.center.0 - center.0).hypot(p.center.1 - center.1) < 1e-6
-                    && p.terminal_mask & mask != 0
-            }) {
-                existing.terminal_mask |= mask;
-                if (access & !existing.mask) != 0 {
-                    if allowed(cell) {
-                        existing.cell = cell;
-                    }
-                    existing.mask |= access;
+            let grid = grid.for_net(net_id);
+            let mut terminal_mask = 0u32;
+            let mut best_pin: Option<(bool, u32, f64, Pin)> = None;
+            let free_mask = |i: usize, layer_mask: u32| -> u32 {
+                if grid.solid[i] {
+                    return 0;
                 }
-            } else {
-                pins.push(Pin {
+                let mut m = 0u32;
+                for l in 0..grid.layers.len() {
+                    let owner = grid.cells[l * grid.area + i].owner;
+                    if layer_mask & (1 << l) != 0 && (owner == 0 || owner == net_id) {
+                        m |= 1 << l;
+                    }
+                }
+                m
+            };
+            for &pi in &component {
+                let pad = &fp.pads[pi];
+                let center = centers[pi];
+                let mask = masks[pi];
+                terminal_mask |= mask;
+                let mut cell = grid.at(center);
+                // Never punch a start through a neighbouring pad. Select the
+                // closest accessible grid point inside the actual terminal.
+                let mut access = free_mask(cell, mask);
+                if access == 0 {
+                    let mut best = f64::INFINITY;
+                    let reach = ((pad.size_x.max(pad.size_y) * 0.75 / grid.pitch).ceil() as i32)
+                        .clamp(3, 80);
+                    for i in -reach..=reach {
+                        for j in -reach..=reach {
+                            let id = grid.at((
+                                center.0 + i as f64 * grid.pitch,
+                                center.1 + j as f64 * grid.pitch,
+                            ));
+                            let p = grid.xy(id);
+                            let d = (p.0 - center.0).hypot(p.1 - center.1);
+                            let fm = free_mask(id, mask);
+                            if d < best && pad_sdf(center, pad, p) <= 0. && fm != 0 {
+                                best = d;
+                                cell = id;
+                                access = fm;
+                            }
+                        }
+                    }
+                    // A solder jumper can cover the entire SMD land with fixed
+                    // artwork. Enter through an overlapping plated land of the
+                    // same pin instead. Never assume equal numbers imply contact.
+                    if best.is_infinite()
+                        && !pad.thru_hole
+                        && !pad.name.is_empty()
+                        && let Some(hole) = fp.pads.iter().find(|p| {
+                            p.thru_hole
+                                && p.net_id == net_id
+                                && p.name == pad.name
+                                && pad_sdf(center, pad, fp.pad_world_pos(p)) + 1e-6
+                                    < p.corner_radius
+                        })
+                    {
+                        cell = grid.at(fp.pad_world_pos(hole));
+                        access = free_mask(cell, all);
+                    }
+                }
+                let ok = access != 0;
+                let pin_mask = if ok { access } else { mask };
+                let area_score = pad.size_x * pad.size_y;
+                let candidate = Pin {
                     center,
                     terminal_mask: mask,
                     cell,
-                    mask: access,
+                    mask: pin_mask,
+                };
+                let better = best_pin.as_ref().is_none_or(|&(b_ok, b_layers, b_area, _)| {
+                    (ok, pin_mask.count_ones(), area_score) > (b_ok, b_layers, b_area)
                 });
+                if better {
+                    best_pin = Some((ok, pin_mask.count_ones(), area_score, candidate));
+                }
+            }
+            let Some((pin_ok, _, _, mut pin)) = best_pin else {
+                continue;
+            };
+            pin.terminal_mask = terminal_mask;
+            let pins = groups.entry(net_id).or_default();
+            if let Some(existing) = pins.iter_mut().find(|p| {
+                (p.center.0 - pin.center.0).hypot(p.center.1 - pin.center.1) < 1e-6
+                    && p.terminal_mask & pin.terminal_mask != 0
+            }) {
+                existing.terminal_mask |= pin.terminal_mask;
+                if pin_ok && (pin.mask & !existing.mask) != 0 {
+                    existing.cell = pin.cell;
+                    existing.mask |= pin.mask;
+                }
+            } else {
+                pins.push(pin);
             }
         }
     }
@@ -1435,7 +1612,7 @@ fn selected_requests(
             .is_some_and(|p| p.iter().any(|z| z.layer.starts_with("In")));
         if plane {
             for &start in &pins {
-                if start.terminal_mask == all && rules.in_plane(board, net, grid.xy(start.cell)) {
+                if start.mask == all && rules.in_plane(board, net, grid.xy(start.cell)) {
                     continue;
                 }
                 tasks.push(Job {
@@ -1534,9 +1711,15 @@ struct Seed {
 
 impl<'a> Solver<'a> {
     fn new(board: &'a Board, rules: &'a Rules) -> Option<Self> {
-        let grid = Grid::routing(board, rules)?;
+        Self::new_until(board, rules, None)
+    }
+
+    fn new_until(board: &'a Board, rules: &'a Rules, deadline: Option<Instant>) -> Option<Self> {
+        let grid = Grid::routing_until(board, rules, deadline)?;
+        let mut search = Search::new(&grid);
+        search.deadline = deadline;
         Some(Self {
-            search: Search::new(&grid),
+            search,
             stamp: vec![false; grid.cells.len()],
             grid,
             board,
@@ -1545,8 +1728,17 @@ impl<'a> Solver<'a> {
     }
 
     fn propose(&mut self, net: &Net, mode: Mode, reverse: bool) -> NetRoute {
-        let (paths, failures) =
-            self.route_tasks_checked(net, &net.routable, mode, reverse, self.rules);
+        self.propose_with_rules(net, mode, reverse, self.rules)
+    }
+
+    fn propose_with_rules(
+        &mut self,
+        net: &Net,
+        mode: Mode,
+        reverse: bool,
+        rules: &Rules,
+    ) -> NetRoute {
+        let (paths, failures) = self.route_tasks_checked(net, &net.routable, mode, reverse, rules);
         let mut route = self.stamp_paths(net.id, paths);
         route.failures = failures;
         route
@@ -1627,7 +1819,15 @@ impl<'a> Solver<'a> {
         }
         paths.extend_from_slice(kept);
         paths.sort_by_key(|p| p.task);
-        Some(self.stamp_paths(net.id, paths))
+        let mut route = self.stamp_paths(net.id, paths);
+        route.failures = net
+            .route
+            .failures
+            .iter()
+            .copied()
+            .filter(|(t, _)| !route.paths.iter().any(|p| p.task == *t))
+            .collect();
+        Some(route)
     }
 
     fn stamp_paths(&mut self, net: u32, paths: Vec<Path>) -> NetRoute {
@@ -1733,7 +1933,16 @@ impl<'a> Solver<'a> {
                             .map(String::as_str)
                             .unwrap_or("?")
                     );
+                    let mut failures: Vec<(usize, RouteFailure)> = net
+                        .route
+                        .failures
+                        .iter()
+                        .copied()
+                        .filter(|(t, _)| !replace_tasks.contains(t))
+                        .collect();
+                    failures.extend(replace_tasks.iter().map(|&t| (t, RouteFailure::KeepoutDrop)));
                     net.route = self.stamp_paths(id, paths);
+                    net.route.failures = failures;
                 }
                 net.route.occupy(&mut self.grid, true);
                 if let (Some(spacing), Some(emitted)) = (custom, routes.as_mut()) {
@@ -2651,8 +2860,19 @@ impl<'a> Solver<'a> {
         let mut max_blockers = 4;
         let prices: &[u32] = match policy {
             Exchange::Whole => &[150],
-            Exchange::Branch { detour: None, .. } => {
-                rules.expansions = rules.expansions.div_ceil(4);
+            Exchange::Branch {
+                task, detour: None, ..
+            } => {
+                let capped = nets[idx]
+                    .route
+                    .failures
+                    .iter()
+                    .any(|&(t, cause)| t == task && cause == RouteFailure::ExpansionCap);
+                rules.expansions = if capped {
+                    (self.grid.holes * 2).min(1_600_000).max(rules.expansions)
+                } else {
+                    rules.expansions.div_ceil(4)
+                };
                 &[60, 150]
             }
             Exchange::Branch {
@@ -2859,6 +3079,12 @@ impl<'a> Solver<'a> {
     }
 
     fn legalize(&mut self, nets: &mut [Net], order: &[usize]) {
+        // Scale the final Legal expansion cap with grid size so large boards
+        // don't drop a single long branch after negotiation settles.
+        let mut legal_rules = self.rules.clone();
+        legal_rules.expansions = (self.grid.holes * 2)
+            .min(3_200_000)
+            .max(self.rules.expansions);
         // Take out one competing net at a time. Previously legal paths remain
         // untouched. Only demand-free cells may be used for the last pass.
         for &idx in order {
@@ -2867,7 +3093,7 @@ impl<'a> Solver<'a> {
                 continue;
             }
             net.route.occupy(&mut self.grid, false);
-            net.route = self.propose(net, Mode::Legal, false);
+            net.route = self.propose_with_rules(net, Mode::Legal, false, &legal_rules);
             net.route.occupy(&mut self.grid, true);
         }
         for net in nets
@@ -2875,7 +3101,7 @@ impl<'a> Solver<'a> {
             .filter(|n| n.routable.len() != n.route.paths.len())
         {
             net.route.occupy(&mut self.grid, false);
-            let trial = self.propose(net, Mode::Legal, true);
+            let trial = self.propose_with_rules(net, Mode::Legal, true, &legal_rules);
             if trial.paths.len() > net.route.paths.len() {
                 net.route = trial;
             }

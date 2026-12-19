@@ -1,6 +1,6 @@
 //! Placement feedback uses static accessibility, not a particular ordering
 //! of routed nets. Only explicitly opted-in, unlocked passives can move.
-use super::{Grid, Rules};
+use super::{Grid, NetClasses, Rules};
 use pcbmaxxin_core::{Board, Knobs, Side};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -13,16 +13,14 @@ pub(super) fn align_leads(
     width: f64,
     clearance: f64,
     floor: f64,
+    classes: Option<&NetClasses>,
 ) -> Option<(f64, [Option<f64>; 2])> {
     let mut critical = Vec::new();
     let nm = |x: f64| (x * 1e6).round() as i64;
     for fp in &board.footprints {
         let mut rows = BTreeMap::<_, Vec<_>>::new();
         for p in &fp.pads {
-            if p.thru_hole
-                || p.net_id == 0
-                || (p.rot_deg - (p.rot_deg / 90.).round() * 90.).abs() > 1e-6
-            {
+            if p.thru_hole || (p.rot_deg - (p.rot_deg / 90.).round() * 90.).abs() > 1e-6 {
                 continue;
             }
             let (w, h) = p.world_size();
@@ -31,28 +29,36 @@ pub(super) fn align_leads(
             }
             let (x, y) = fp.pad_world_pos(p);
             let axis = usize::from(h < w);
+            let profile = classes.and_then(|c| c.exception(p.net_id));
+            let net_w = profile.map_or(classes.map_or(width, |c| c.normal.width), |pr| pr.width);
+            let net_clr = profile.map_or(classes.map_or(clearance, |c| c.normal.gap), |pr| pr.gap);
             let gap = if p.clearance > 0. {
                 floor.max(p.clearance)
             } else {
-                clearance
+                net_clr
             };
             let front = p.copper_side.unwrap_or(fp.side) == Side::Front;
-            rows.entry((axis, front, nm([y, x][axis]), nm(w.min(h)), nm(gap)))
+            rows.entry((axis, front, nm([y, x][axis]), nm(w.min(h))))
                 .or_default()
-                .push(nm([x, y][axis]));
+                .push((nm([x, y][axis]), p.net_id, nm(net_w), nm(gap)));
         }
-        for ((axis, _, _, land, gap), mut row) in rows {
-            row.sort_unstable();
+        for ((axis, _, _, land), mut row) in rows {
+            row.sort_unstable_by_key(|&(pos, _, _, _)| pos);
             for run in row.windows(3) {
-                let period = run[1] - run[0];
-                let slack = 2 * period - land - nm(width) - 2 * gap;
-                if period > 0 && run[2] - run[1] == period && (0..nm(pitch)).contains(&slack) {
-                    critical.push((period, axis, run[1], slack));
+                let (pos, net_id, net_w, mid_gap) = run[1];
+                if net_id == 0 {
+                    continue;
+                }
+                let gap = mid_gap.max(run[0].3).max(run[2].3);
+                let period = pos - run[0].0;
+                let slack = 2 * period - land - net_w - 2 * gap;
+                if period > 0 && run[2].0 - pos == period && (0..nm(pitch)).contains(&slack) {
+                    critical.push((period, axis, pos, slack));
                 }
             }
         }
     }
-    if critical.len() < 4 {
+    if critical.is_empty() {
         return None;
     }
     let old_phase = Grid::pad_phase(board, pitch);
@@ -76,10 +82,23 @@ pub(super) fn align_leads(
     let (period, _) = periods.into_iter().max_by_key(|&(_, count)| count)?;
     let steps = (period + nm(pitch) - 1) / nm(pitch);
     let fine = period as f64 / steps as f64 / 1e6;
+    let routing_layers = Grid::routing_layers(board).count().max(1) as f64;
     let volume = ((board.outline.width() / fine).ceil() + 1.)
         * ((board.outline.height() / fine).ceil() + 1.)
-        * board.copper_layers.len() as f64;
-    if fine < 0.025 || volume > 16_000_000. {
+        * routing_layers;
+    let min_banks = match classes {
+        Some(c) => {
+            let mut distinct = Vec::new();
+            for (_, p) in c.assigned() {
+                if !distinct.contains(&p) {
+                    distinct.push(p);
+                }
+            }
+            (1 + distinct.len()).min(3) as f64
+        }
+        None => 1.,
+    };
+    if fine < 0.025 || volume > 16_000_000. / min_banks {
         return None;
     }
     let phase = [0, 1].map(|axis| {

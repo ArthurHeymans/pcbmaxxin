@@ -243,7 +243,12 @@ pub(super) fn optimize(
         entries.sort_by_key(|e| std::cmp::Reverse(e.cost.vias));
         let mut changed = false;
         for e in &mut entries {
-            if solver.search.remaining == 0 {
+            if solver.search.remaining == 0
+                || solver
+                    .search
+                    .deadline
+                    .is_some_and(|d| Instant::now() >= d)
+            {
                 return;
             }
             if !e.movable || (e.cost.vias == 0 && (pass != 0 || e.net.tasks.len() == 1)) {
@@ -276,7 +281,12 @@ pub(super) fn optimize(
         }
     }
     for i in 0..entries.len() {
-        if solver.search.remaining == 0 {
+        if solver.search.remaining == 0
+            || solver
+                .search
+                .deadline
+                .is_some_and(|d| Instant::now() >= d)
+        {
             break;
         }
         if !entries[i].movable || entries[i].cost.vias == 0 {
