@@ -134,10 +134,14 @@ fn check_braces(pattern: &str) -> Option<bool> {
 /// with `pattern`. KiCad tries an anchored regex and an anchored wildcard
 /// (EDA_COMBINED_MATCHER, CTX_NETCLASS). `None` when KiCad could match
 /// more than these can show: it expands bus vectors and groups first, and
-/// its Tcl regex syntax reads escapes, numeric braces, bracket expressions and
-/// lookaround differently from this crate.
+/// its Tcl regex syntax differs on escapes, numeric braces, brackets and
+/// lookaround. Keep `\d` intact for the regex and literal for the wildcard.
 fn net_selector(pattern: &str) -> Option<Vec<String>> {
-    if pattern.is_empty() || pattern.contains(['\\', '[', ']']) || pattern.contains("(?") {
+    if pattern.is_empty()
+        || pattern.contains(['[', ']'])
+        || pattern.contains("(?")
+        || pattern.split(r"\d").any(|part| part.contains('\\'))
+    {
         return None;
     }
     let tcl_regex_ok = check_braces(pattern)?;
@@ -2383,6 +2387,16 @@ impl<'a> Solver<'a> {
 
     fn compete(&mut self, nets: &mut [Net], rounds: usize, mut phase: Phase) -> Vec<NetRoute> {
         let mut order: Vec<usize> = (0..nets.len()).collect();
+        // A stronger goal bias helps long signals cross multilayer boards,
+        // but can make a congested two-layer board harder to escape. Keep
+        // it local to the nets where a capped search actually improves.
+        let directed = matches!(phase, Phase::Quality).then(|| {
+            let mut rules = self.rules.clone();
+            // 1.7 times the octile distance, versus the usual 1.2.
+            rules.search.weight = 17;
+            rules
+        });
+        let mut biased = HashSet::new();
         let (mut best, mut saved, first) = if let Phase::Resume(routes) = &mut phase {
             self.restart(nets, routes);
             let missing = nets
@@ -2401,13 +2415,15 @@ impl<'a> Solver<'a> {
         // ramping the price above the first phase's ceiling.
         for round in first..rounds {
             if self.search.deadline.is_some_and(|end| Instant::now() >= end) { break; }
-            if round == RESTART && matches!(phase, Phase::Initial) {
+            if round == RESTART && matches!(phase, Phase::Initial | Phase::Quality) {
                 self.restart(nets, &saved);
                 order.sort_unstable();
             }
             let (price, increment) = match phase {
-                Phase::Initial if round < RESTART => ((6 + round as u32 * 3).min(100), 12),
-                Phase::Initial | Phase::Resume(_) => {
+                Phase::Initial | Phase::Quality if round < RESTART => {
+                    ((6 + round as u32 * 3).min(100), 12)
+                }
+                Phase::Initial | Phase::Quality | Phase::Resume(_) => {
                     ((60 + (round - RESTART) as u32 * 3).min(400), 30)
                 }
                 Phase::Survey => ((180 + round as u32 * 3).min(400), 30),
@@ -2419,7 +2435,25 @@ impl<'a> Solver<'a> {
                     continue;
                 }
                 net.route.occupy(&mut self.grid, false);
-                let trial = self.propose(net, Mode::Negotiate(price), round % 2 == 1);
+                let mode = Mode::Negotiate(price);
+                let reverse = round % 2 == 1;
+                let (primary, fallback) = match directed.as_ref() {
+                    Some(rules) if biased.contains(&idx) => (rules, None),
+                    other => (self.rules, other),
+                };
+                let mut trial = self.propose_with_rules(net, mode, reverse, primary);
+                if let Some(rules) = fallback
+                    && trial.failures.iter().any(|&(i, cause)| {
+                        cause == RouteFailure::ExpansionCap && matches!(net.tasks[i].goal, Goal::Pin(_))
+                    })
+                {
+                    let retry = self.propose_with_rules(net, mode, reverse, rules);
+                    if retry.paths.len() > trial.paths.len() && retry.paths.len() >= net.route.paths.len() {
+                        biased.insert(idx);
+                        eprintln!("[negotiate] directed retry improved {}", self.board.net_name_by_id[&net.id]);
+                        trial = retry;
+                    }
+                }
                 if trial.paths.len() >= net.route.paths.len() {
                     net.route = trial;
                 }
@@ -3125,6 +3159,7 @@ enum Exchange<'a> {
 
 enum Phase {
     Initial,
+    Quality,
     Resume(Vec<NetRoute>),
     Survey,
     Feedback,
@@ -3295,8 +3330,7 @@ pub fn route_automatic(
                     &mut trial,
                     rules,
                     RESTART,
-                    &PlaneFeedback::default(),
-                    Some(&early),
+                    Run::Board(&PlaneFeedback::default(), Some(&early)),
                     &custom,
                 ) {
                     let verify = Instant::now();
@@ -3322,7 +3356,7 @@ pub fn route_automatic(
     for pass in 0..3 {
         let mut trial = board.clone();
         let Some((summary, nets)) =
-            solve(&mut trial, rules, rounds, &feedback, Some(&seed), &custom)
+            solve(&mut trial, rules, rounds, Run::Board(&feedback, Some(&seed)), &custom)
         else {
             break;
         };
@@ -3392,8 +3426,7 @@ pub fn route_with_feedback(
         board,
         rules,
         rounds,
-        feedback,
-        None,
+        Run::Board(feedback, None),
         &custom::Spacing::default(),
     )
     .map(|(summary, _)| summary)
@@ -3408,21 +3441,37 @@ pub fn route_project(
     project: &std::path::Path,
 ) -> Result<Option<OceanSummary>, Box<dyn std::error::Error>> {
     let custom = custom::Spacing::load(board, project)?;
-    Ok(solve(board, rules, rounds, feedback, None, &custom).map(|(summary, _)| summary))
+    Ok(solve(board, rules, rounds, Run::Board(feedback, None), &custom).map(|(summary, _)| summary))
+}
+
+enum Run<'a> {
+    Board(&'a PlaneFeedback, Option<&'a Seed>),
+    Quality,
 }
 
 fn solve(
     board: &mut Board,
     rules: &Rules,
     rounds: usize,
-    feedback: &PlaneFeedback,
-    seed: Option<&Seed>,
+    run: Run<'_>,
     custom: &custom::Spacing,
 ) -> Option<(OceanSummary, Vec<Net>)> {
     let start = Instant::now();
     let mut solver = Solver::new(board, rules)?;
     let mut nets = requests(&solver.grid, board, rules);
-    solver.negotiate(&mut nets, rounds.clamp(1, 1000), feedback, seed);
+    let rounds = rounds.clamp(1, 1000);
+    match run {
+        Run::Board(feedback, seed) => solver.negotiate(&mut nets, rounds, feedback, seed),
+        Run::Quality => {
+            let phase = if solver.grid.plane_cost.iter().any(|&cost| cost != 0) {
+                Phase::Quality
+            } else {
+                Phase::Initial
+            };
+            let saved = solver.compete(&mut nets, rounds, phase);
+            solver.legalize_best(&mut nets, &saved);
+        }
+    }
     solver.straighten(&mut nets);
     solver.repair_forbidden_steps(&mut nets, Some(custom));
     if let Some(gap) = rules.pair_gap {
@@ -3439,7 +3488,7 @@ fn solve(
     let checks = custom.legalize(&mut solver, &mut nets);
     // Automatic refill trials share a seed and already run a separate
     // feedback loop. Only run this final search on standalone solves.
-    if seed.is_none() {
+    if !matches!(run, Run::Board(_, Some(_))) {
         solver.rescue_branches(&mut nets, custom, checks);
     }
     // Each path stamps its own clearance once. Anything above one is a
@@ -3600,6 +3649,11 @@ fn net_class_patterns_match_as_kicad_reads_them() {
         ("/Clocks & CRTC/~{3CY}", "/Clocks & CRTC/~{3CY}", true),
         ("/Address decode/~{HIADDR}", "/Address decode/~{HIADDR}", true),
         ("HT", "HT2", false),
+        // Tiny Tapeout uses numbered signals and a hierarchy prefix.
+        (r"uio\d+", "uio7", true),
+        (r"uio\d+", "uio7a", false),
+        (r".*out\d+", "SDO{slash}out12", true),
+        (r"in\d+", r"in\d+", true),
     ];
     for (pattern, net, expected) in cases {
         assert_eq!(matches(pattern, net), expected, "{pattern} against {net}");
@@ -3610,6 +3664,8 @@ fn net_class_patterns_match_as_kicad_reads_them() {
         "~{A B}",
         "A{2}",
         "USB_(D)\\1",
+        r"uio\\d+",
+        r"in\d+\s",
         "(?=USB)USB.*",
         "SIG[AB&&BC]",
     ] {
