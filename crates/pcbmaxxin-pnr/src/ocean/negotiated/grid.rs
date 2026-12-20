@@ -424,13 +424,14 @@ fn step_from_indices(nx: usize, area: usize, a: usize, b: usize) -> Option<Step>
     Step::canonical(a, b, dx, dy)
 }
 
+const MAX_HOLES: usize = 16_000_000;
+
 fn grid_dims(
     width: f64,
     height: f64,
     pitch: f64,
     layers: usize,
 ) -> Option<(usize, usize, usize, usize)> {
-    const MAX_HOLES: usize = 16_000_000;
     if !(2..=8).contains(&layers)
         || !pitch.is_finite()
         || pitch <= 0.
@@ -506,6 +507,17 @@ fn merge_views(profiles: &[(Profile, usize)], budget: usize) -> (Vec<Profile>, V
 }
 
 impl Grid {
+    /// Number of complete class views that fit at this sampling pitch.
+    pub(super) fn view_capacity(board: &Board, pitch: f64) -> usize {
+        grid_dims(
+            board.outline.width(),
+            board.outline.height(),
+            pitch,
+            Self::routing_layers(board).count(),
+        )
+        .map_or(0, |(_, _, _, holes)| MAX_HOLES / holes)
+    }
+
     pub(super) fn routing_until(
         board: &Board,
         rules: &Rules,
@@ -521,7 +533,7 @@ impl Grid {
         let mut grid = Self::build(board, rules, Some(classes.normal), layers, deadline)?;
         // A grid too large for one bank per class routes every net with
         // the largest class dimensions.
-        if grid.holes > 8_000_000 {
+        if grid.holes > MAX_HOLES / 2 {
             eprintln!(
                 "[grid] {} cells exceeds 8M multi-view cap; falling back to widest class (w={:.3} gap={:.3})",
                 grid.holes, top.width, top.gap
@@ -543,7 +555,7 @@ impl Grid {
         // Bound total cell count. If every class cannot have its own view,
         // merge neighbours. Each net takes the view its class was merged
         // into, never the default.
-        let budget = (16_000_000 / grid.holes).saturating_sub(1).max(1);
+        let budget = (MAX_HOLES / grid.holes).saturating_sub(1).max(1);
         let (views, of) = merge_views(&profiles, budget);
         for profile in views {
             let view = Self::build(board, rules, Some(profile), grid.layers.clone(), deadline)?;

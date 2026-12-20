@@ -1,8 +1,90 @@
 //! Placement feedback uses static accessibility, not a particular ordering
 //! of routed nets. Only explicitly opted-in, unlocked passives can move.
 use super::{Grid, NetClasses, Rules};
-use pcbmaxxin_core::{Board, Knobs, Side};
+use pcbmaxxin_core::{Board, Footprint, Knobs, Pad, Side};
 use std::collections::{BTreeMap, BTreeSet};
+
+fn nm(x: f64) -> i64 {
+    (x * 1e6).round() as i64
+}
+
+// A row shares its face, long-axis coordinate and land width. Sort by
+// physical position, not pad number, footprint origin or file order.
+fn rows(fp: &Footprint) -> impl Iterator<Item = (usize, i64, Vec<(i64, usize)>)> {
+    let mut rows = BTreeMap::<_, Vec<_>>::new();
+    for (i, p) in fp.pads.iter().enumerate() {
+        if p.thru_hole || (p.rot_deg - (p.rot_deg / 90.).round() * 90.).abs() > 1e-6 {
+            continue;
+        }
+        let (w, h) = p.world_size();
+        if w.max(h) < 2. * w.min(h) {
+            continue;
+        }
+        let (x, y) = fp.pad_world_pos(p);
+        let axis = usize::from(h < w);
+        let front = p.copper_side.unwrap_or(fp.side) == Side::Front;
+        rows.entry((axis, front, nm([y, x][axis]), nm(w.min(h))))
+            .or_default()
+            .push((nm([x, y][axis]), i));
+    }
+    rows.into_iter().map(|((axis, _, _, land), mut row)| {
+        row.sort_unstable();
+        (axis, land, row)
+    })
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Tip {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+impl Tip {
+    pub(super) fn contact(self, (dx, dy): super::Point, pad: &Pad, width: f64) -> (bool, f64) {
+        let (along, across) = match self {
+            Self::Left => (-dx, dy),
+            Self::Right => (dx, dy),
+            Self::Up => (-dy, dx),
+            Self::Down => (dy, dx),
+        };
+        // Only at a flat end may the centreline stop outside the land.
+        // The round cap must overlap it by at least half the trace radius.
+        let flat = pad.size_x.min(pad.size_y) * 0.5 - pad.corner_radius;
+        let allowance = if across.abs() <= flat { width * 0.25 } else { 0. };
+        (along < 0., allowance)
+    }
+}
+
+pub(super) fn stagger(fp: &Footprint, grid: &Grid) -> Vec<Option<Tip>> {
+    let mut tips = vec![None; fp.pads.len()];
+    for (axis, land, row) in rows(fp) {
+        for (i, pair) in row.windows(2).enumerate() {
+            let [(a, left), (b, right)] = [pair[0], pair[1]];
+            let (p, q) = (&fp.pads[left], &fp.pads[right]);
+            if p.net_id == 0 || q.net_id == 0 || p.net_id == q.net_id || a == b {
+                continue;
+            }
+            let x = grid.for_net(p.net_id).profile;
+            let y = grid.for_net(q.net_id).profile;
+            if b - a >= nm((x.width + y.width) * 0.5 + x.gap.max(y.gap)) {
+                continue;
+            }
+            for (j, index, width) in [(i, left, x.width), (i + 1, right, y.width)] {
+                if land <= nm(width) && fp.pads[index].polygon_half_size == [0., 0.] {
+                    tips[index] = Some(match (axis, j.is_multiple_of(2)) {
+                        (0, true) => Tip::Down,
+                        (0, false) => Tip::Up,
+                        (_, true) => Tip::Left,
+                        (_, false) => Tip::Right,
+                    });
+                }
+            }
+        }
+    }
+    tips
+}
 
 /// When a trace just fits between adjacent lands, a sub-grid translation
 /// can erase every legal start on a row. Fit an integer subdivision of the
@@ -16,19 +98,9 @@ pub(super) fn align_leads(
     classes: Option<&NetClasses>,
 ) -> Option<(f64, [Option<f64>; 2])> {
     let mut critical = Vec::new();
-    let nm = |x: f64| (x * 1e6).round() as i64;
     for fp in &board.footprints {
-        let mut rows = BTreeMap::<_, Vec<_>>::new();
-        for p in &fp.pads {
-            if p.thru_hole || (p.rot_deg - (p.rot_deg / 90.).round() * 90.).abs() > 1e-6 {
-                continue;
-            }
-            let (w, h) = p.world_size();
-            if w.max(h) < 2. * w.min(h) {
-                continue;
-            }
-            let (x, y) = fp.pad_world_pos(p);
-            let axis = usize::from(h < w);
+        let dimensions = |(pos, i): (i64, usize)| {
+            let p = &fp.pads[i];
             let profile = classes.and_then(|c| c.exception(p.net_id));
             let net_w = profile.map_or(classes.map_or(width, |c| c.normal.width), |pr| pr.width);
             let net_clr = profile.map_or(classes.map_or(clearance, |c| c.normal.gap), |pr| pr.gap);
@@ -37,13 +109,10 @@ pub(super) fn align_leads(
             } else {
                 net_clr
             };
-            let front = p.copper_side.unwrap_or(fp.side) == Side::Front;
-            rows.entry((axis, front, nm([y, x][axis]), nm(w.min(h))))
-                .or_default()
-                .push((nm([x, y][axis]), p.net_id, nm(net_w), nm(gap)));
-        }
-        for ((axis, _, _, land), mut row) in rows {
-            row.sort_unstable_by_key(|&(pos, _, _, _)| pos);
+            (pos, p.net_id, nm(net_w), nm(gap))
+        };
+        for (axis, land, row) in rows(fp) {
+            let row: Vec<_> = row.into_iter().map(dimensions).collect();
             for run in row.windows(3) {
                 let (pos, net_id, net_w, mid_gap) = run[1];
                 if net_id == 0 {
@@ -82,23 +151,8 @@ pub(super) fn align_leads(
     let (period, _) = periods.into_iter().max_by_key(|&(_, count)| count)?;
     let steps = (period + nm(pitch) - 1) / nm(pitch);
     let fine = period as f64 / steps as f64 / 1e6;
-    let routing_layers = Grid::routing_layers(board).count().max(1) as f64;
-    let volume = ((board.outline.width() / fine).ceil() + 1.)
-        * ((board.outline.height() / fine).ceil() + 1.)
-        * routing_layers;
-    let min_banks = match classes {
-        Some(c) => {
-            let mut distinct = Vec::new();
-            for (_, p) in c.assigned() {
-                if !distinct.contains(&p) {
-                    distinct.push(p);
-                }
-            }
-            (1 + distinct.len()).min(3) as f64
-        }
-        None => 1.,
-    };
-    if fine < 0.025 || volume > 16_000_000. / min_banks {
+    let min_banks = classes.map_or(1, |c| c.view_count().min(Grid::view_capacity(board, pitch)));
+    if fine < 0.025 || Grid::view_capacity(board, fine) < min_banks {
         return None;
     }
     let phase = [0, 1].map(|axis| {
