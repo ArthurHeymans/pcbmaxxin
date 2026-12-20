@@ -173,6 +173,16 @@ impl NetClasses {
         self.exceptions.iter().copied()
     }
 
+    fn view_count(&self) -> usize {
+        let mut distinct = Vec::new();
+        for (_, profile) in self.assigned() {
+            if !distinct.contains(&profile) {
+                distinct.push(profile);
+            }
+        }
+        1 + distinct.len()
+    }
+
     fn exception(&self, net: u32) -> Option<Profile> {
         let i = self
             .exceptions
@@ -756,13 +766,7 @@ impl Rules {
             && !dense
             && let Some(c) = classes.as_ref()
         {
-            let mut distinct = Vec::new();
-            for (_, p) in c.assigned() {
-                if !distinct.contains(&p) {
-                    distinct.push(p);
-                }
-            }
-            let desired_views = (1 + distinct.len()).min(3) as f64;
+            let desired_views = c.view_count().min(3) as f64;
             let max_view_cells = 16_000_000. / desired_views;
             let routing_layers = Grid::routing_layers(board).count().max(1) as f64;
             let view_cells = |p: f64| {
@@ -832,13 +836,21 @@ impl Rules {
             } else {
                 (spacing / (spacing / pitch).ceil() * 1e6).ceil() / 1e6
             };
-            let cells = ((board.outline.width() / aligned).ceil() + 1.)
-                * ((board.outline.height() / aligned).ceil() + 1.)
-                * board.copper_layers.len() as f64;
-            if cells <= 8_000_000. && aligned >= 0.025 {
-                pitch.min(aligned)
-            } else {
+            // A finer lattice can merge a narrow supply into a wider class.
+            // Coarsen only to preserve a view, never past the pitch limits.
+            let capacity = Grid::view_capacity(board, aligned);
+            if aligned < 0.025 || capacity < 2 {
                 pitch
+            } else if fine_leads && let Some(c) = &classes {
+                let required = c.view_count();
+                let current = Grid::view_capacity(board, pitch).min(required);
+                match capacity.min(required).cmp(&current) {
+                    std::cmp::Ordering::Greater if aligned <= requested_pitch.min(diameter / 3.5) => aligned,
+                    std::cmp::Ordering::Less => pitch,
+                    _ => pitch.min(aligned),
+                }
+            } else {
+                pitch.min(aligned)
             }
         } else {
             pitch
@@ -1479,6 +1491,8 @@ fn selected_requests(
         let n = fp.pads.len();
         let centers: Vec<Point> = fp.pads.iter().map(|p| fp.pad_world_pos(p)).collect();
         let masks: Vec<u32> = fp.pads.iter().map(|p| pad_mask(fp, p)).collect();
+        // Use the full grid here, before choosing a width-specific view.
+        let tips = std::cell::LazyCell::new(|| escape::stagger(fp, grid));
         let mut visited = vec![false; n];
         for start_idx in 0..n {
             if visited[start_idx] {
@@ -1527,11 +1541,12 @@ fn selected_requests(
                 let mask = masks[pi];
                 terminal_mask |= mask;
                 let mut cell = grid.at(center);
-                // Never punch a start through a neighbouring pad. Select the
-                // closest accessible grid point inside the actual terminal.
+                // Never punch a start through a neighbouring pad. For blocked
+                // leads on a tight row, prefer alternating ends of the lands.
                 let mut access = free_mask(cell, mask);
                 if access == 0 {
-                    let mut best = f64::INFINITY;
+                    let tip = tips[pi];
+                    let mut best = (true, f64::INFINITY);
                     let reach = ((pad.size_x.max(pad.size_y) * 0.75 / grid.pitch).ceil() as i32)
                         .clamp(3, 80);
                     for i in -reach..=reach {
@@ -1541,10 +1556,17 @@ fn selected_requests(
                                 center.1 + j as f64 * grid.pitch,
                             ));
                             let p = grid.xy(id);
-                            let d = (p.0 - center.0).hypot(p.1 - center.1);
                             let fm = free_mask(id, mask);
-                            if d < best && pad_sdf(center, pad, p) <= 0. && fm != 0 {
-                                best = d;
+                            if fm == 0 {
+                                continue;
+                            }
+                            let delta = (p.0 - center.0, p.1 - center.1);
+                            let (other_end, allowance) = tip.map_or((false, 0.), |end| {
+                                end.contact(delta, pad, grid.profile.width)
+                            });
+                            let rank = (other_end, delta.0.hypot(delta.1));
+                            if rank < best && pad_sdf(center, pad, p) <= allowance {
+                                best = rank;
                                 cell = id;
                                 access = fm;
                             }
@@ -1553,7 +1575,7 @@ fn selected_requests(
                     // A solder jumper can cover the entire SMD land with fixed
                     // artwork. Enter through an overlapping plated land of the
                     // same pin instead. Never assume equal numbers imply contact.
-                    if best.is_infinite()
+                    if access == 0
                         && !pad.thru_hole
                         && !pad.name.is_empty()
                         && let Some(hole) = fp.pads.iter().find(|p| {
@@ -3621,6 +3643,31 @@ fn emit_with_leads(
         stage2_ms: total_ms,
         gpu_shove_ms: 0.,
         total_ms,
+    }
+}
+
+#[test]
+#[ignore = "set DEMOS to the KiCad 10 demo directory; run in release mode"]
+fn tiny_tapeout_full_width_pad_access() {
+    let input = std::path::PathBuf::from(std::env::var_os("DEMOS").expect("DEMOS"))
+        .join("tiny_tapeout/tinytapeout-demo.kicad_pcb");
+    let mut board = Board::load(&input).unwrap();
+    board.strip_routes();
+    let mut knobs = Knobs::default();
+    knobs.infer_from_board(&board, &input);
+    let rules = Rules::for_project(&board, &knobs, &input, 0.4, false).unwrap();
+    let mut solver = Solver::new(&board, &rules).unwrap();
+    let mut nets = requests(&solver.grid, &board, &rules);
+    // Negotiation can move other nets, but cannot undo a static pad trap.
+    let trapped: usize = nets.iter().map(|n| n.tasks.len() - n.routable.len()).sum();
+    assert_eq!(trapped, 0);
+    for (name, width) in [("uio0", 0.245), ("+3V3", 0.25), ("GND", 0.25)] {
+        let n = nets.iter().find(|n| board.net_name_by_id[&n.id] == name).unwrap();
+        assert_eq!(solver.grid.for_net(n.id).profile.width, width);
+    }
+    solver.compete(&mut nets, 1, Phase::Quality);
+    for net in nets {
+        assert_eq!(net.route.paths.len(), net.tasks.len(), "{}", board.net_name_by_id[&net.id]);
     }
 }
 

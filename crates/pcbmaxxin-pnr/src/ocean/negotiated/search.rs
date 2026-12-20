@@ -473,6 +473,16 @@ impl Search {
         if !seeded {
             return Err(RouteFailure::NoStartCell);
         }
+        // A neighbouring escape can occupy the only legal landing cell.
+        // Every step, drill and seed must pass the same ownership check.
+        if let Goal::Pin(pin) = goal
+            && !(0..grid.layers.len()).any(|layer| {
+                let id = pin.cell + area * layer;
+                pin.mask & (1 << layer) != 0 && mode.price(id, grid.cells[id], net).is_some()
+            })
+        {
+            return Err(RouteFailure::Unreachable);
+        }
         let mut end = None;
         let mut best: Option<u32> = None;
         let mut expanded = 0;

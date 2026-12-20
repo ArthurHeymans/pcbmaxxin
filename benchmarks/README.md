@@ -217,6 +217,8 @@ python3 benchmarks/check.py --demo-root "$DEMOS" --solver negotiated --pair-gap 
   --reference-net GND --rounds 400 --auto-feedback kit-dev-coldfire-xilinx_5213
 ```
 
+To check pad access separately, run `DEMOS="$DEMOS" cargo test --release --locked -p pcbmaxxin-pnr --lib tiny_tapeout_full_width_pad_access -- --ignored`. This strips the demo's routes in memory, checks the signal and supply widths and requires a path for every branch in the first round. Paths may still cross each other. Use the independent KiCad check for the final board.
+
 Keep these runs separate. Tiny Tapeout and ColdFire use additional KiCad feedback. ColdFire also uses a larger round budget. Feather exercises explicit USB assignments. Tiny Tapeout has three clearance levels, an RP2040 footprint override, solder jumpers and a net tie. One-Air-Max uses small custom anchors with off-center polygon lands. Even if every explicit copper goal is met, inspect the refilled plane and solder-mask findings.
 
 ### Reading pair measurements
