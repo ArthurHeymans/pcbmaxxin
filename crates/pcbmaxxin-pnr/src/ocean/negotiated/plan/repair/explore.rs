@@ -87,25 +87,31 @@ impl Explore {
             revision: Some(revision),
         };
         let deadline = repair.deadline(start)?;
-        let site = repair.prepare(board, input, rounds, deadline)?;
-        let window = site.window(&repair)?;
+        let preserved = plan.map_or(&[][..], |p| p.remaining.preserved());
         let allowed = self
             .allowed_nets
             .as_ref()
             .map(|names| {
                 names
                     .iter()
-                    .map(|n| resolve(board, n))
+                    .map(|n| {
+                        if preserved.contains(n) {
+                            return Err(format!("net {n} is preserved by route_except").into());
+                        }
+                        resolve(board, n)
+                    })
                     .collect::<Result<HashSet<_>>>()
             })
             .transpose()?;
+        let site = repair.prepare(board, input, rounds, deadline, plan)?;
+        let window = site.window(&repair)?;
         // Fixed copper must be independent of neighbor discovery: an arc
         // on a potential neighbor must not disqualify a target-only bridge.
         let mut results = Results::default();
         results.record(&repair, site.evaluate(&repair, plan));
         let mut trials = Vec::new();
         if results.options.len() < self.candidates && !results.timed_out {
-            let groups = match window.groups(self.max_movable_nets, allowed.as_ref()) {
+            let groups = match window.groups(self.max_movable_nets, allowed.as_ref(), preserved) {
                 Ok(groups) => groups,
                 Err(_) if Instant::now() >= deadline => {
                     results.timed_out = true;
@@ -253,7 +259,7 @@ impl super::Site<'_> {
 }
 
 impl Window<'_> {
-    fn groups(&self, cap: usize, allowed: Option<&HashSet<u32>>) -> Result<Vec<Vec<u32>>> {
+    fn groups(&self, cap: usize, allowed: Option<&HashSet<u32>>, preserved: &[String]) -> Result<Vec<Vec<u32>>> {
         let board = self.original;
         let grid = self.base.for_net(self.target);
         let circuit = super::Circuit::for_preview(board, &grid.layers, &self.goals, &self.rules);
@@ -267,8 +273,10 @@ impl Window<'_> {
         if cap == 0 {
             return Ok(vec![vec![]]);
         }
-        let cut =
-            self.eligible(|id| id != self.target && allowed.is_none_or(|a| a.contains(&id)))?;
+        let cut = self.eligible(|id| {
+            id != self.target && allowed.is_none_or(|a| a.contains(&id))
+                && !board.net_name_by_id.get(&id).is_some_and(|n| preserved.contains(n))
+        })?;
         let mut eligible: HashSet<_> = cut
             .segments
             .iter()

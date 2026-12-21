@@ -20,14 +20,16 @@ def main():
     parser.add_argument('--binary', type=Path, default=HERE.parent/'target/release/pcbmaxxin')
     parser.add_argument('--output', type=Path)
     parser.add_argument('--cuda', action='store_true')
-    parser.add_argument('--electrical-only', action='store_true', help='Only supply budget and class geometry')
+    subset = parser.add_mutually_exclusive_group()
+    subset.add_argument('--electrical-only', action='store_true', help='Only supply budget and class geometry')
+    subset.add_argument('--preserve-only', action='store_true', help='Only fixed copper and CM5 trunk routing')
     parser.add_argument('--boards', type=Path, help='Also exercise USB GbE placement retry')
     args = parser.parse_args()
     root = args.output or Path(tempfile.mkdtemp(prefix='plan-'))
     print(root, flush=True)
     originals = {}
 
-    def run(name, case, spec, reject=None):
+    def run(name, case, spec, reject=None, timeout=180):
         if name not in originals:
             folder = root/name
             folder.mkdir(parents=True, exist_ok=False)
@@ -44,7 +46,7 @@ def main():
         plan = out.with_suffix('.plan.json')
         plan.write_text(json.dumps(spec, indent=2)+'\n')
         proc = subprocess.run([args.binary, 'plan', original, '--spec', plan, '-o', out],
-                              capture_output=True, text=True, timeout=180, check=False)
+                              capture_output=True, text=True, timeout=timeout, check=False)
         out.with_suffix('.log').write_text(proc.stderr)
         if reject:
             require(proc.returncode and reject in proc.stderr, f'{case}: expected {reject}: {proc.stderr[-500:]}')
@@ -61,6 +63,64 @@ def main():
         require(not verified['unconnected'] and not verified['new_errors'], f'{case}: {verified}')
         print(case, report['tasks'], 'guided:', report['guided_routes'], flush=True)
         return report
+
+    cm5 = 'CM5_MINIMA_3'
+    if not args.electrical_only:
+        plan = read_report(HERE/'cm5-preserve.json')
+        held = plan['remaining']['route_except']
+        run(cm5, 'overlap', {**plan, 'tasks': [{'route': {'kind': 'power', 'net': held[0]}}]},
+            'specified twice')
+        run(cm5, 'stitch-held', {**plan, 'stitch_nets': [held[0]]}, 'must name unlisted nets')
+        run(cm5, 'shift-held', {**plan, 'shift_mm': 0.3}, 'cannot move parts')
+        original = originals[cm5][0]
+
+        def copper(path):
+            # Include arcs and both multiline originals and one-line generated
+            # records. Compare raw bytes, not just track and via counts.
+            raw = path.read_bytes()
+            names = {num: name.decode() for num, name in re.findall(rb'^\t\(net (\d+) "([^"]+)"\)$', raw, re.M)}
+            records = re.findall(rb'(?ms)^\t\((?:segment|arc|via)\b(?: [^\n]*|\n.*?^\t\))', raw)
+            by_net = {}
+            for record in records:
+                match = re.search(rb'\(net (\d+)\)', record)
+                if not match:
+                    raise RuntimeError(f'unidentified copper in {path}')
+                by_net.setdefault(names[match[1]], []).append(record)
+            return by_net
+
+        before = copper(original)
+        require(any(b'(width 3)' in r for r in before['M2_3V3']), 'missing power trunk')
+        # Both plans must preserve the curved pairs and the supply feeding
+        # U702, not just its output trunk. The sideband plan also freezes GND.
+        paired = {n for n in before if n.endswith(('_P', '_N'))}
+        rails = {'M2_3V3', '/PCIe-M2/M2_LX', '/PCIe-M2/FB', '+5V', '+3V3_PI', 'VBUS_USB2.0', '+BATT'}
+        require(len(paired) == 36 and (paired | rails).issubset(held), 'incomplete CM5 protection')
+        controls = {'/CM5/PCIE_PI.PWR_EN', '/CM5/PCIE_PI.nCLKREQ', '/CM5/PCIE_PI.nRST',
+                    '/CM5/PCIE_PI.nWAKE', 'Net-(J701-SUSCLK)'}
+        sideband = {'remaining': {'route_except': sorted(before.keys()-controls)}, 'tasks': []}
+        for case, spec in [('sideband', sideband), ('protected', plan)]:
+            result = run(cm5, case, spec, timeout=600)
+            keep = spec['remaining']['route_except']
+            require(result['preserved_nets'] == keep and not result['moved'], 'wrong retained nets or placement')
+            output = original.with_name(case+'.kicad_pcb')
+            after = copper(output)
+            for name in keep:
+                require(before[name] == after[name], f'{case}: changed {name} copper')
+            report = output.with_suffix('.diff.json')
+            with report.open('wb') as stream:
+                subprocess.run([args.binary, 'diff', original, output, '--drc'], stdout=stream, timeout=180, check=True)
+            diff = read_report(report)
+            require(not diff['drc']['added'] and not diff['drc']['opens_after'], 'new findings after refill')
+            changed = set(diff['changed_nets'])
+            require(changed and not changed.intersection(keep), 'no reroute or touched a retained net')
+            if case == 'sideband':
+                require(changed == controls and result['stitch_vias'] == 0, 'unexpected sideband reroute')
+            else:
+                require('GND' in changed and result['stitch_vias'] > 0, 'missing GND repair with retained arcs')
+            print(sum(len(before[n]) for n in keep), 'retained records,', len(changed), 'changed nets,',
+                  result['stitch_vias'], 'ground stitches', flush=True)
+        if args.preserve_only:
+            return
 
     # A 15 mm run at 0.6 mm is 25 squares. This is a geometry regression
     # limit, not a load or current rating for the demo.
@@ -79,8 +139,6 @@ def main():
     switch = {'kind': 'power', 'net': 'Net-(U2-SW)', 'max_track_squares': 100}
     run('One-Air-Max', 'local-pour', {'remaining': 'keep', 'tasks': [
         {'route': switch}]}, 'two pads and no pours')
-
-    cm5 = 'CM5_MINIMA_3'
 
     def widths(case, expected):
         # The pinned CM5 board uses numeric net IDs. The writer emits each

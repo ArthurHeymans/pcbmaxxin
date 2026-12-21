@@ -119,6 +119,19 @@ cargo build --release
 
 `remaining` is required. `keep` preserves unselected track, arc and via records. `route` strips the original routing and negotiates unlisted nets after the named tasks. Tasks run in order, and each accepted group is fixed copper for the next. Use exact net names, once per plan. Selected locked copper and boards with teardrop zones are rejected. Keep the original project for editing: this exports the board and rule files, not a complete schematic project. Refill zones after opening the result.
 
+Use `"remaining": {"route_except": ["M2_3V3", "+5V"]}` to leave named nets in place while rerouting the rest. The [CM5 example](benchmarks/cm5-preserve.json) keeps the tracks, arcs and vias of 49 nets, including the supplies and all 18 routed pairs. It retains U702's M.2 buck output, switch node, feedback and enable, plus U701's USB switch current-limit trace.
+
+```sh
+pcbmaxxin plan "$DEMOS/cm5_minima/CM5_MINIMA_3.kicad_pcb" \
+  --spec benchmarks/cm5-preserve.json -o cm5-rerouted.kicad_pcb
+```
+
+Each exception needs existing track, arc or via copper. The router retains all those records on each named net, not just its widest traces. It routes named tasks first, then all other unlisted nets. Exceptions cannot be tasks, stitching targets or movable neighbors. Placement shifts are disabled. `preserved_nets` lists the exceptions. `route_except` rejects increases in KiCad findings after refill, including warnings, by type, item description and location. KiCad reports isolated copper at the zone corner, so one island can replace another in the same zone undetected. Neither the pour shapes nor the return paths are frozen.
+
+Optional `stitch_nets` lets `plan` try through vias on the listed remainder nets after all opens close. The report counts accepted additions in `stitch_vias`. This uses the same [floating-fill repair](#ocean-routing) as `repair-planes`, without running general plane or thermal repair on preserved copper. Omit `stitch_nets` for previews, which cannot refill. Stitching requires through vias. The plan reserves retained arcs as obstacles.
+
+**Do not use the CM5 example as a recommended layout.** It reroutes GND and retains none of the 279 original GND via positions. On KiCad 10.0.8, 26 of 40 pair vias originally had a GND via within 1 mm, compared with only 5 after routing. Adding GND to `route_except` and removing `stitch_nets` left four GND opens after 160 rounds. The narrower [sideband case](benchmarks/README.md#verified-plans) keeps the original ground vias and changes only five control nets. Check return paths at each transition. Unlisted power feeds can also reroute at signal width. A verified plan does not establish current capacity or signal integrity.
+
 To let neighboring nets move together, use a task such as `{"route":{"kind":"group","nets":["/A15","/A14","/A13"]}}`. This releases each entire named net, not just its obstructing span. Use the exact net names reported by `score`. With older exports containing unescaped backslashes in net names, re-save a copy in KiCad first.
 
 Optional **task preferences** steer search without relaxing any hard limits. Higher integer `priority` goes first (default 0, stable ties); task results and cache prefixes use that order. `prefer_layers` adds five cost units per planar step on other layers. `via_cost` sets the search price of a layer change (1 to 10000; a straight step costs 10). `corridor_mm: [left, top, right, bottom]` seeds a five-unit congestion penalty outside the rectangle for direct, non-pair negotiation. Preferences are not guarantees. Use `layers` and `max_vias` for hard constraints. In `keep` mode, include all nets allowed to change in the plan; all other copper remains fixed.
@@ -159,7 +172,7 @@ See [the plan regression checks](benchmarks/README.md#verified-plans) for pinned
 
 A plain preview or `apply` never exports a board. It reports `verified: false` even when the local checks pass. It checks explicit named groups against a geometric copper model, not the complete KiCad rule set. It does not refill pours, verify reference coverage, repair planes or move parts. The unlisted remainder uses the normal grid checks. Preview can accept a layout that fails KiCad or differs from a later verified retry. Use `plan` for the final board.
 
-A stream keeps the initial board snapshot. Restart after changing input files. Changed project or custom rule files invalidate the session. A rejected request leaves the previous successful preview intact. `reused_groups` counts unchanged leading tasks with the same initial obstacles and guide. Changing which nets are retained invalidates the whole prefix in `keep` mode. In `route` mode the unlisted remainder is always solved again. No cached preview is used by `plan`.
+A stream keeps the initial board snapshot. Restart after changing input files. Changed project or custom rule files invalidate the session. A rejected request leaves the previous successful preview intact. `reused_groups` counts unchanged leading tasks with the same initial obstacles and guide. Changing which nets are retained invalidates the whole prefix in `keep` and `route_except` modes. In `route` mode the unlisted remainder is always solved again. No cached preview is used by `plan`.
 
 `stages_seconds` totals grid construction, retained copper stamping (`freeze`), search, emission including optional ribbon fitting, local checks, KiCad checks including scratch I/O, and plane repair including its own checks. The fields exclude some overhead such as parsing and cloning, and may include work on failed attempts. Use `verified_seconds` for the complete plan, or `preview_seconds` for a local request.
 

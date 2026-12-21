@@ -93,8 +93,8 @@ impl PreviewSession {
         }
         let mut prepared = prepare(&self.input, self.source.clone(), &plan, self.rounds)?;
         let mut prefix = Prefix::new();
-        // In keep mode, even a later task can change the initial obstacle
-        // set. Full plans strip everything before routing the first task.
+        // In keep mode even a later task changes the initial obstacle set.
+        // Otherwise `remaining` includes the full list of retained nets.
         if let Some(old) = self.history.last()
             && let Origin::Planned {
                 plan: prior,
@@ -103,7 +103,7 @@ impl PreviewSession {
             } = &old.origin
             && prior.guide == plan.guide
             && prior.remaining == plan.remaining
-            && (plan.remaining == super::Remaining::Route || *selected == prepared.selected)
+            && (plan.remaining != super::Remaining::Keep || *selected == prepared.selected)
         {
             let common = prior
                 .tasks
@@ -165,18 +165,14 @@ impl PreviewSession {
         let deadline = request.deadline(start)?;
         self.check_source()?;
         let current = self.current()?;
+        let plan = self.history.last().and_then(|old| old.origin.plan()).cloned();
         let super::repair::Candidate {
             board: actual,
             export,
             patch,
             mut report,
             ..
-        } = request.run(&current, &self.input, self.rounds, deadline)?;
-        let plan = self
-            .history
-            .last()
-            .and_then(|old| old.origin.plan())
-            .cloned();
+        } = request.run(&current, &self.input, self.rounds, deadline, plan.as_deref())?;
         super::repair::check_plan(plan.as_deref(), &actual)?;
         let assessment = super::score::assess(&current, &actual);
         report["diff"] = assessment.diff;
@@ -288,7 +284,7 @@ impl PreviewSession {
         let checked = crate::drc::refill_copy(&scratch)?;
         time()?;
         checked.validate_plan(&before, (&self.source).into())?;
-        reject_new_findings(&checked, &before)?;
+        checked.reject_new_findings(&before)?;
         let refilled = Board::load(&scratch)?;
         for task in plan.iter().flat_map(|plan| &plan.tasks) {
             task.measure(&refilled)?;
@@ -324,17 +320,18 @@ impl PreviewSession {
         let checked = crate::drc::refill_copy(&scratch)?;
         checked.validate_plan(&before, (&self.source).into())?;
         let refilled = Board::load(&scratch)?;
+        let plan = candidate.origin.plan();
+        let preserved = plan.map_or(&[][..], |p| p.remaining.preserved());
+        if !preserved.is_empty() || !matches!(candidate.origin, Origin::Planned { .. }) {
+            checked.reject_new_findings(&before)?;
+        }
         let copper = match &candidate.origin {
             Origin::Planned { .. } => copper,
             Origin::Repaired { .. } | Origin::Refined(_) => {
-                reject_new_findings(&checked, &before)?;
                 Board::load(candidate.export.path())?.with_checked_fills(&refilled)?
             }
         };
-        let tasks = candidate
-            .origin
-            .plan()
-            .into_iter()
+        let tasks = plan.into_iter()
             .flat_map(|plan| &plan.tasks)
             .map(|t| t.measure(&refilled))
             .collect::<Result<Vec<_>>>()?;
@@ -342,25 +339,9 @@ impl PreviewSession {
         Ok(Verified {
             copper,
             rules: &self.rules,
-            report: serde_json::json!({"verified":true,"revision":revision,"tasks":tasks,"drc":checked.report,"verified_seconds":start.elapsed().as_secs_f64()}),
+            report: serde_json::json!({"verified":true,"revision":revision,"preserved_nets":preserved,"tasks":tasks,"drc":checked.report,"verified_seconds":start.elapsed().as_secs_f64()}),
         })
     }
-}
-
-fn reject_new_findings(checked: &crate::drc::Checked, before: &crate::drc::Checked) -> Result<()> {
-    let findings: Vec<_> = checked
-        .new_findings(before)
-        .take(8)
-        .map(|(kind, items)| format!("{kind}: {}", items.join(", ")))
-        .collect();
-    if findings.is_empty() {
-        return Ok(());
-    }
-    Err(format!(
-        "regional repair introduced new KiCad findings: {}",
-        findings.join("; ")
-    )
-    .into())
 }
 
 pub struct Verified<'a> {
