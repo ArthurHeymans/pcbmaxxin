@@ -10,8 +10,9 @@ import json
 from pathlib import Path
 import subprocess
 import time
+from typing import Any
 
-from check import run_router
+from check import BLOCKING_WARNINGS, run_router
 
 
 def digest(path):
@@ -23,7 +24,7 @@ def measure(args, name, folder):
     if not source.is_file():
         return {'status': 'missing'}
     out = folder / 'ocean.kicad_pcb'
-    row = {'input': digest(source)}
+    row: dict[str, Any] = {'input': digest(source)}
     project = source.with_suffix('.kicad_pro')
     if project.is_file():
         row['project'] = digest(project)
@@ -49,14 +50,21 @@ def measure(args, name, folder):
                    stdout=subprocess.DEVNULL, check=True, timeout=args.timeout)
     checked = json.loads(report.read_text())
     row['opens'] = len(checked['unconnected_items'])
-    row['blocking'] = collections.Counter(v['type'] for v in checked['violations']
-        if v['severity'] != 'warning' or v['type'] in ('track_dangling', 'via_dangling', 'net_conflict'))
+    # A bare board may lack the vias that will anchor its fills. None of
+    # those islands are acceptable on a completed quality route.
+    row['blocking'] = collections.Counter(
+        v['type'] for v in checked['violations']
+        if v['severity'] != 'warning' or v['type'] in BLOCKING_WARNINGS or v['type'] == 'net_conflict'
+    )
     if row['opens'] or row['blocking']:
         row['status'] = 'DRC regression'
         return row
     # Re-read physical copper rather than trusting the path and goal counts.
     raw = subprocess.check_output([args.binary, '--json', 'inspect', out], timeout=args.timeout)
-    metrics = json.loads(raw)['metrics']
+    try:
+        metrics = json.loads(raw)['metrics']
+    except (ValueError, KeyError) as error:
+        raise ValueError(f'Inspector did not report copper metrics for {out}') from error
     new = row['result']
     if (new['vias'] != metrics['via_count'] or
             abs(new['trace_mm'] - metrics['routed_length_mm']) > 0.01):

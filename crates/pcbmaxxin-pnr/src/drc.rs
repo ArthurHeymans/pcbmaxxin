@@ -90,6 +90,23 @@ pub(crate) struct Island {
     pub anchor: (f64, f64),
 }
 
+/// Capture the original input before a plan strips or replaces its copper.
+#[derive(Clone, Copy)]
+pub(crate) enum PlanInput {
+    Bare,
+    WithRoutes,
+}
+
+impl From<&pcbmaxxin_core::Board> for PlanInput {
+    fn from(board: &pcbmaxxin_core::Board) -> Self {
+        if board.segments.is_empty() && board.vias.is_empty() && board.doc.ast().arcs.is_empty() {
+            Self::Bare
+        } else {
+            Self::WithRoutes
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Checked {
     islands: BTreeMap<Vec<String>, Island>,
@@ -145,6 +162,16 @@ impl Checked {
             .chain(self.islands.values_mut().map(|i| &mut i.layer))
     }
 
+    pub(crate) fn island_counts(&self) -> BTreeMap<&str, usize> {
+        let mut counts = BTreeMap::new();
+        for ((kind, objects), n) in &self.violations {
+            if kind == "isolated_copper" && let Some(island) = self.islands.get(objects) {
+                *counts.entry(island.net.as_str()).or_default() += n;
+            }
+        }
+        counts
+    }
+
     pub(crate) fn new_islands(&self, before: &Self) -> impl Iterator<Item = &Island> {
         self.islands.iter().filter_map(|(objects, island)| {
             let key = ("isolated_copper".to_owned(), objects.clone());
@@ -165,10 +192,31 @@ impl Checked {
         Ok(())
     }
 
-    /// Every connection closes and the copper adds no blocking finding
-    /// the unrouted input did not already have, such as a courtyard error.
+    // Only completed nets can supply a reference for island multiplicity.
+    // An open with no identifiable net cannot establish that any net was complete.
+    pub(crate) fn validate_plan(&self, before: &Self, input: PlanInput) -> Result<(), PnrError> {
+        self.validate_against(before)?;
+        for (kind, items) in self.blocking.keys() {
+            if kind != "isolated_copper" {
+                continue;
+            }
+            if matches!(input, PlanInput::Bare)
+                || before.open_items.contains_key("")
+                || self.islands.get(items).is_none_or(|island| before.open_items.contains_key(&island.net))
+            {
+                return Err(PnrError::Drc(format!(
+                    "isolated_copper without a connected input net: {}", items.join(", ")
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Quality mode always starts from an unrouted input. Existing unrelated
+    /// blockers such as a courtyard error can remain, but no islands can.
     pub(crate) fn clean_route_from(&self, input: &Self) -> bool {
         self.report.unconnected_count == 0
+            && !self.report.by_type.contains_key("isolated_copper")
             && !self.report.by_type.contains_key("net_conflict")
             && self.blocking.iter().all(|(item, n)| *n <= input.blocking.get(item).copied().unwrap_or(0))
     }
@@ -437,7 +485,11 @@ pub(crate) fn parse_report(text: &str) -> Result<Checked, PnrError> {
                 net: net.to_owned(), layer: layer.to_owned(), anchor: (pos.x, pos.y),
             });
         }
-        if item.severity != "warning" || matches!(item.kind.as_str(), "track_dangling" | "via_dangling") {
+        // KiCad reports isolated fill once per island, often with identical
+        // zone anchors. Keep the multiplicity, not just the set of zones.
+        if item.severity != "warning"
+            || matches!(item.kind.as_str(), "track_dangling" | "via_dangling" | "isolated_copper")
+        {
             *blocking.entry((item.kind.clone(), objects.clone())).or_insert(0) += 1;
         }
         *violations.entry((item.kind.clone(), objects)).or_insert(0) += 1;
@@ -501,6 +553,41 @@ fn fixing_ground_must_not_split_another_plane() {
     .unwrap();
     assert!(matches!(before.open_items["GND"][0][1], Endpoint::Zone));
     assert!(!after.improves(&before));
+}
+
+#[test]
+#[ignore = "set DEMOS to the KiCad 10.0.8 demo directory; requires kicad-cli"]
+fn bare_input_cannot_grandfather_isolated_copper() {
+    use pcbmaxxin_core::Board;
+    let input = std::path::PathBuf::from(std::env::var_os("DEMOS").expect("DEMOS"))
+        .join("cm5_minima/CM5_MINIMA_3.kicad_pcb");
+    let board = Board::load(&input).unwrap();
+    let routed = isolated_check(&input).unwrap();
+    assert_eq!(routed.report.unconnected_count, 0);
+    assert!(routed.islands.values().any(|island| island.net == "GND"));
+    assert!(routed.validate_plan(&routed, PlanInput::from(&board)).is_ok());
+    assert!(!routed.clean_route_from(&routed));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("partial.kicad_pcb");
+    std::fs::copy(input.with_extension("kicad_pro"), path.with_extension("kicad_pro")).unwrap();
+    let mut bare = board.clone();
+    bare.strip_routes();
+    bare.save(&path).unwrap();
+    let bare = Board::load(&path).unwrap();
+    assert!(routed.validate_plan(&routed, PlanInput::from(&bare)).is_err());
+
+    // Both partial boards retain the same GND zone warning. Only the one
+    // with an unrelated PCIe open has a completed GND reference.
+    for (name, allowed) in [("GND", false), ("/CM5/PCIE_PI.RX_P", true)] {
+        let mut partial = board.clone();
+        let id = board.nets.iter().find(|n| n.name == name).unwrap().id;
+        partial.strip_nets(&[id].into()).unwrap();
+        partial.save(&path).unwrap();
+        let before = check(&path).unwrap();
+        assert!(before.open_items.contains_key(name));
+        assert!(routed.validate_against(&before).is_ok());
+        assert_eq!(routed.validate_plan(&before, PlanInput::from(&partial)).is_ok(), allowed, "{name}");
+    }
 }
 
 #[test]

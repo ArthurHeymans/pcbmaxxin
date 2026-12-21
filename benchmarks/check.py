@@ -34,6 +34,9 @@ def read_report(path):
         raise RuntimeError(f'Cannot read report {path}') from error
 
 
+BLOCKING_WARNINGS = {'track_dangling', 'via_dangling', 'isolated_copper'}
+
+
 def drc(board, baseline=None):
     report = board.with_suffix('.json')
     subprocess.run(['kicad-cli', 'pcb', 'drc', '--format', 'json', '--severity-all',
@@ -41,13 +44,13 @@ def drc(board, baseline=None):
                    timeout=1200)
     data = read_report(report)
     violations = collections.Counter(v['type'] for v in data['violations'])
-    # UUIDs can change on export and can repeat across footprints. Do not
-    # cancel a new error against a fixed error elsewhere on the board.
+    # UUIDs can change on export and can repeat across footprints. Multiple
+    # islands of one zone also share its description and outline vertex.
     errors = collections.Counter(
         (v['type'], tuple(sorted((i['description'], i['pos']['x'], i['pos']['y'])
                                  for i in v['items'])))
         for v in data['violations']
-        if v['severity'] == 'error' or v['type'] in ('track_dangling', 'via_dangling')
+        if v['severity'] == 'error' or v['type'] in BLOCKING_WARNINGS
     )
     added = collections.Counter()
     if baseline is not None:
