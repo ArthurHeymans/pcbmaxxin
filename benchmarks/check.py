@@ -174,6 +174,8 @@ def run(args, name):
         result['binary_sha256'] = hashlib.sha256(args.binary.read_bytes()).hexdigest()
     if args.pair_gap is not None:
         result['pair_gap_mm'] = args.pair_gap
+    if args.stitch_net:
+        result['stitch_nets'] = args.stitch_net
     if args.auto_feedback:
         result['auto_feedback'] = True
     if args.plane_snapshot:
@@ -246,10 +248,13 @@ def run(args, name):
                 continue
         if engine == 'ocean' and args.repair_planes and (
             report['unconnected'] or report['new_errors']['starved_thermal']
+            or (args.stitch_net and report['new_errors']['isolated_copper'])
         ):
             repaired = folder / 'repaired.kicad_pcb'
-            failure = run_router([args.binary.resolve(), 'repair-planes', out, '-o', repaired],
-                                 folder, 'repair', args.timeout)
+            cmd = [args.binary.resolve(), 'repair-planes', out, '-o', repaired]
+            for net in args.stitch_net:
+                cmd.append('--stitch-net='+net)
+            failure = run_router(cmd, folder, 'repair', args.timeout)
             if failure:
                 result['repaired'] = {'seconds': round(time.monotonic() - start, 2), 'failure': failure}
                 continue
@@ -335,6 +340,8 @@ if __name__ == '__main__':
     p.add_argument('--upgrade-copy', action='store_true', help='Normalize legacy inputs with KiCad on the staged copy')
     p.add_argument('--escape-shift-mm', type=float, help='Opt into a separate placement experiment')
     p.add_argument('--repair-planes', action='store_true')
+    p.add_argument('--stitch-net', action='append', default=[],
+                   help='Allow floating fill stitches on this exact net during plane repair. Repeatable.')
     p.add_argument('--quality', action='store_true', help='Measure route geometry and named pair candidates')
     p.add_argument('--reference-net', help='Refill scratch copies to estimate adjacent reference copper on pairs')
     p.add_argument('--pair-gap', type=float, help='Refine complementary nets at this edge gap in mm; implies --quality')
@@ -371,6 +378,8 @@ if __name__ == '__main__':
             p.error('feedback cycles require fixed placement and start without previous reports')
         args.solver = 'negotiated'
         args.repair_planes = True
+    if args.stitch_net and (not args.repair_planes or 'ocean' not in engines):
+        p.error('--stitch-net requires --repair-planes with Ocean')
     if args.plane_feedback and (len(args.names) != 1 or args.engines != 'ocean' or args.escape_shift_mm is not None):
         p.error('plane feedback requires one fixed-placement Ocean benchmark')
     args.output = args.output or Path(tempfile.mkdtemp(prefix='ocean-'))

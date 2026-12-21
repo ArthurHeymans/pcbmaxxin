@@ -101,6 +101,40 @@ fn opposite_face_ground_lands_need_a_stitching_via() {
 }
 
 #[test]
+#[ignore = "set CM5_ROUTED to the connected 160-round Ocean export; requires KiCad 10"]
+fn stitch_floating_cm5_copper_without_moving_signals() {
+    let input = std::path::PathBuf::from(std::env::var_os("CM5_ROUTED").expect("CM5_ROUTED"));
+    let mut board = Board::load(&input).unwrap();
+    let mut knobs = Knobs::default();
+    knobs.infer_from_board(&board, &input);
+    let original_vias = board.vias.len();
+    let added = pcbmaxxin_pnr::ocean::repair_planes(&mut board, &input, &knobs).unwrap();
+    assert_eq!(added, 0);
+    assert_eq!(board.vias.len(), original_vias, "floating fill must be opt-in");
+    let added = pcbmaxxin_pnr::ocean::repair_planes_with_stitches(
+        &mut board, &input, &knobs, &["GND".into()],
+    ).unwrap();
+    assert_eq!(added.segments, 0);
+    let stitches = board.vias.len() - original_vias;
+    assert!(stitches > 0 && stitches == added.vias);
+    assert!(board.vias[original_vias..].iter().all(|v| board.net_name_by_id[&v.net_id] == "GND"));
+
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("stitched.kicad_pcb");
+    std::fs::copy(input.with_extension("kicad_pro"), out.with_extension("kicad_pro")).unwrap();
+    board.save(&out).unwrap();
+    let checked = pcbmaxxin_pnr::drc::compare(&input, &out).unwrap();
+    assert_eq!(checked["before"]["unconnected_count"], 0);
+    assert_eq!(checked["after"]["unconnected_count"], 0);
+    assert_eq!(checked["added"], serde_json::json!([]));
+    let removed: u64 = checked["removed"].as_array().unwrap().iter()
+        .filter(|item| item["kind"] == "isolated_copper")
+        .map(|item| item["count"].as_u64().unwrap())
+        .sum();
+    assert!(removed >= stitches as u64);
+}
+
+#[test]
 fn a_guard_ring_leaves_the_interior_routable() {
     // Glasgow Rev C2 uses a keepout spanning the board with an inner cutout.
     let file = Path::new("tests/fixtures/ring.kicad_pcb");
