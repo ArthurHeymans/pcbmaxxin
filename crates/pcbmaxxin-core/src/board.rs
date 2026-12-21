@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use kiutils_kicad::{PcbDocument, PcbFile};
@@ -254,7 +254,9 @@ pub struct Board {
     pub copper_layers: Vec<CopperLayer>,
     pub nets: Vec<Net>,
     pub net_name_by_id: HashMap<u32, String>,
-    /// Copper zone pour layers per net ID (non-keepout, non-teardrop zones).
+    /// Nets with copper zones of any size, including local pad heatsinks.
+    pub copper_zone_nets: HashSet<u32>,
+    /// Plane-sized zones only. Excludes keepouts and teardrops.
     pub zone_layers_by_net: HashMap<u32, Vec<String>>,
     /// Intended pours. Only KiCad's refill can confirm actual plane connectivity.
     pub pours: HashMap<u32, Vec<Pour>>,
@@ -563,7 +565,7 @@ impl Board {
         let via_nets = route_nets("via")?;
         let net_name_by_id: HashMap<u32, String> =
             nets.iter().map(|n| (n.id, n.name.clone())).collect();
-        let (zone_layers_by_net, pours) =
+        let (copper_zone_nets, zone_layers_by_net, pours) =
             extract_zone_layers_from_cst(doc.cst().nodes.first(), &net_id_by_name)?;
         let keepouts = extract_keepouts_from_cst(doc.cst().nodes.first());
 
@@ -707,6 +709,7 @@ impl Board {
             copper_layers,
             nets,
             net_name_by_id,
+            copper_zone_nets,
             zone_layers_by_net,
             pours,
             keepouts,
@@ -1949,16 +1952,17 @@ fn unescape(body: &str) -> String {
     out
 }
 
-type ZoneMap = (HashMap<u32, Vec<String>>, HashMap<u32, Vec<Pour>>);
+type ZoneMap = (HashSet<u32>, HashMap<u32, Vec<String>>, HashMap<u32, Vec<Pour>>);
 
 fn extract_zone_layers_from_cst(
     root: Option<&Node>,
     net_id_by_name: &HashMap<String, u32>,
 ) -> Result<ZoneMap, CoreError> {
+    let mut copper_nets = HashSet::new();
     let mut map: HashMap<u32, Vec<String>> = HashMap::new();
     let mut pours: HashMap<u32, Vec<Pour>> = HashMap::new();
     let Some(Node::List { items, .. }) = root else {
-        return Ok((map, pours));
+        return Ok((copper_nets, map, pours));
     };
     for node in items {
         if list_head(node) != Some("zone") {
@@ -1971,7 +1975,7 @@ fn extract_zone_layers_from_cst(
         if z_items.iter().any(|c| list_head(c) == Some("keepout")) || is_teardrop_zone(node) {
             continue;
         }
-        // Skip tiny local copper islands (< 6mm x 6mm) so pad heatsinks aren't mistaken for power planes.
+        // Keep local copper in the net inventory without routing to it as a plane.
         let contours: Vec<Vec<_>> = children(z_items, "polygon")
             .flat_map(|poly| children(poly, "pts"))
             .map(|pts| {
@@ -1988,9 +1992,7 @@ fn extract_zone_layers_from_cst(
             lo = [lo[0].min(x), lo[1].min(y)];
             hi = [hi[0].max(x), hi[1].max(y)];
         }
-        if hi[0] - lo[0] < 6.0 && hi[1] - lo[1] < 6.0 {
-            continue;
-        }
+        let local = hi[0] - lo[0] < 6.0 && hi[1] - lo[1] < 6.0;
         // Extract net ID (KiCad 10: `(net "Name")`, KiCad 8/9: `(net 1)` + `(net_name "Name")`).
         let mut net_id = 0u32;
         for c in z_items {
@@ -2055,6 +2057,10 @@ fn extract_zone_layers_from_cst(
                     if !lname.ends_with(".Cu") {
                         continue;
                     }
+                    copper_nets.insert(net_id);
+                    if local {
+                        continue;
+                    }
                     let entry = map.entry(net_id).or_default();
                     if !entry.iter().any(|l| l == lname) {
                         entry.push(lname.to_owned());
@@ -2075,7 +2081,7 @@ fn extract_zone_layers_from_cst(
             }
         }
     }
-    Ok((map, pours))
+    Ok((copper_nets, map, pours))
 }
 
 fn custom_pad_bounds(root: Option<&Node>) -> HashMap<(usize, usize), [f64; 2]> {

@@ -113,13 +113,14 @@ enum Route {
     },
     Power {
         net: String,
+        max_track_squares: Option<f64>,
     },
 }
 
 impl Route {
     fn names(&self) -> &[String] {
         match self {
-            Self::Signal { net } | Self::Power { net } => std::slice::from_ref(net),
+            Self::Signal { net } | Self::Power { net, .. } => std::slice::from_ref(net),
             Self::Pair { nets, .. } => nets,
             Self::Bus { nets, .. } | Self::Group { nets } => nets,
         }
@@ -139,10 +140,16 @@ fn resolve(board: &Board, name: &str) -> Result<u32> {
 }
 
 impl Task {
-    fn rules(&self, _board: &Board, base: &Rules, project: &Path) -> Result<Rules> {
-        // Without an override every net keeps its class dimensions; partial
-        // overrides replace only the specified dimension(s).
-        let mut rules = base.with_task_overrides(project, self.width_mm, self.via)?;
+    fn rules(&self, board: &Board, base: &Rules, project: &Path) -> Result<Rules> {
+        // Pair dimensions belong to a declared pair, never to an unrelated
+        // signal or a group whose names happen to have matching suffixes.
+        let width = match (&self.route, self.width_mm) {
+            (Route::Pair { nets: [a, b], .. }, None) => {
+                base.pair_width(resolve(board, a)?, resolve(board, b)?)
+            }
+            _ => self.width_mm,
+        };
+        let mut rules = base.with_task_overrides(project, width, self.via)?;
         if let Some(cost) = self.via_cost {
             if !(1..=10_000).contains(&cost) {
                 return Err("via_cost must be 1..10000".into());
@@ -190,6 +197,25 @@ impl Task {
             vias.push(count);
         }
         let mut out = json!({"nets": names, "trace_mm": lengths, "vias": vias});
+        if let Route::Power {
+            net,
+            max_track_squares: Some(limit),
+        } = &self.route
+        {
+            // Sum the actual exported widths, including neck-downs. This is a
+            // trace budget, not the resistance of a via, pad or parallel plane.
+            let id = resolve(board, net)?;
+            let squares: f64 = board
+                .segments
+                .iter()
+                .filter(|s| s.net_id == id)
+                .map(|s| (s.x0 - s.x1).hypot(s.y0 - s.y1) / s.width)
+                .sum();
+            if !squares.is_finite() || squares <= 0. || squares > *limit {
+                return Err(format!("{net}: {squares:.4} track squares, need (0, {limit}]").into());
+            }
+            out["track_squares"] = json!(squares);
+        }
         if let Some(timing) = &self.timing {
             let (times, skew) = timing.measure(board, names)?;
             out["delay_ps"] = json!(times);
@@ -444,6 +470,16 @@ fn group(
             return Err(format!("{missing:?}: no routable terminal pair").into());
         }
         for n in &nets {
+            if let Some(classes) = &rules.classes {
+                let requested = classes.exception(n.id).unwrap_or(classes.normal).width;
+                let actual = solver.grid.for_net(n.id).profile.width;
+                if actual != requested {
+                    return Err(format!(
+                        "{}: grid budget would change class width from {requested} to {actual} mm",
+                        board.net_name_by_id[&n.id]
+                    ).into());
+                }
+            }
             if !matches!(t.route, Route::Power { .. })
                 && n.tasks.iter().any(|j| matches!(j.goal, Goal::Plane))
             {
@@ -702,6 +738,21 @@ fn prepare<'a>(
                 return Err(format!("net {name} specified twice").into());
             }
             ids.insert(id);
+        }
+        if let Route::Power {
+            net,
+            max_track_squares: Some(limit),
+        } = &t.route
+        {
+            if *limit <= 0. || !limit.is_finite() {
+                return Err("max_track_squares must be positive".into());
+            }
+            let pads = board.footprints.iter().flat_map(|f| &f.pads);
+            if !board.copper_zone_nets.is_disjoint(&ids)
+                || pads.filter(|p| ids.contains(&p.net_id)).count() != 2
+            {
+                return Err(format!("{net}: max_track_squares requires two pads and no pours").into());
+            }
         }
         groups.push((t, ids, t.rules(&board, &base, input)?));
     }

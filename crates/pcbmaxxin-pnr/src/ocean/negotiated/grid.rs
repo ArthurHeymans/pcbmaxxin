@@ -561,6 +561,15 @@ impl Grid {
             let view = Self::build(board, rules, Some(profile), grid.layers.clone(), deadline)?;
             grid.wider.push(view);
         }
+        for (&(profile, count), &index) in profiles.iter().zip(&of) {
+            let width = grid.wider[index].profile.width;
+            if width != profile.width {
+                eprintln!(
+                    "[grid] cell budget widened {count} nets from {} to {width} mm",
+                    profile.width
+                );
+            }
+        }
         for (id, p) in classes.assigned() {
             let i = profiles.iter().position(|&(q, _)| q == p)?;
             grid.wider[of[i]].members.push(id);

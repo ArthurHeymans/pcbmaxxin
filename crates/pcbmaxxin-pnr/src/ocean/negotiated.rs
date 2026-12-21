@@ -58,8 +58,11 @@ impl Profile {
     }
 }
 
-// Nets whose class asks for more than Default, sorted by net ID. Shared
-// rather than copied with Rules.
+// Net ID to (class index, preferred pair width). This metadata must not
+// change grid selection until a task explicitly declares both legs.
+type PairWidths = BTreeMap<u32, (usize, f64)>;
+
+// Nets whose class differs from Default, sorted by net ID.
 #[derive(Clone)]
 struct NetClasses {
     normal: Profile,
@@ -191,23 +194,17 @@ impl NetClasses {
         Some(self.exceptions[i].1)
     }
 
-    /// The nets whose classes ask for more than `normal`, the Default
-    /// class as routed. `class` gives a class's profile from the project.
     /// `None` when KiCad could assign a class this router cannot see.
     fn resolve(
         board: &Board,
         settings: &serde_json::Value,
         normal: Profile,
         class: impl Fn(&serde_json::Value) -> Profile,
-    ) -> Option<Vec<(u32, Profile)>> {
+    ) -> Option<(Self, PairWidths)> {
         let classes = settings["classes"].as_array()?;
-        // KiCad gives an undefined class Default's rules. A net never
-        // routes below Default, which only adds copper and spacing.
-        let profile = |name: &serde_json::Value| {
-            classes
-                .iter()
-                .find(|c| c["name"] == *name)
-                .map_or(normal, |c| normal.max(class(c)))
+        let index = |value: &serde_json::Value| {
+            let name = value.as_str().filter(|&s| !s.is_empty() && s != "Default")?;
+            classes.iter().position(|c| c["name"].as_str() == Some(name))
         };
         // Schema 3 replaced the classes' member lists with patterns.
         // Older projects have only member lists, which KiCad migrates to
@@ -226,13 +223,12 @@ impl NetClasses {
                 rows.push((entry["pattern"].as_str()?, &entry["netclass"]));
             }
         }
-        // Only classes that ask for more than Default matter.
         let mut selectors = Vec::new();
-        let mut profiles = Vec::new();
-        for (pattern, class) in rows {
-            let p = profile(class);
+        let mut indices = Vec::new();
+        for (pattern, name) in rows {
+            let Some(i) = index(name) else { continue };
             // KiCad saves empty rows from its pattern table unchanged.
-            if p == normal || pattern.is_empty() {
+            if pattern.is_empty() {
                 continue;
             }
             // Schema 0 wrote overbars as ~X, which KiCad rewrites to ~{X}
@@ -242,7 +238,7 @@ impl NetClasses {
             }
             for regex in net_selector(pattern)? {
                 selectors.push(regex);
-                profiles.push(p);
+                indices.push(i);
             }
         }
         let selectors = regex::RegexSet::new(&selectors).ok()?;
@@ -260,22 +256,34 @@ impl NetClasses {
             return None;
         }
         let mut exceptions = Vec::new();
+        let mut pair_widths = PairWidths::new();
         for (&id, name) in &board.net_name_by_id {
-            let mut p = normal;
+            // A class may match as both a wildcard and a regular expression.
+            let mut hits: BTreeSet<_> = selectors.matches(name).iter().map(|i| indices[i]).collect();
             if let Some(assigned) = assignments.get(name) {
-                for class in assigned.as_array()? {
-                    p = p.max(profile(class));
+                hits.extend(assigned.as_array()?.iter().filter_map(index));
+            }
+            if id == 0 || hits.is_empty() {
+                continue;
+            }
+            // Keep the conservative maximum for overlapping classes, via
+            // dimensions and clearance. A unique track width can be narrower.
+            let p = if let Some(&i) = hits.first().filter(|_| hits.len() == 1) {
+                let c = &classes[i];
+                if let Some(w) = c["diff_pair_width"].as_f64().filter(|w| (0.01..=5.).contains(w)) {
+                    pair_widths.insert(id, (i, w));
                 }
-            }
-            for i in selectors.matches(name) {
-                p = p.max(profiles[i]);
-            }
-            if id != 0 && p != normal {
+                let target = class(c);
+                Profile { width: target.width, ..normal.max(target) }
+            } else {
+                hits.iter().fold(normal, |p, &i| p.max(class(&classes[i])))
+            };
+            if p != normal {
                 exceptions.push((id, p));
             }
         }
         exceptions.sort_unstable_by_key(|&(id, _)| id);
-        Some(exceptions)
+        Some((Self { normal, exceptions: exceptions.into() }, pair_widths))
     }
 }
 
@@ -398,6 +406,7 @@ const DETOURS: &[Detour] = &[
 pub struct Rules {
     search: SearchCosts,
     classes: Option<NetClasses>,
+    pair_widths: std::sync::Arc<PairWidths>,
     pad_floor: f64,
     lead_phase: [Option<f64>; 2],
     order: SearchOrder,
@@ -458,6 +467,11 @@ impl Rules {
         Self::resolve(board, knobs, project, requested_pitch, source)
     }
 
+    fn pair_width(&self, a: u32, b: u32) -> Option<f64> {
+        let &(class, width) = self.pair_widths.get(&a)?;
+        (class == self.pair_widths.get(&b)?.0).then_some(width)
+    }
+
     /// Apply partial task overrides without downgrading unoverridden netclass
     /// dimensions to the Default class or altering unrelated `Rules` fields.
     pub(super) fn with_task_overrides(
@@ -477,7 +491,7 @@ impl Rules {
         };
         let limits = &json["board"]["design_settings"]["rules"];
         let min = |key: &str, default: f64| limits[key].as_f64().unwrap_or(default);
-        let min_width = min("min_track_width", 0.);
+        let min_width = min("min_track_width", 0.).max(min("min_connection", 0.));
         let min_drill = min("min_through_hole_diameter", 0.3);
         let min_ring = min("min_via_annular_width", 0.1);
         let min_dia = min("min_via_diameter", 0.4);
@@ -528,6 +542,15 @@ impl Rules {
                 normal,
                 exceptions: exceptions.into(),
             });
+        }
+        if width_mm.is_some() {
+            let gap = rules.classes.as_ref().map_or(rules.clearance, |c| c.normal.gap);
+            let limit = (width + gap) * 0.999;
+            if rules.pitch > limit {
+                rules.pitch = limit;
+                rules.via_steps = (20. / limit).round() as u32;
+                rules.lead_phase = [None; 2];
+            }
         }
         Ok(rules)
     }
@@ -628,7 +651,10 @@ impl Rules {
                 |key: &str, default: f64| c[key].as_f64().filter(|&v| v > 0.).unwrap_or(default);
             let drill = rule("via_drill", drill).max(min_drill);
             Profile {
-                width: rule("track_width", width),
+                width: rule("track_width", width)
+                    .max(min("min_track_width", 0.))
+                    .max(min("min_connection", 0.))
+                    .max(0.01),
                 diameter: rule("via_diameter", diameter)
                     .max(min_dia)
                     .max(drill + 2. * ring),
@@ -636,23 +662,17 @@ impl Rules {
                 gap: rule("clearance", normal.gap),
             }
         };
-        let resolved = match source {
-            Dimensions::FromBoard => {
-                NetClasses::resolve(board, &json["net_settings"], normal, class)
-            }
+        let (resolved, pair_widths) = match source {
+            Dimensions::FromBoard => NetClasses::resolve(board, &json["net_settings"], normal, class),
             _ => None,
-        };
+        }.unzip();
         // Without per-net classes every net shares one profile. A project
         // whose assignments this router cannot read routes every net with
         // the largest class dimensions.
         let (shared, classes) = match resolved {
-            Some(exceptions) if exceptions.is_empty() => (normal, None),
-            Some(exceptions) => {
-                let shared = exceptions.iter().fold(normal, |p, &(_, e)| p.max(e));
-                let classes = NetClasses {
-                    normal,
-                    exceptions: exceptions.into(),
-                };
+            Some(c) if c.exceptions.is_empty() => (normal, None),
+            Some(classes) => {
+                let shared = classes.assigned().fold(normal, |p, (_, e)| p.max(e));
                 (
                     Profile {
                         gap: shared.gap,
@@ -733,13 +753,16 @@ impl Rules {
         } else {
             5.
         };
+        let pitch_limit = classes.as_ref().map_or(normal.width + normal.gap, |c| {
+            c.assigned().map(|(_, p)| p.width + p.gap).fold(normal.width + normal.gap, f64::min)
+        }) * 0.999;
         let pitch = requested_pitch
             .min(if dense { 0.1 } else { 0.095 })
             .min(((diameter / samples) * 1e6).round() / 1e6)
             .max(0.025)
             // Two diagonal steps cross between four cells. Keep the
             // closest legal pair of centerlines more than a cell apart.
-            .min((normal.width + normal.gap) * 0.999);
+            .min(pitch_limit);
         // Parallel Default tracks pack at exactly their width plus gap only
         // when that spacing is a whole number of cells. Dense ball arrays
         // keep the lattice that centers their channels.
@@ -752,7 +775,7 @@ impl Rules {
         let pitch = if matches!(source, Dimensions::FromBoard)
             && !dense
             && aligned >= 0.025
-            && aligned < spacing
+            && aligned <= pitch_limit
             && aligned_cells <= 8_000_000.
         {
             aligned
@@ -774,7 +797,7 @@ impl Rules {
                     * ((board.outline.height() / p).ceil() + 1.)
                     * routing_layers
             };
-            let max_pitch = ((normal.width + normal.gap) * 0.999).min(diameter / 3.5);
+            let max_pitch = pitch_limit.min(diameter / 3.5);
             if view_cells(pitch) > max_view_cells && max_pitch > pitch {
                 let needed = (board.outline.width() * board.outline.height() * routing_layers
                     / (max_view_cells * 0.92))
@@ -856,7 +879,7 @@ impl Rules {
             pitch
         };
         let mut lead_phase = [None; 2];
-        let mut pitch = pitch;
+        let mut pitch = pitch.min(pitch_limit);
         if matches!(source, Dimensions::FromBoard)
             && !dense
             && let Some((aligned, phase)) = escape::align_leads(
@@ -875,6 +898,7 @@ impl Rules {
             pad_floor,
             lead_phase,
             classes,
+            pair_widths: pair_widths.unwrap_or_default().into(),
             pair_gap: None,
             order: if dense || fine_leads {
                 SearchOrder::EscapeDenseArray

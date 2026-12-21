@@ -20,6 +20,7 @@ def main():
     parser.add_argument('--binary', type=Path, default=HERE.parent/'target/release/pcbmaxxin')
     parser.add_argument('--output', type=Path)
     parser.add_argument('--cuda', action='store_true')
+    parser.add_argument('--electrical-only', action='store_true', help='Only supply budget and class geometry')
     parser.add_argument('--boards', type=Path, help='Also exercise USB GbE placement retry')
     args = parser.parse_args()
     root = args.output or Path(tempfile.mkdtemp(prefix='plan-'))
@@ -60,6 +61,71 @@ def main():
         require(not verified['unconnected'] and not verified['new_errors'], f'{case}: {verified}')
         print(case, report['tasks'], 'guided:', report['guided_routes'], flush=True)
         return report
+
+    # A 15 mm run at 0.6 mm is 25 squares. This is a geometry regression
+    # limit, not a load or current rating for the demo.
+    feed = {'kind': 'power', 'net': 'Net-(J1-Pin_1)', 'max_track_squares': 25}
+    power = {'route': feed, 'max_vias': 1, 'width_mm': 0.6}
+    supply = run('StickHub', 'feed', {'remaining': 'keep', 'tasks': [power]})['tasks'][0]
+    require(0 < supply['track_squares'] <= feed['max_track_squares'] and
+            abs(supply['track_squares'] * 0.6 - supply['trace_mm'][0]) < 1e-6, 'feed squares')
+    run('StickHub', 'narrow-feed', {'remaining': 'keep', 'tasks': [
+        {**power, 'width_mm': 0.15}]}, 'track squares')
+    run('StickHub', 'poured-feed', {'remaining': 'keep', 'tasks': [
+        {'route': {**feed, 'net': '+5V'}}]}, 'two pads and no pours')
+
+    # Unlike +5V this switch node has exactly two pads. Its 5 mm local
+    # pour is too small to be a routing plane, but still carries current.
+    switch = {'kind': 'power', 'net': 'Net-(U2-SW)', 'max_track_squares': 100}
+    run('One-Air-Max', 'local-pour', {'remaining': 'keep', 'tasks': [
+        {'route': switch}]}, 'two pads and no pours')
+
+    cm5 = 'CM5_MINIMA_3'
+
+    def widths(case, expected):
+        # The pinned CM5 board uses numeric net IDs. The writer emits each
+        # new track on one line. Measure the export, not the resolver's log.
+        copper = (root/cm5/(case+'.kicad_pcb')).read_text()
+        ids = {name: num for num, name in re.findall(r'^\t\(net (\d+) "([^"]+)"\)$', copper, re.M)}
+        segments = re.findall(r'^\t\(segment .*?\(width ([\d.]+)\).*?\(net (\d+)\)\)$', copper, re.M)
+        for name, width in expected.items():
+            actual = {float(w) for w, num in segments if num == ids[name]}
+            require(actual == {width}, f'{name}: expected {width}, got {actual}')
+
+    # A matching suffix is not a pair declaration. These deliberately
+    # independent tracks must not inherit the class's differential width.
+    singles = {'/CM5/PCIE_PI.RX_P': 0.147, '/CM5/PCIE_PI.RX_N': 0.147, '/CM5/PCIE_PI.nWAKE': 0.147,
+               '/CM5/ETH_PI.TRD0_P': 0.127, '/CM5/ETH_PI.TRD0_N': 0.127}
+    run(cm5, 'classes', {'remaining': 'keep', 'tasks': [
+        {'route': {'kind': 'group', 'nets': list(singles)}}]})
+    widths('classes', singles)
+    # PCIe checks coupling at a conservative test gap, not the class's
+    # 0.154 mm coupled clearance. Ethernet checks a different class width.
+    pcie = {'kind': 'pair', 'nets': ['/CM5/PCIE_PI.TX_P', '/CM5/PCIE_PI.TX_N'],
+            'gap_mm': 0.20, 'max_skew_mm': 1.0, 'equal_vias': True,
+            'ribbon': {'tolerance_mm': 0.01, 'min_percent': 70}}
+    eth = {'kind': 'pair', 'nets': ['/CM5/ETH_PI.TRD0_P', '/CM5/ETH_PI.TRD0_N'],
+           'gap_mm': 0.25, 'max_skew_mm': 0.2, 'equal_vias': True}
+    for case, route, width in [('pcie-width', pcie, 0.14), ('eth-width', eth, 0.13)]:
+        result = run(cm5, case, {'remaining': 'keep', 'tasks': [{'route': route}]})['tasks'][0]
+        require(result['skew_mm'] <= route['max_skew_mm'] and len(set(result['vias'])) == 1,
+                case+' skew or via mismatch')
+        if 'ribbon' in route:
+            require(result['coupled_percent'] >= route['ribbon']['min_percent'], case+' coupling')
+        widths(case, dict.fromkeys(route['nets'], width))
+    # The standard benchmark compares blocking errors. Also catch new
+    # warnings, especially isolated copper after refilling the changed board.
+    for name, case in [('StickHub', 'feed'), (cm5, 'classes'), (cm5, 'pcie-width'), (cm5, 'eth-width')]:
+        original = originals[name][0]
+        exported = original.with_name(case+'.kicad_pcb')
+        report = exported.with_suffix('.diff.json')
+        with report.open('wb') as stream:
+            subprocess.run([args.binary, 'diff', original, exported, '--drc'],
+                           stdout=stream, timeout=180, check=True)
+        findings = read_report(report)['drc']
+        require(not findings['added'] and not findings['opens_after'], f'{case}: {findings}')
+    if args.electrical_only:
+        return
 
     ecc = 'ecc83-pp'
     bus = {'route': {'kind': 'bus', 'nets': ['Net-(P4-P1)', 'Net-(U1B-K)'], 'max_skew_mm': 0.2},
