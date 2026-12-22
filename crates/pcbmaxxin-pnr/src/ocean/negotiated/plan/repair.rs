@@ -203,7 +203,7 @@ impl Repair {
         }
         let mut knobs = Knobs::default();
         knobs.infer_from_board(board, input);
-        let rules = Rules::for_project(board, &knobs, input, 0.25, false)?;
+        let rules = Rules::for_routed(board, &knobs, input)?;
         let grid = Grid::routing_until(board, &rules, Some(deadline)).ok_or_else(|| {
             if Instant::now() >= deadline {
                 "repair budget exhausted"

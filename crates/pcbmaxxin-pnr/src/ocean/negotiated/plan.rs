@@ -662,7 +662,10 @@ fn prepare<'a>(
     }
     let mut knobs = Knobs::default();
     knobs.infer_from_board(&board, input);
-    let base = Rules::for_project(&board, &knobs, input, 0.25, false)?;
+    let base = match plan.remaining {
+        Remaining::Route => Rules::for_project(&board, &knobs, input, 0.25, false)?,
+        Remaining::Keep | Remaining::RouteExcept(_) => Rules::for_routed(&board, &knobs, input)?,
+    };
     let mut selected = HashSet::new();
     let mut groups = Vec::new();
     for t in &plan.tasks {
