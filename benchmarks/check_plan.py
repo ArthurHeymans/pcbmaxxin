@@ -1,6 +1,7 @@
 """Exercise verified plans against hash-pinned KiCad 10 demos and optional USB GbE."""
 import argparse
 import json
+import math
 import re
 import subprocess
 import tempfile
@@ -157,14 +158,19 @@ def main():
     run(cm5, 'classes', {'remaining': 'keep', 'tasks': [
         {'route': {'kind': 'group', 'nets': list(singles)}}]})
     widths('classes', singles)
-    # PCIe checks coupling at a conservative test gap, not the class's
-    # 0.154 mm coupled clearance. Ethernet checks a different class width.
+    # Default nets may pass each other at 0.13 mm even when the same task
+    # holds a class that needs 0.20 mm.
+    run(cm5, 'mixed', {'remaining': 'keep', 'tasks': [{'route': {'kind': 'group', 'nets': ['/CM5/PWM', '/CM5/TACHO', '/CM5/PCIE_PI.nRST']}}]})
+    # PCIe checks coupling at a conservative test gap, then at the class's
+    # own 0.154 mm. Ethernet checks a different class width.
     pcie = {'kind': 'pair', 'nets': ['/CM5/PCIE_PI.TX_P', '/CM5/PCIE_PI.TX_N'],
             'gap_mm': 0.20, 'max_skew_mm': 1.0, 'equal_vias': True,
             'ribbon': {'tolerance_mm': 0.01, 'min_percent': 70}}
     eth = {'kind': 'pair', 'nets': ['/CM5/ETH_PI.TRD0_P', '/CM5/ETH_PI.TRD0_N'],
            'gap_mm': 0.25, 'max_skew_mm': 0.2, 'equal_vias': True}
-    for case, route, width in [('pcie-width', pcie, 0.14), ('eth-width', eth, 0.13)]:
+    # The class declares a pair gap below its own 0.20 mm clearance.
+    declared = {**pcie, 'gap_mm': 0.154, 'ribbon': {'tolerance_mm': 0.01, 'min_percent': 50}}
+    for case, route, width in [('pcie-width', pcie, 0.14), ('pcie-gap', declared, 0.14), ('eth-width', eth, 0.13)]:
         result = run(cm5, case, {'remaining': 'keep', 'tasks': [{'route': route}]})['tasks'][0]
         require(result['skew_mm'] <= route['max_skew_mm'] and len(set(result['vias'])) == 1,
                 case+' skew or via mismatch')
@@ -173,7 +179,8 @@ def main():
         widths(case, dict.fromkeys(route['nets'], width))
     # The standard benchmark compares blocking errors. Also catch new
     # warnings, especially isolated copper after refilling the changed board.
-    for name, case in [('StickHub', 'feed'), (cm5, 'classes'), (cm5, 'pcie-width'), (cm5, 'eth-width')]:
+    for name, case in [('StickHub', 'feed'), (cm5, 'classes'), (cm5, 'pcie-width'), (cm5, 'pcie-gap'), (cm5, 'mixed'),
+                       (cm5, 'eth-width')]:
         original = originals[name][0]
         exported = original.with_name(case+'.kicad_pcb')
         report = exported.with_suffix('.diff.json')
@@ -182,6 +189,72 @@ def main():
                            stdout=stream, timeout=180, check=True)
         findings = read_report(report)['drc']
         require(not findings['added'] and not findings['opens_after'], f'{case}: {findings}')
+
+    # Declare supply and USB classes on the bare project and route it all.
+    hub = originals['StickHub'][0]
+    supply = hub.with_name('supply-input.kicad_pcb')
+    supply.write_bytes(hub.read_bytes())
+    project = read_report(hub.with_suffix('.kicad_pro'))
+    settings = project['net_settings']
+    base = settings['classes'][0]
+    settings['classes'] += [{**base, 'name': 'Rail', 'track_width': 0.6}, {**base, 'name': 'USB'}]
+    pairs = [f'{port}D{leg}' for port in ['/', *(f'/U{i}' for i in range(1, 8))] for leg in '+-']
+    settings['netclass_patterns'] = [{'netclass': 'Rail', 'pattern': n} for n in ('+5V', 'VIN')] + [
+        {'netclass': 'USB', 'pattern': n} for n in pairs]
+    supply.with_suffix('.kicad_pro').write_text(json.dumps(project))
+    def ocean(source, case, *options, reject=None):
+        out = source.with_name(case+'.kicad_pcb')
+        proc = subprocess.run([args.binary, '--json', 'ocean', source, '-o', out, '--solver', 'negotiated', *options],
+                              capture_output=True, text=True, timeout=900, check=False)
+        out.with_suffix('.log').write_text(proc.stderr)
+        if reject:
+            require(proc.returncode and reject in proc.stderr and not out.exists(),
+                    f'{case}: expected {reject}: {proc.stderr[-500:]}')
+            return out, {}
+        require(proc.returncode == 0, f'{case}: {proc.stderr[-800:]}')
+        out.with_suffix('.result.json').write_text(proc.stdout)
+        return out, read_report(out.with_suffix('.result.json'))
+
+    def tracks(path, name):
+        # Generated records only: length and width of each straight track.
+        copper = path.read_text()
+        num = re.search(r'^\t\(net (\d+) "'+re.escape(name)+r'"\)$', copper, re.M)[1]
+        records = re.findall(r'^\t\(segment \(start (\S+) (\S+)\) \(end (\S+) (\S+)\) \(width (\S+)\)'
+                             r' \(layer "[^"]+"\) \(net '+num+r'\)\)$', copper, re.M)
+        require(records, f'{name}: no exported tracks')
+        return [(math.dist((x, y), (u, v)), w) for x, y, u, v, w in (map(float, r) for r in records)]
+
+    ocean(supply, 'typo', '--pair-class', 'USB', '--pair-class', 'UBS', reject='"UBS"')
+    # Widening a pair would undo the gap it was routed at.
+    wide = hub.with_name('wide-input.kicad_pcb')
+    wide.write_bytes(hub.read_bytes())
+    settings['classes'][-1]['track_width'] = 0.3
+    wide.with_suffix('.kicad_pro').write_text(json.dumps(project))
+    ocean(wide, 'overlap-class', '--pair-class', 'USB', '--taper-class', 'USB', reject='would undo its gap')
+    routed, result = ocean(supply, 'supply', '--taper-class', 'Rail', '--pair-class', 'USB')
+    checked, _ = drc(routed, originals['StickHub'][1])
+    require(not checked['unconnected'] and not checked['new_errors'], f'supply: {checked}')
+    rails = {w['net']: w for w in result['widened']}
+    before, after = rails['+5V']['track_squares']
+    require(set(rails) == {'+5V', 'VIN'} and after < before / 2, f'supply: {rails}')
+    exported = tracks(routed, '+5V')
+    require(abs(sum(mm / w for mm, w in exported) - after) < 0.01 and max(w for _, w in exported) == 0.6,
+            f'supply: export disagrees with {rails}')
+    fits = {tuple(c['nets']): c['after'] for c in result['coupled']}
+    require(len(fits) == 8 and any(f['coupled_percent'] >= 20 for f in fits.values()), f'supply: {fits}')
+    for legs, fit in fits.items():
+        lengths = []
+        for name in legs:
+            leg = tracks(routed, name)
+            require({w for _, w in leg} == {0.15}, f'{name}: wrong exported width')
+            lengths.append(sum(mm for mm, _ in leg))
+        require(fit['at_width_percent'] > 99.9 and abs(abs(lengths[0]-lengths[1]) - fit['skew_mm']) < 0.001,
+                f'{legs}: {fit}')
+    print('supply', rails, fits, flush=True)
+    # The CM5 input has 0.13 mm necks on Default nets. A new route must
+    # still use the 0.15 mm that the class declares.
+    bare, _ = ocean(originals[cm5][0], 'declared', '--rounds', '20')
+    require({w for _, w in tracks(bare, '/CM5/PWM')} == {0.15}, 'Default width shrank to an input neck')
     if args.electrical_only:
         return
 

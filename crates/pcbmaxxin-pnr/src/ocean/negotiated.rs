@@ -60,9 +60,15 @@ impl Profile {
     }
 }
 
-// Net ID to (class index, preferred pair width). This metadata must not
-// change grid selection until a task explicitly declares both legs.
-type PairWidths = BTreeMap<u32, (usize, f64)>;
+// What a net's single non-default class declares for coupled pairs. This must
+// not change grid selection until a task explicitly declares both legs.
+#[derive(Clone, Debug)]
+struct PairClass {
+    name: String,
+    width: Option<f64>,
+    gap: Option<f64>,
+}
+type PairClasses = BTreeMap<u32, PairClass>;
 
 // Nets whose class differs from Default, sorted by net ID.
 #[derive(Clone)]
@@ -175,7 +181,7 @@ fn net_selector(pattern: &str) -> Option<Vec<String>> {
 
 struct Resolved {
     classes: NetClasses,
-    pair_widths: PairWidths,
+    pairs: PairClasses,
     targets: widen::Targets,
 }
 
@@ -276,7 +282,7 @@ impl NetClasses {
             return None;
         }
         let mut exceptions = Vec::new();
-        let mut pair_widths = PairWidths::new();
+        let mut pairs = PairClasses::new();
         for (&id, name) in &board.net_name_by_id {
             // A class may match as both a wildcard and a regular expression.
             let mut hits: BTreeSet<_> = selectors.matches(name).iter().map(|i| indices[i]).collect();
@@ -294,9 +300,15 @@ impl NetClasses {
             // dimensions and clearance. A unique track width can be narrower.
             let p = if let Some(&i) = hits.first().filter(|_| hits.len() == 1) {
                 let c = &classes[i];
-                if let Some(w) = c["diff_pair_width"].as_f64().filter(|w| (0.01..=5.).contains(w)) {
-                    pair_widths.insert(id, (i, w));
-                }
+                let size = |key: &str| c[key].as_f64().filter(|w| (0.01..=5.).contains(w));
+                pairs.insert(
+                    id,
+                    PairClass {
+                        name: c["name"].as_str().unwrap_or_default().into(),
+                        width: size("diff_pair_width"),
+                        gap: size("diff_pair_gap"),
+                    },
+                );
                 let own = class(i);
                 Profile { width: own.width, ..normal.max(own) }
             } else {
@@ -307,7 +319,7 @@ impl NetClasses {
             }
         }
         exceptions.sort_unstable_by_key(|&(id, _)| id);
-        Some(Resolved { classes: Self { normal, exceptions: exceptions.into() }, pair_widths, targets })
+        Some(Resolved { classes: Self { normal, exceptions: exceptions.into() }, pairs, targets })
     }
 }
 
@@ -430,7 +442,7 @@ const DETOURS: &[Detour] = &[
 pub struct Rules {
     search: SearchCosts,
     classes: Option<NetClasses>,
-    pair_widths: std::sync::Arc<PairWidths>,
+    pairs: std::sync::Arc<PairClasses>,
     pad_floor: f64,
     lead_phase: [Option<f64>; 2],
     order: SearchOrder,
@@ -449,10 +461,9 @@ pub struct Rules {
 }
 
 /// Where trace and via dimensions come from.
-#[derive(Clone, Copy, Default, PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 enum Dimensions {
     /// Edit a routed board in place: match its narrowest existing tracks.
-    #[default]
     FromBoard,
     /// Route a board anew: keep the width each net class declares.
     Declared,
@@ -518,14 +529,36 @@ impl Rules {
         let (rules, targets) =
             Self::resolve(board, knobs, project, requested_pitch, Dimensions::Declared, taper)?;
         if targets.is_empty() {
-            return Err(format!("no net is in a class wider than Default among {taper:?}").into());
+            return Err(format!("no net is in any of the classes {taper:?}").into());
         }
         Ok((rules, targets))
     }
 
-    fn pair_width(&self, a: u32, b: u32) -> Option<f64> {
-        let &(class, width) = self.pair_widths.get(&a)?;
-        (class == self.pair_widths.get(&b)?.0).then_some(width)
+    fn pair_class(&self, a: u32, b: u32) -> Option<&PairClass> {
+        let pair = self.pairs.get(&a)?;
+        (pair.name == self.pairs.get(&b)?.name).then_some(pair)
+    }
+
+    /// Smallest edge gap two declared legs may run at. KiCad lets a class
+    /// set this below its clearance, but not below the board minimum.
+    fn coupled_floor(&self, a: u32, b: u32) -> f64 {
+        let own = self.net_gap(a).max(self.net_gap(b));
+        self.pair_class(a, b)
+            .and_then(|c| c.gap)
+            .map_or(own, |gap| gap.max(self.pad_floor).min(own))
+    }
+
+    fn net_gap(&self, net: u32) -> f64 {
+        self.classes.as_ref().map_or(self.clearance, |c| c.exception(net).unwrap_or(c.normal).gap)
+    }
+
+    /// The clearance most nets keep, and the nets that keep another one.
+    pub(super) fn net_gaps(&self) -> (f64, std::collections::HashMap<u32, f64>) {
+        self.classes.as_ref().map_or((self.clearance, Default::default()), |c| {
+            // Like the grid, reserve the maximum around unassigned pads.
+            let special = std::iter::once((0, self.clearance));
+            (c.normal.gap, special.chain(c.assigned().map(|(id, p)| (id, p.gap))).collect())
+        })
     }
 
     /// Apply partial task overrides without downgrading unoverridden netclass
@@ -640,9 +673,9 @@ impl Rules {
         let mut diameter = k.via_diameter_mm;
         let mut drill = k.via_drill_mm;
         if inferred {
-            // With a project, one narrow neck on the input must not shrink
-            // every Default track below the width its class declares.
-            if json.is_null() {
+            // One narrow neck on the input must not shrink every Default
+            // track of a new route below the width its class declares.
+            if source == Dimensions::FromBoard || json.is_null() {
                 for s in &board.segments {
                     if s.width >= 0.1 {
                         width = width.min(s.width);
@@ -724,13 +757,25 @@ impl Rules {
                 gap: rule("clearance", normal.gap),
             }
         };
-        let (resolved, pair_widths, targets) = match source {
+        let (resolved, pairs, targets) = match source {
             Dimensions::FromBoard | Dimensions::Declared => {
                 NetClasses::resolve(board, &json["net_settings"], normal, class, taper)
             }
             _ => None,
         }
-        .map_or_else(Default::default, |r| (Some(r.classes), r.pair_widths, r.targets));
+        .map_or_else(Default::default, |r| (Some(r.classes), r.pairs, r.targets));
+        for name in taper {
+            let mut found = json["net_settings"]["classes"].as_array().into_iter().flatten();
+            let Some(wide) = found.find(|c| c["name"] == **name) else {
+                return Err(format!("the project has no net class {name:?}").into());
+            };
+            if wide["track_width"].as_f64().is_none_or(|w| w <= normal.width) {
+                return Err(format!("net class {name:?} is no wider than Default").into());
+            }
+        }
+        if !taper.is_empty() && resolved.is_none() {
+            return Err("cannot tell which nets are in a class: unsupported net class patterns".into());
+        }
         // Without per-net classes every net shares one profile. A project
         // whose assignments this router cannot read routes every net with
         // the largest class dimensions.
@@ -963,7 +1008,7 @@ impl Rules {
             pad_floor,
             lead_phase,
             classes,
-            pair_widths: pair_widths.into(),
+            pairs: pairs.into(),
             pair_gap: None,
             order: if dense || fine_leads {
                 SearchOrder::EscapeDenseArray

@@ -59,12 +59,14 @@ fn offsets(
     };
     let shift =
         (((d.abs() - gap - (a.width + b.width) * 0.5) * 0.5 + 1e-10) / quantum).floor() * quantum;
-    if shift < quantum {
+    // Negative moves the legs apart, when the grid put them too close.
+    let run = shift.abs();
+    if run < quantum {
         return None;
     }
     let lo = along(p).min(along(q)).max(0.) + margin;
     let hi = along(p).max(along(q)).min(len) - margin;
-    if hi - lo - 2. * shift < (4. * a.width).max(0.6) {
+    if hi - lo - 2. * run < (4. * a.width).max(0.6) {
         return None;
     }
     let nm = |x: f64| (x * 1e6).round() / 1e6;
@@ -73,8 +75,8 @@ fn offsets(
         let [first, last] = ends(s);
         let mut points = [
             at(lo, n),
-            at(lo + shift, offset),
-            at(hi - shift, offset),
+            at(lo + run, offset),
+            at(hi - run, offset),
             at(hi, n),
         ];
         if along(first) > along(last) {
@@ -233,6 +235,8 @@ pub(super) fn fit(
     circuit.lock(&board.segments, &board.vias);
     circuit.lock(&[], vias);
     let index = circuit.obstacle_index();
+    // A declared pair gap may be tighter than the clearance to other nets.
+    let coupled = gap.min(rules.net_gap(ids[0]));
     let band = ribbon.band(gap);
     let score = |wires: &[TrackSegment]| {
         let m = PairMetrics::in_band(board, ids, wires, vias, band);
@@ -311,7 +315,12 @@ pub(super) fn fit(
                                     rules.clearance.max(rules.hole_clearance),
                                 )
                                 && tracks.iter().enumerate().all(|(k, other)| {
-                                    !unchanged(k) || separation(s, other) + 1e-7 >= rules.clearance
+                                    let limit = if other.net_id == s.net_id {
+                                        rules.clearance
+                                    } else {
+                                        coupled
+                                    };
+                                    !unchanged(k) || separation(s, other) + 1e-7 >= limit
                                 })
                         };
                         if !left[1..left.len() - 1]
@@ -321,7 +330,7 @@ pub(super) fn fit(
                             || left.iter().any(|a| {
                                 right
                                     .iter()
-                                    .any(|b| separation(a, b) + 1e-7 < rules.clearance)
+                                    .any(|b| separation(a, b) + 1e-7 < coupled)
                             })
                         {
                             continue;

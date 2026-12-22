@@ -37,7 +37,7 @@ fn clear_keepouts(board: &Board, s: &TrackSegment) -> bool {
     })
 }
 
-pub(super) struct Scratch(PathBuf);
+struct Scratch(PathBuf);
 impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
@@ -214,7 +214,7 @@ pub(super) fn split_or_lost(
     })
 }
 
-pub(super) fn staged(
+fn staged(
     board: &Board,
     rules_path: &Path,
 ) -> Result<(Scratch, PathBuf), Box<dyn std::error::Error>> {
@@ -236,6 +236,17 @@ pub(super) fn staged(
     }
     board.save(&copy)?;
     Ok((scratch, copy))
+}
+
+/// Reopen an export, so that every track has an original record to remove.
+/// Net IDs must survive, because routing rules refer to them.
+pub(super) fn reload(board: &Board, rules_path: &Path) -> Result<Board, Box<dyn std::error::Error>> {
+    let (_scratch, copy) = staged(board, rules_path)?;
+    let fresh = Board::load(&copy)?;
+    if fresh.net_name_by_id != board.net_name_by_id {
+        return Err("net numbering changed on export; save the board in KiCad first".into());
+    }
+    Ok(fresh)
 }
 
 // A local edit must not trigger new repairs elsewhere on the board.

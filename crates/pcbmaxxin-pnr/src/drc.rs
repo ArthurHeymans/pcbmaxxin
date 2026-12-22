@@ -113,6 +113,8 @@ pub(crate) struct Checked {
     pub report: DrcReport,
     pub open_items: BTreeMap<String, Vec<[Endpoint; 2]>>,
     pub thermals: Vec<Thermal>,
+    /// The project raises isolated copper from a warning to an error.
+    island_errors: bool,
     violations: Findings,
     blocking: Findings,
 }
@@ -192,6 +194,19 @@ impl Checked {
         Ok(())
     }
 
+    /// Known ends of each open connection. A zone has none: KiCad reports a
+    /// corner of its outline.
+    pub(crate) fn open_ends(&self) -> impl Iterator<Item = Vec<(f64, f64)>> + '_ {
+        self.open_items.values().flatten().map(|pair| {
+            pair.iter()
+                .filter_map(|end| match end {
+                    Endpoint::Contact(x, y) => Some((*x, *y)),
+                    Endpoint::Zone | Endpoint::Unknown => None,
+                })
+                .collect()
+        })
+    }
+
     /// The first open or blocking finding that `before` did not have.
     /// Unlike `validate_against`, this tolerates opens already there.
     pub(crate) fn new_blocking(&self, before: &Self) -> Option<String> {
@@ -204,6 +219,26 @@ impl Checked {
         self.blocking.iter().find_map(|(item, n)| {
             (*n > before.blocking.get(item).copied().unwrap_or(0))
                 .then(|| format!("new {}: {}", item.0, item.1.join(", ")))
+        })
+    }
+
+    /// Whether a complete route can stand in for `other`: no net has more
+    /// opens, no error is new and the pours have no more loose islands.
+    /// Reroutes move islands around, so those compare by total only.
+    pub(crate) fn replaces(&self, other: &Self) -> bool {
+        let islands = |c: &Self| c.report.by_type.get("isolated_copper").copied().unwrap_or(0);
+        self.open_items.iter().all(|(net, pairs)| {
+            other.open_items.get(net).is_some_and(|prior| pairs.len() <= prior.len())
+        }) && self.new_errors(other).next().is_none()
+            && islands(self) <= islands(other)
+    }
+
+    /// Blocking findings that `before` did not have, except islands the
+    /// project only warns about.
+    pub(crate) fn new_errors(&self, before: &Self) -> impl Iterator<Item = &(String, Vec<String>)> {
+        self.blocking.iter().filter_map(|(item, n)| {
+            ((self.island_errors || item.0 != "isolated_copper") && *n > before.blocking.get(item).copied().unwrap_or(0))
+                .then_some(item)
         })
     }
 
@@ -551,6 +586,10 @@ pub(crate) fn parse_report(text: &str) -> Result<Checked, PnrError> {
         islands,
         report,
         thermals,
+        island_errors: raw
+            .violations
+            .iter()
+            .any(|v| v.kind == "isolated_copper" && v.severity != "warning"),
         open_items,
         violations,
         blocking,

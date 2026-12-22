@@ -51,8 +51,34 @@ enum Feature {
 }
 
 #[derive(Clone, Copy, PartialEq)]
+enum PadClearance {
+    /// Whatever the two nets require.
+    Class,
+    AtLeast(f64),
+    /// A local SMD clearance replaces both nets' class clearances.
+    Exactly(f64),
+}
+
+impl PadClearance {
+    fn new(pad: &pcbmaxxin_core::Pad, class: f64, rules: Option<&super::negotiated::Rules>) -> Self {
+        match rules.map(|r| r.pad_clearance(pad, class)) {
+            None => Self::Class,
+            Some(gap) if !pad.thru_hole && pad.clearance > 0. => Self::Exactly(gap),
+            Some(gap) => Self::AtLeast(gap),
+        }
+    }
+    fn resolve(self, classes: f64) -> f64 {
+        match self {
+            Self::Class => classes,
+            Self::AtLeast(gap) => gap.max(classes),
+            Self::Exactly(gap) => gap,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
 struct PadCore {
-    clearance: Option<f64>,
+    clearance: PadClearance,
     hx: f64,
     hy: f64,
     sin: f64,
@@ -126,7 +152,7 @@ impl RTreeObject for Entry {
     type Envelope = AABB<[f64; 2]>;
     fn envelope(&self) -> Self::Envelope {
         // A pad can demand more clearance than the query's track spacing.
-        let gap = self.1.pad().and_then(|p| p.clearance).unwrap_or_default();
+        let gap = self.1.pad().map_or(0., |p| p.clearance.resolve(0.));
         self.1.bounds(gap)
     }
 }
@@ -271,29 +297,25 @@ impl Obstacles {
     }
 
     /// Largest half width along this centerline that keeps every foreign
-    /// object at its required gap. Looks no farther than the wire's own
-    /// width plus `reach`; infinite when nothing foreign is that close.
+    /// object at its required gap plus `margin`. Infinite when nothing
+    /// foreign limits the wire's own width.
     pub(super) fn room(
         &self,
         circuit: &Circuit<'_>,
         wire: &TrackSegment,
-        reach: f64,
-        gap: impl Fn(u32) -> f64,
+        margin: f64,
     ) -> f64 {
         let wide = circuit.segment(wire);
         let center = Body { radius: 0., ..wide };
         self.0
-            .locate_in_envelope_intersecting(wide.bounds(reach))
+            .locate_in_envelope_intersecting(
+                wide.bounds(circuit.widest_gap().max(circuit.hole_clearance) + margin),
+            )
             .filter(|Entry(_, other)| {
                 other.net != wide.net && other.layers & wide.layers != 0
             })
-            .map(|&Entry(_, other)| {
-                let required = match other.feature {
-                    Feature::Track => gap(other.net),
-                    Feature::Via { ring } => gap(other.net).max(circuit.hole_clearance - ring),
-                    Feature::Pad(pad) => gap(other.net).max(pad.clearance.unwrap_or_default()),
-                };
-                other.gap(center) - required
+            .map(|Entry(_, other)| {
+                other.gap(center) - circuit.required_gap(*other, center) - margin
             })
             .fold(f64::INFINITY, f64::min)
     }
@@ -309,7 +331,11 @@ pub(super) struct Circuit<'a> {
     names: &'a HashMap<u32, String>,
     escapes: &'a [TrackSegment],
     dogbones: &'a [Via],
+    /// Clearance of every net not listed in `gaps`.
     clearance: f64,
+    gaps: HashMap<u32, f64>,
+    /// Tracks of these two nets may run this close together.
+    coupled: Option<([u32; 2], f64)>,
     hole_clearance: f64,
 }
 
@@ -591,6 +617,7 @@ impl<'a> Circuit<'a> {
                 )
             })
             .collect();
+        let (clearance, gaps) = rules.map(|r| r.net_gaps()).unwrap_or_default();
         let mut this = Self {
             layers,
             goals,
@@ -599,7 +626,9 @@ impl<'a> Circuit<'a> {
             names: &board.net_name_by_id,
             escapes,
             dogbones,
-            clearance: rules.map_or(0., |r| r.clearance),
+            clearance,
+            gaps,
+            coupled: None,
             hole_clearance: rules.map_or(0., |r| r.hole_clearance),
         };
         for fp in &board.footprints {
@@ -618,7 +647,7 @@ impl<'a> Circuit<'a> {
                     b: a,
                     radius: r,
                     feature: Feature::Pad(PadCore {
-                        clearance: rules.map(|r| r.pad_clearance(pad, r.clearance)),
+                        clearance: PadClearance::new(pad, this.gap(pad.net_id), rules),
                         hx: pad.size_x * 0.5 - r,
                         hy: pad.size_y * 0.5 - r,
                         sin,
@@ -698,6 +727,17 @@ impl<'a> Circuit<'a> {
 
     pub(super) fn set_clearance(&mut self, clearance: f64) {
         self.clearance = clearance;
+        self.gaps.clear();
+    }
+    /// Let the two legs of a declared pair run closer than other nets may.
+    pub(super) fn couple(&mut self, nets: [u32; 2], gap: f64) {
+        self.coupled = Some((nets, gap));
+    }
+    fn gap(&self, net: u32) -> f64 {
+        self.gaps.get(&net).copied().unwrap_or(self.clearance)
+    }
+    fn widest_gap(&self) -> f64 {
+        self.gaps.values().copied().fold(self.clearance, f64::max)
     }
     pub(super) fn checkpoint(&self, chains: &[OctiChain], vias: &[Via]) -> Checkpoint {
         Checkpoint {
@@ -751,7 +791,7 @@ impl<'a> Circuit<'a> {
         fp: &pcbmaxxin_core::Footprint,
         pad: &pcbmaxxin_core::Pad,
         rect: pcbmaxxin_core::Rect,
-        clearance: f64,
+        rules: &super::negotiated::Rules,
     ) {
         let (x, y) = fp.pad_world_pos(pad);
         let (sin, cos) = pad.rot_deg.to_radians().sin_cos();
@@ -761,6 +801,7 @@ impl<'a> Circuit<'a> {
             Side::Front => "F.Cu",
             Side::Back => "B.Cu",
         };
+        let clearance = PadClearance::new(pad, self.gap(pad.net_id), Some(rules));
         self.fixed.push(Body {
             net: pad.net_id,
             layers: if pad.thru_hole { self.all() } else { self.mask(side) },
@@ -768,7 +809,7 @@ impl<'a> Circuit<'a> {
             b: a,
             radius: 0.,
             feature: Feature::Pad(PadCore {
-                clearance: Some(clearance),
+                clearance,
                 hx: rect.width() / 2.,
                 hy: rect.height() / 2.,
                 sin,
@@ -847,7 +888,7 @@ impl<'a> Circuit<'a> {
             .any(|b| {
                 b.net != track.net
                     && b.layers & track.layers != 0
-                    && b.gap(track) < self.clearance - 0.000001
+                    && b.gap(track) < self.required_gap(b, track) - 0.000001
             })
     }
 
@@ -857,7 +898,7 @@ impl<'a> Circuit<'a> {
         let disk = self.via(via);
         self.fixed.iter().any(|b| {
             (b.net != disk.net || b.pad().is_some() || b.layers == self.all())
-                && b.gap(disk) < self.clearance - 1e-6
+                && b.gap(disk) < self.widest_gap() - 1e-6
         })
     }
 
@@ -894,13 +935,24 @@ impl<'a> Circuit<'a> {
     // Express both requirements as gaps measured from the actual via land.
     fn required_gap(&self, a: Body, b: Body) -> f64 {
         use Feature::*;
-        match (a.feature, b.feature) {
-            (Pad(p), Via { ring }) | (Via { ring }, Pad(p)) => p
-                .clearance
-                .map_or(self.clearance, |gap| gap.max(self.hole_clearance - ring)),
-            (Pad(p), _) | (_, Pad(p)) => p.clearance.unwrap_or(self.clearance),
-            _ => self.clearance,
-        }
+        let classes = self.gap(a.net).max(self.gap(b.net));
+        // Copper must also clear the hole inside a foreign via's land.
+        let hole = [a, b]
+            .into_iter()
+            .map(|body| match body.feature {
+                Via { ring } => self.hole_clearance - ring,
+                Track | Pad(_) => 0.,
+            })
+            .fold(0., f64::max);
+        let copper = match (a.feature, b.feature) {
+            (Pad(p), _) | (_, Pad(p)) => p.clearance.resolve(classes),
+            (Track, Track) => match self.coupled {
+                Some((nets, gap)) if nets == [a.net, b.net] || nets == [b.net, a.net] => gap.min(classes),
+                _ => classes,
+            },
+            _ => classes,
+        };
+        copper.max(hole)
     }
 
     fn bodies<'b>(&'b self, route: &'b Copper) -> impl Iterator<Item = Body> + 'b {
@@ -963,7 +1015,7 @@ impl<'a> Circuit<'a> {
         let mut tree = RTree::<Entry>::new();
         let mut sites = Vec::new();
         let mut conflicts = BTreeMap::new();
-        let margin = self.clearance.max(self.hole_clearance) + 0.0000005;
+        let margin = self.widest_gap().max(self.hole_clearance) + 0.0000005;
         for body in self
             .fixed
             .iter()

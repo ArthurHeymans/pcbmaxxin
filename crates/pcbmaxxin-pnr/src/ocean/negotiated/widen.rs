@@ -2,9 +2,9 @@
 //! routed width wherever a pad, a neighbour or the outline leaves no room,
 //! so a supply can leave a fine-pitch pin narrow and still carry a trunk.
 use super::{Circuit, Rules, grid::polygon_boxes};
-use crate::ocean::planes::{CheckedPlanes, split_or_lost, staged, verify_local};
-use pcbmaxxin_core::board::{Artwork, CopperSelection};
-use pcbmaxxin_core::{Board, Knobs, TrackSegment};
+use crate::ocean::planes::{CheckedPlanes, reload, split_or_lost, verify_local};
+use pcbmaxxin_core::board::{self, CopperSelection};
+use pcbmaxxin_core::{Board, Knobs, Rect, TrackSegment};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -58,47 +58,61 @@ fn apply(board: &Board, edits: &[Edit]) -> Result<Board> {
     Ok(board)
 }
 
-/// Obstacles the copper graph does not model. Widths are limited only
-/// here; the centreline already passed the router's own checks.
+/// Copper or exposed artwork that the copper graph does not model.
+struct Artwork {
+    layer: String,
+    /// The net whose own pad opening this is.
+    owner: Option<u32>,
+    gap: f64,
+    rect: Rect,
+}
+
+/// Widths are limited only here; the centreline already passed the
+/// router's own checks.
 struct Surroundings {
-    boxes: Vec<(Option<String>, f64, [f64; 4])>,
+    art: Vec<Artwork>,
     edge: f64,
 }
 
 impl Surroundings {
     fn new(board: &Board, rules: &Rules) -> Self {
-        let boxes = board
+        let art = board
             .copper_graphics()
             .into_iter()
-            .map(|(layer, art)| {
-                let (r, gap) = match art {
-                    Artwork::Copper(r) => (r, rules.clearance),
-                    Artwork::Window { bounds, .. } => (bounds, 0.),
-                    Artwork::Aperture { start: a, end: b, radius } => {
-                        let r = pcbmaxxin_core::Rect {
+            .filter_map(|(layer, art)| {
+                let (owner, gap, rect) = match art {
+                    board::Artwork::Copper(rect) => (None, rules.clearance, rect),
+                    // Same treatment as the routing grid: a loose opening can
+                    // expose nearby copper, a shared one only excludes drills.
+                    board::Artwork::Window { owner: None, .. } => return None,
+                    board::Artwork::Window { owner: Some(0), bounds } => (None, rules.clearance, bounds),
+                    board::Artwork::Window { owner, bounds } => (owner, 0., bounds),
+                    board::Artwork::Aperture { start: a, end: b, radius } => {
+                        let rect = Rect {
                             x0: a.0.min(b.0) - radius,
                             y0: a.1.min(b.1) - radius,
                             x1: a.0.max(b.0) + radius,
                             y1: a.1.max(b.1) + radius,
                         };
-                        (r, 0.)
+                        (None, 0., rect)
                     }
                 };
-                (Some(layer), gap, [r.x0, r.y0, r.x1, r.y1])
+                Some(Artwork { layer, owner, gap, rect })
             })
             .collect();
-        Self { boxes, edge: rules.edge }
+        Self { art, edge: rules.edge }
     }
 
     /// Largest half width that keeps `s` clear of artwork and the outline.
     fn room(&self, board: &Board, s: &TrackSegment) -> f64 {
         let (a, b) = ((s.x0, s.y0), (s.x1, s.y1));
         let art = self
-            .boxes
+            .art
             .iter()
-            .filter(|(layer, ..)| layer.as_ref().is_none_or(|l| *l == s.layer))
-            .map(|&(_, gap, [x0, y0, x1, y1])| {
-                crate::ocean::seg_box_dist(a, b, x0, y0, x1, y1) - gap
+            .filter(|art| art.layer == s.layer && art.owner != Some(s.net_id))
+            .map(|art| {
+                let r = art.rect;
+                crate::ocean::seg_box_dist(a, b, r.x0, r.y0, r.x1, r.y1) - art.gap
             });
         let edges = board
             .edge_cuts
@@ -113,39 +127,31 @@ fn propose(
     board: &Board,
     rules: &Rules,
     around: &Surroundings,
+    polygons: &BTreeMap<(usize, usize), Rect>,
     net: u32,
     target: f64,
     tracks: &[(usize, TrackSegment)],
 ) -> Vec<Edit> {
-    let gap = |id: u32| {
-        rules.classes.as_ref().map_or(rules.clearance, |c| c.exception(id).unwrap_or(c.normal).gap)
-    };
-    let own = gap(net);
     let layers: Vec<_> = board.copper_layers.iter().map(|l| l.name.clone()).collect();
-    let mut spacing = rules.clone();
-    spacing.clearance = own;
-    let mut circuit = Circuit::for_preview(board, &layers, &[], &spacing);
+    let mut circuit = Circuit::for_preview(board, &layers, &[], rules);
     circuit.lock(&board.segments, &board.vias);
-    let polygons = polygon_boxes(board, rules.pitch);
     for (fi, fp) in board.footprints.iter().enumerate() {
         for (pi, pad) in fp.pads.iter().enumerate() {
             let rect = polygons.get(&(fi, pi)).copied().or_else(|| {
                 let [x, y] = pad.polygon_half_size;
-                (x > 0. || y > 0.).then_some(pcbmaxxin_core::Rect { x0: -x, y0: -y, x1: x, y1: y })
+                (x > 0. || y > 0.).then_some(Rect { x0: -x, y0: -y, x1: x, y1: y })
             });
             if let Some(rect) = rect {
-                circuit.lock_pad_extent(fp, pad, rect, rules.pad_clearance(pad, own));
+                circuit.lock_pad_extent(fp, pad, rect, rules);
             }
         }
     }
     let obstacles = circuit.obstacle_index();
-    let widest_gap = rules.clearance.max(rules.hole_clearance);
     let width_at = |s: &TrackSegment| {
         let wide = TrackSegment { width: target, ..s.clone() };
         let half = obstacles
-            .room(&circuit, &wide, widest_gap + MARGIN_MM, |other| own.max(gap(other)))
-            .min(around.room(board, s))
-            - MARGIN_MM;
+            .room(&circuit, &wide, MARGIN_MM)
+            .min(around.room(board, s) - MARGIN_MM);
         // Snap down from the target, so an unobstructed track reaches it.
         let missing = ((target - 2. * half).max(0.) / STEP_MM - 1e-9).ceil().max(0.);
         let mut width = (target - missing * STEP_MM).max(s.width);
@@ -193,18 +199,33 @@ fn propose(
         .collect()
 }
 
-/// Why KiCad's refill rules out the wider copper, if it does.
-fn regression(after: &CheckedPlanes, before: &CheckedPlanes) -> Option<String> {
-    if let Some(finding) = after.checked.new_blocking(&before.checked) {
-        return Some(finding);
+/// Why KiCad's refill rules out the wider copper.
+struct Regression {
+    reason: String,
+    /// Copper layer of a split pour.
+    layer: Option<String>,
+}
+
+fn regression(after: &CheckedPlanes, before: &CheckedPlanes) -> Option<Regression> {
+    if let Some(reason) = after.checked.new_blocking(&before.checked) {
+        return Some(Regression { reason, layer: None });
     }
     let (zone, layer) = split_or_lost(&before.fills, &after.fills)?;
     let net = before.fills.iter().find(|(_, p)| p.zone_id.as_ref() == Some(&zone));
-    Some(format!("{} pour split on {layer}", net.map_or("unknown", |(name, _)| name)))
+    let reason = format!("{} pour split on {layer}", net.map_or("unknown", |(name, _)| name));
+    Some(Regression { reason, layer: Some(layer) })
 }
 
-/// Split a rejected batch by net first: usually only one of them is at fault.
-fn split(batch: Vec<Edit>) -> Vec<Vec<Edit>> {
+/// Separate the likely culprits: tracks on the split layer, then single
+/// nets, then halves.
+fn split(batch: Vec<Edit>, layer: Option<&str>) -> Vec<Vec<Edit>> {
+    if let Some(layer) = layer {
+        let on = |e: &Edit| e.pieces.iter().any(|p| p.layer == layer);
+        if batch.iter().any(on) && !batch.iter().all(on) {
+            let (suspect, clear) = batch.into_iter().partition(on);
+            return vec![suspect, clear];
+        }
+    }
     let mut nets = BTreeMap::<u32, Vec<Edit>>::new();
     for edit in batch {
         nets.entry(edit.net).or_default().push(edit);
@@ -224,22 +245,17 @@ fn split(batch: Vec<Edit>) -> Vec<Vec<Edit>> {
 /// copper that adds no open, blocking KiCad finding or pour split is kept.
 /// Paths, vias, arcs and locked tracks stay as they are.
 pub fn widen(input: &Board, project: &Path, targets: &Targets) -> Result<(Board, Vec<Widened>)> {
-    // Reload an export, so that every original track has a removable record.
-    let (_scratch, copy) = staged(input, project)?;
-    let board = Board::load(&copy)?;
+    let board = reload(input, project)?;
     let mut knobs = Knobs::default();
-    knobs.infer_from_board(&board, &copy);
-    let rules = Rules::for_project(&board, &knobs, &copy, 0.25, false)?;
+    knobs.infer_from_board(&board, project);
+    let rules = Rules::for_project(&board, &knobs, project, 0.25, false)?;
     let mut wanted = Vec::new();
     for (name, &target) in targets {
-        let mut ids = board.nets.iter().filter(|n| n.id != 0 && n.name == *name);
-        let (Some(net), None) = (ids.next(), ids.next()) else {
-            return Err(format!("unknown or ambiguous net {name:?}").into());
-        };
+        let net = super::plan::resolve(&board, name)?;
         if !(0.01..=20.).contains(&target) {
             return Err(format!("{name}: width {target} mm is not in 0.01..20").into());
         }
-        wanted.push((net.id, name, target));
+        wanted.push((net, name, target));
     }
     let locked = board.locked_segments();
     let tracks: Vec<_> = board
@@ -250,18 +266,19 @@ pub fn widen(input: &Board, project: &Path, targets: &Targets) -> Result<(Board,
         .filter(|(i, _)| !locked.contains(i))
         .collect();
     let around = Surroundings::new(&board, &rules);
+    let polygons = polygon_boxes(&board, rules.pitch);
     // Later nets see the widened copper of earlier ones.
     let mut edits: Vec<Edit> = Vec::new();
     for &(net, _, target) in &wanted {
         let current = apply(&board, &edits)?;
-        edits.extend(propose(&current, &rules, &around, net, target, &tracks));
+        edits.extend(propose(&current, &rules, &around, &polygons, net, target, &tracks));
     }
-    let before = verify_local(&board, project)?;
     let mut kept: Vec<Edit> = Vec::new();
-    let mut result = apply(&board, &[])?;
+    let mut result = board.clone();
     let mut pending = Vec::from_iter((!edits.is_empty()).then_some(edits));
+    let mut before = if pending.is_empty() { None } else { Some(verify_local(&board, project)?) };
     let mut trials = 0;
-    while let Some(mut batch) = pending.pop() {
+    while let (Some(accepted), Some(mut batch)) = (&before, pending.pop()) {
         if trials == MAX_TRIALS {
             eprintln!("[widen] stopped after {MAX_TRIALS} refills, leaving other tracks as routed");
             break;
@@ -271,14 +288,16 @@ pub fn widen(input: &Board, project: &Path, targets: &Targets) -> Result<(Board,
         let base = kept.len();
         kept.append(&mut batch);
         let candidate = apply(&board, &kept)?;
-        if let Some(reason) = regression(&verify_local(&candidate, project)?, &before) {
+        let checked = verify_local(&candidate, project)?;
+        if let Some(Regression { reason, layer }) = regression(&checked, accepted) {
             eprintln!("[widen] rejected {count} tracks: {reason}");
-            pending.extend(split(kept.split_off(base)));
+            pending.extend(split(kept.split_off(base), layer.as_deref()));
             // Settle the most copper first in case the budget runs out.
             pending.sort_by_key(Vec::len);
         } else {
             eprintln!("[widen] accepted {count} tracks");
             result = candidate;
+            before = Some(checked);
         }
     }
     let edited: BTreeSet<_> = kept.iter().map(|e| e.index).collect();
