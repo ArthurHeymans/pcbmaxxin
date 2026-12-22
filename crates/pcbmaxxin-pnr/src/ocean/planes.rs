@@ -51,9 +51,127 @@ pub fn repair_planes(
     rules_path: &Path,
     knobs: &Knobs,
 ) -> Result<usize, Box<dyn std::error::Error>> {
-    let old_len = board.segments.len();
-    repair_checked(board, rules_path, knobs)?;
-    Ok(board.segments.len() - old_len)
+    Ok(repair_planes_with_stitches(board, rules_path, knobs, &[])?.segments)
+}
+
+pub struct RepairAdded {
+    pub segments: usize,
+    pub vias: usize,
+}
+
+/// Repair opens and thermals as usual. Only named nets may receive extra
+/// through vias solely to connect isolated fill on a closed board.
+pub fn repair_planes_with_stitches(
+    board: &mut Board,
+    rules_path: &Path,
+    knobs: &Knobs,
+    stitch_nets: &[String],
+) -> Result<RepairAdded, Box<dyn std::error::Error>> {
+    for name in stitch_nets {
+        let matches = board.nets.iter().filter(|n| n.id != 0 && n.name == *name);
+        if name.is_empty() || matches.count() != 1 {
+            return Err(format!("unknown or ambiguous stitch net {name:?}").into());
+        }
+    }
+    let old_segments = board.segments.len();
+    let old_vias = board.vias.len();
+    let state = repair_checked(board, rules_path, knobs)?;
+    if !stitch_nets.is_empty() {
+        state.stitch_selected(board, rules_path, knobs, stitch_nets)?;
+    }
+    Ok(RepairAdded {
+        segments: board.segments.len() - old_segments,
+        vias: board.vias.len() - old_vias,
+    })
+}
+
+impl CheckedPlanes {
+    fn stitch_selected(
+        mut self,
+        board: &mut Board,
+        rules_path: &Path,
+        knobs: &Knobs,
+        stitch_nets: &[String],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut islands = self.checked.island_counts();
+        islands.retain(|net, _| stitch_nets.iter().any(|name| name == net));
+        if islands.is_empty() {
+            return Ok(());
+        }
+        if self.checked.report.unconnected_count != 0 {
+            eprintln!("[repair] skipped floating fill: open connections remain");
+            return Ok(());
+        }
+        let input = board.doc.ast();
+        if !input.arcs.is_empty() || !input.vias.iter().all(|v| {
+            matches!(v.via_type.as_deref(), None | Some("through"))
+                && matches!(v.layers.as_slice(), [a, b] if (a == "F.Cu" && b == "B.Cu")
+                    || (a == "B.Cu" && b == "F.Cu"))
+        }) {
+            eprintln!("[repair] skipped floating fill: requires straight tracks and through vias");
+            return Ok(());
+        }
+        let zones = input.zones.iter().filter(|z| !z.has_keepout).count();
+        let filled: std::collections::BTreeSet<_> = self.fills.iter()
+            .filter_map(|(_, p)| p.zone_id.as_deref()).collect();
+        if filled.len() != zones || self.fills.iter().any(|(_, p)| p.zone_id.is_none()) {
+            eprintln!("[repair] skipped floating fill: need distinct filled zone identities");
+            return Ok(());
+        }
+        let rules = Rules::for_repair(board, knobs, rules_path)?;
+        let vias = super::negotiated::islands::floating_vias(
+            board, &rules, &self.fills, islands.into_keys(),
+        );
+        // A refill can increase the polygon count even on the stitched net.
+        // Retry smaller batches against the last accepted refill.
+        let mut pending: Vec<_> = vias.chunk_by(|a, b| a.net_id == b.net_id).collect();
+        pending.sort_by_key(|slice| slice.len());
+        let mut trials = 0;
+        while let Some(batch) = pending.pop() {
+            if trials == 8 {
+                break;
+            }
+            let name = &board.net_name_by_id[&batch[0].net_id];
+            let count = batch.len();
+            let remaining = |checked: &Checked| {
+                checked.island_counts().get(name.as_str()).copied().unwrap_or(0)
+            };
+            let before = remaining(&self.checked);
+            if before == 0 {
+                continue;
+            }
+            trials += 1;
+            let mut candidate = board.clone();
+            candidate.append_routes(vec![], batch.to_vec());
+            let after = verify_local(&candidate, rules_path)?;
+            let removed = before.saturating_sub(remaining(&after.checked));
+            if removed >= count
+                && after.checked.validate_against(&self.checked).is_ok()
+                && after.checked.new_findings(&self.checked).next().is_none()
+                && split_or_lost(&self.fills, &after.fills).is_none()
+                && batch.iter().all(|via| {
+                    let mut contacts = after.fills.iter().filter(|(net, fill)| {
+                        net == name && fill.contains_disk(via.x, via.y, via.size / 2.)
+                    });
+                    contacts.next().is_some_and(|(_, first)| {
+                        contacts.any(|(_, other)| first.layer != other.layer)
+                    })
+                })
+            {
+                eprintln!("[repair] {name}: {removed} fewer islands with {count} through vias");
+                *board = candidate;
+                self = after;
+            } else {
+                eprintln!("[repair] {name}: rejected batch of {count} stitches");
+                if count > 1 {
+                    let (left, right) = batch.split_at(count / 2);
+                    pending.extend([left, right]);
+                    pending.sort_by_key(|slice| slice.len());
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 // The scratch document may hold a rejected trial. Keep the report and
@@ -62,6 +180,27 @@ pub fn repair_planes(
 pub(super) struct CheckedPlanes {
     pub checked: Checked,
     pub fills: Vec<(String, pcbmaxxin_core::board::Pour)>,
+}
+
+// KiCad can reconnect two fragments through another layer without
+// reporting an open. Count the refilled pieces on each layer separately.
+pub(super) fn split_or_lost(
+    before: &[(String, pcbmaxxin_core::board::Pour)],
+    after: &[(String, pcbmaxxin_core::board::Pour)],
+) -> Option<(String, String)> {
+    fn counts(fills: &[(String, pcbmaxxin_core::board::Pour)]) -> std::collections::BTreeMap<(&str, &str), usize> {
+        let mut counts = std::collections::BTreeMap::new();
+        for (_, fill) in fills {
+            if let Some(id) = fill.zone_id.as_deref() {
+                *counts.entry((id, fill.layer.as_str())).or_default() += 1;
+            }
+        }
+        counts
+    }
+    let new = counts(after);
+    counts(before).into_iter().find_map(|(key, count)| {
+        new.get(&key).is_none_or(|&n| n > count).then(|| (key.0.to_owned(), key.1.to_owned()))
+    })
 }
 
 fn staged(

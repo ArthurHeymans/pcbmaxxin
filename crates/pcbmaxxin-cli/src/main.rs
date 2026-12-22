@@ -141,6 +141,9 @@ enum Cmd {
         output: PathBuf,
         #[arg(long)]
         knobs: Option<PathBuf>,
+        /// Also stitch floating fill on this exact net after opens close. Repeat for more nets.
+        #[arg(long = "stitch-net")]
+        stitch_nets: Vec<String>,
     },
     /// Route octilinear copper with the negotiated or classic Ocean engine
     Ocean {
@@ -835,20 +838,21 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
-        Cmd::RepairPlanes { board: path, output, knobs: knobs_path } => {
+        Cmd::RepairPlanes { board: path, output, knobs: knobs_path, stitch_nets } => {
             let mut board = Board::load(&path)?;
             let mut knobs = load_knobs(knobs_path.as_ref())?;
             if knobs_path.is_none() {
                 knobs.infer_from_board(&board, &path);
             }
+            let pcbmaxxin_pnr::ocean::RepairAdded { segments: added, vias: added_vias } =
+                pcbmaxxin_pnr::ocean::repair_planes_with_stitches(&mut board, &path, &knobs, &stitch_nets)?;
             stage_rules(&path, &output)?;
-            let added = pcbmaxxin_pnr::ocean::repair_planes(&mut board, &output, &knobs)?;
             board.save(&output)?;
             let report = run_kicad_drc(&output)?;
             if cli.json {
-                println!("{}", serde_json::json!({"added_segments":added,"drc":report}));
+                println!("{}", serde_json::json!({"added_segments":added,"added_vias":added_vias,"drc":report}));
             } else {
-                println!("Added {added} plane bridge segments. KiCad: {} violations, {} unconnected", report.violation_count, report.unconnected_count);
+                println!("Added {added} plane bridge segments and {added_vias} vias. KiCad: {} violations, {} unconnected", report.violation_count, report.unconnected_count);
             }
         }
         Cmd::Ocean {

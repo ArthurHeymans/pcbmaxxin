@@ -4,7 +4,7 @@ use super::{Board, Edges, Grid, Path, Rules, Side, TrackSegment, Via};
 use crate::drc::Endpoint;
 use pcbmaxxin_core::board::Pour;
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BinaryHeap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
 
 #[derive(Clone)]
 pub(in crate::ocean) struct Bridge {
@@ -64,6 +64,7 @@ struct Copper {
     present: Vec<bool>,
     through: Vec<bool>,
     contacts: Vec<usize>,
+    first_pad: usize,
 }
 
 impl Copper {
@@ -72,6 +73,7 @@ impl Copper {
             present: vec![false; grid.holes],
             through: vec![false; grid.area],
             contacts: Vec::new(),
+            first_pad: 0,
         };
         for (name, polygon) in fills {
             if name == &board.net_name_by_id[&net]
@@ -98,6 +100,7 @@ impl Copper {
                 copper.present[layer * grid.area + xy] = true;
             }
         }
+        copper.first_pad = copper.contacts.len();
         for fp in &board.footprints {
             for pad in fp.pads.iter().filter(|p| p.net_id == net) {
                 let (x, y) = fp.pad_world_pos(pad);
@@ -142,48 +145,60 @@ impl Copper {
     // Start at known contacts. The flood may pass
     // through filled polygons but only through plated holes between layers.
     fn label(&self, grid: &Grid, net: u32) -> Fronts {
-        let mut fronts = Fronts {
-            region: vec![0; grid.holes],
-            count: 0,
-            sites: Vec::new(),
-        };
+        let mut region = vec![0; grid.holes];
+        let mut sites = Vec::new();
+        let count = self.flood(grid, &mut region, self.contacts.iter().copied(), |id, border| {
+            let xy = id % grid.area;
+            let owner = grid.cells[grid.holes + xy].owner;
+            if (border || self.through[xy] || owner == 0 || owner == net)
+                && grid.free_for_wire(id, net)
+            {
+                sites.push(id);
+            }
+        });
+        Fronts { region, count, sites }
+    }
+
+    fn flood(
+        &self,
+        grid: &Grid,
+        region: &mut [u32],
+        seeds: impl Iterator<Item = usize>,
+        mut visit: impl FnMut(usize, bool),
+    ) -> u32 {
         let mut queue = VecDeque::new();
-        for &seed in &self.contacts {
-            if fronts.region[seed] != 0 {
+        let mut count = 0;
+        for seed in seeds {
+            if region[seed] != 0 || !self.present[seed] {
                 continue;
             }
-            fronts.count += 1;
+            count += 1;
             queue.push_back(seed);
-            fronts.region[seed] = fronts.count;
+            region[seed] = count;
             while let Some(id) = queue.pop_front() {
                 let xy = id % grid.area;
                 let mut border = false;
                 for (other, _, _) in neighbors(grid, id) {
                     if !self.present[other] {
                         border = true;
-                    } else if fronts.region[other] == 0 {
-                        fronts.region[other] = fronts.count;
+                    } else if region[other] == 0 {
+                        region[other] = count;
                         queue.push_back(other);
                     }
                 }
                 if self.through[xy] {
                     for l in 0..grid.layers.len() {
                         let other = xy + l * grid.area;
-                        if fronts.region[other] == 0 {
-                            fronts.region[other] = fronts.count;
+                        if region[other] == 0 {
+                            region[other] = count;
                             queue.push_back(other);
                         }
                     }
                 }
-                let owner = grid.cells[grid.holes + xy].owner;
-                if (border || self.through[xy] || owner == 0 || owner == net)
-                    && grid.free_for_wire(id, net)
-                {
-                    fronts.sites.push(id);
-                }
+                visit(id, border);
             }
         }
-        fronts
+        count
     }
 }
 
@@ -481,6 +496,119 @@ impl super::PlaneFeedback {
             }
         }
     }
+}
+
+/// Find through holes that fit completely inside two real fills. A zone
+/// outline corner in a DRC report need not be anywhere near the island.
+pub(in crate::ocean) fn floating_vias<'a>(
+    board: &Board,
+    rules: &Rules,
+    fills: &[(String, Pour)],
+    nets: impl Iterator<Item = &'a str>,
+) -> Vec<Via> {
+    struct Stitch {
+        via: Via,
+        covers: BTreeSet<u32>,
+    }
+    const MAX_VIAS: usize = 32;
+    const MAX_SAMPLES: usize = 4096;
+    let Some(mut grid) = Grid::refill(board, rules) else {
+        return vec![];
+    };
+    grid.freeze(board, rules, &[]);
+    let mut vias = Vec::<Via>::new();
+    let radius = rules.diameter * 0.5;
+    let mut remaining = 128;
+    for name in nets.take(16) {
+        if remaining == 0 || vias.len() == MAX_VIAS {
+            break;
+        }
+        let Some(net) = board.nets.iter().find(|n| n.name == name && n.id != 0) else {
+            continue;
+        };
+        // A via between two floating pieces isn't an anchor. Flood from pad
+        // bodies first, including copper reached through thermal spokes.
+        let copper = Copper::new(&grid, board, net.id, fills);
+        let mut regions = vec![0; grid.holes];
+        let pads = copper.contacts[copper.first_pad..].iter().copied();
+        if copper.flood(&grid, &mut regions, pads, |_, _| {}) == 0 {
+            continue;
+        }
+        const ANCHORED: u32 = u32::MAX;
+        for region in &mut regions {
+            if *region != 0 {
+                *region = ANCHORED;
+            }
+        }
+        copper.flood(&grid, &mut regions, 0..grid.holes, |_, _| {});
+        let column = |xy| regions.chunks_exact(grid.area).map(move |layer| layer[xy]);
+        let mut sites = BTreeMap::<u32, Vec<usize>>::new();
+        for xy in 0..grid.area {
+            if grid.solid[xy] || grid.cells[grid.holes + xy].owner != 0
+                || !column(xy).any(|r| r == ANCHORED)
+            {
+                continue;
+            }
+            for r in column(xy).filter(|&r| r != 0 && r != ANCHORED) {
+                if sites.len() < remaining || sites.contains_key(&r) {
+                    let positions = sites.entry(r).or_default();
+                    if positions.last() != Some(&xy) {
+                        positions.push(xy);
+                    }
+                }
+            }
+        }
+        let polygons: Vec<_> = fills.iter().filter(|(n, _)| n == name)
+            .filter_map(|(_, p)| Some((grid.layers.iter().position(|l| *l == p.layer)?, p)))
+            .collect();
+        let mut proposed = Vec::<Stitch>::new();
+        remaining -= sites.len();
+        for (component, candidates) in sites {
+            if proposed.iter().any(|s| s.covers.contains(&component)) {
+                continue;
+            }
+            // Spread the disk checks across the complete overlap, not just
+            // the first scanlines. The raster alone cannot certify a hole.
+            let stride = candidates.len().div_ceil(MAX_SAMPLES);
+            let mut sample: Vec<_> = candidates.iter().step_by(stride).copied().collect();
+            // Try the interior before the outer rows of the overlap.
+            let mid = sample.len() / 2;
+            sample.rotate_left(mid);
+            for margin in [radius * 2., radius] {
+                let Some(&xy) = sample.iter().find(|&&xy| {
+                    let (x, y) = grid.xy(xy);
+                    let fits = |r| polygons.iter().any(|(l, p)| {
+                        regions[l * grid.area + xy] == r && p.contains_disk(x, y, margin)
+                    });
+                    vias.iter().chain(proposed.iter().map(|s| &s.via))
+                        .all(|v| (v.x - x).hypot(v.y - y) >= rules.via_via())
+                        && fits(component) && fits(ANCHORED)
+                }) else { continue };
+                let (x, y) = grid.xy(xy);
+                // A center pixel on a third layer can graze an unrelated
+                // island. Only credit complete annuli, even for extra hits.
+                let covers = polygons.iter().filter_map(|(layer, fill)| {
+                    let r = regions[layer * grid.area + xy];
+                    (r != 0 && r != ANCHORED && fill.contains_disk(x, y, radius)).then_some(r)
+                }).collect();
+                proposed.push(Stitch {
+                    via: Via { x, y, size: rules.diameter, drill: rules.drill, net_id: net.id },
+                    covers,
+                });
+                break;
+            }
+        }
+        // A later barrel can make an earlier one redundant. Keep only
+        // drills with a component not reached by any other retained drill.
+        for i in (0..proposed.len()).rev() {
+            let others = proposed[..i].iter().chain(&proposed[i + 1..]);
+            if proposed[i].covers.iter().all(|r| others.clone().any(|s| s.covers.contains(r))) {
+                proposed.remove(i);
+            }
+        }
+        vias.extend(proposed.into_iter().take(MAX_VIAS - vias.len()).map(|s| s.via));
+    }
+    vias
 }
 
 pub(in crate::ocean) fn stitch(
