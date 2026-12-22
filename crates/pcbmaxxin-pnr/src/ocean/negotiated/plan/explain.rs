@@ -15,7 +15,7 @@ pub(super) fn probe(input: &Path, mut board: Board, net: &str, layers: &[String]
     let id = resolve(&board, net)?;
     let mut knobs = Knobs::default();
     knobs.infer_from_board(&board, input);
-    let rules = Rules::for_project(&board, &knobs, input, 0.25, false)?;
+    let rules = Rules::for_routed(&board, &knobs, input)?;
     let tracks: Vec<_> = board
         .segments
         .iter()

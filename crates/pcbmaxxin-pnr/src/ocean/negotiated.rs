@@ -173,6 +173,12 @@ fn net_selector(pattern: &str) -> Option<Vec<String>> {
     Some(selector)
 }
 
+struct Resolved {
+    classes: NetClasses,
+    pair_widths: PairWidths,
+    targets: widen::Targets,
+}
+
 impl NetClasses {
     fn assigned(&self) -> impl Iterator<Item = (u32, Profile)> + '_ {
         self.exceptions.iter().copied()
@@ -202,8 +208,20 @@ impl NetClasses {
         settings: &serde_json::Value,
         normal: Profile,
         class: impl Fn(&serde_json::Value) -> Profile,
-    ) -> Option<(Self, PairWidths)> {
+        taper: &[String],
+    ) -> Option<Resolved> {
         let classes = settings["classes"].as_array()?;
+        // A tapered class starts at the Default width and is widened later.
+        let tapered: Vec<_> = classes
+            .iter()
+            .map(|c| c["name"].as_str().is_some_and(|n| taper.iter().any(|t| t == n)))
+            .collect();
+        let mut targets = widen::Targets::new();
+        let class = |i: usize| {
+            let p = class(&classes[i]);
+            if tapered[i] { Profile { width: p.width.min(normal.width), ..p } } else { p }
+        };
+        let full_width = |i: usize| classes[i]["track_width"].as_f64();
         let index = |value: &serde_json::Value| {
             let name = value.as_str().filter(|&s| !s.is_empty() && s != "Default")?;
             classes.iter().position(|c| c["name"].as_str() == Some(name))
@@ -268,6 +286,10 @@ impl NetClasses {
             if id == 0 || hits.is_empty() {
                 continue;
             }
+            let target = hits.iter().filter(|&&i| tapered[i]).filter_map(|&i| full_width(i));
+            if let Some(target) = target.reduce(f64::max).filter(|&w| w > normal.width) {
+                targets.insert(name.clone(), target);
+            }
             // Keep the conservative maximum for overlapping classes, via
             // dimensions and clearance. A unique track width can be narrower.
             let p = if let Some(&i) = hits.first().filter(|_| hits.len() == 1) {
@@ -275,17 +297,17 @@ impl NetClasses {
                 if let Some(w) = c["diff_pair_width"].as_f64().filter(|w| (0.01..=5.).contains(w)) {
                     pair_widths.insert(id, (i, w));
                 }
-                let target = class(c);
-                Profile { width: target.width, ..normal.max(target) }
+                let own = class(i);
+                Profile { width: own.width, ..normal.max(own) }
             } else {
-                hits.iter().fold(normal, |p, &i| p.max(class(&classes[i])))
+                hits.iter().fold(normal, |p, &i| p.max(class(i)))
             };
             if p != normal {
                 exceptions.push((id, p));
             }
         }
         exceptions.sort_unstable_by_key(|&(id, _)| id);
-        Some((Self { normal, exceptions: exceptions.into() }, pair_widths))
+        Some(Resolved { classes: Self { normal, exceptions: exceptions.into() }, pair_widths, targets })
     }
 }
 
@@ -426,8 +448,14 @@ pub struct Rules {
     expansions: usize,
 }
 
+/// Where trace and via dimensions come from.
+#[derive(Clone, Copy, Default, PartialEq)]
 enum Dimensions {
+    /// Edit a routed board in place: match its narrowest existing tracks.
+    #[default]
     FromBoard,
+    /// Route a board anew: keep the width each net class declares.
+    Declared,
     Explicit,
     Repair,
 }
@@ -464,9 +492,35 @@ impl Rules {
         let source = if explicit {
             Dimensions::Explicit
         } else {
-            Dimensions::FromBoard
+            Dimensions::Declared
         };
-        Self::resolve(board, knobs, project, requested_pitch, source)
+        Ok(Self::resolve(board, knobs, project, requested_pitch, source, &[])?.0)
+    }
+
+    /// Rules for a local edit that must fit between existing tracks.
+    pub(super) fn for_routed(
+        board: &Board,
+        knobs: &Knobs,
+        project: &std::path::Path,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        Ok(Self::resolve(board, knobs, project, 0.25, Dimensions::FromBoard, &[])?.0)
+    }
+
+    /// Like `for_project`, but route the named net classes no wider than
+    /// Default. The returned targets are the class widths to `widen` to.
+    pub fn for_tapered(
+        board: &Board,
+        knobs: &Knobs,
+        project: &std::path::Path,
+        requested_pitch: f64,
+        taper: &[String],
+    ) -> Result<(Self, Targets), Box<dyn std::error::Error>> {
+        let (rules, targets) =
+            Self::resolve(board, knobs, project, requested_pitch, Dimensions::Declared, taper)?;
+        if targets.is_empty() {
+            return Err(format!("no net is in a class wider than Default among {taper:?}").into());
+        }
+        Ok((rules, targets))
     }
 
     fn pair_width(&self, a: u32, b: u32) -> Option<f64> {
@@ -563,7 +617,9 @@ impl Rules {
         project: &std::path::Path,
         requested_pitch: f64,
         source: Dimensions,
-    ) -> Result<Self, Box<dyn std::error::Error>> {
+        taper: &[String],
+    ) -> Result<(Self, Targets), Box<dyn std::error::Error>> {
+        let inferred = matches!(source, Dimensions::FromBoard | Dimensions::Declared);
         let k = &knobs.route;
         let pro = project.with_extension("kicad_pro");
         let json: serde_json::Value = if pro.try_exists()? {
@@ -583,10 +639,14 @@ impl Rules {
         let mut width = k.trace_width_mm;
         let mut diameter = k.via_diameter_mm;
         let mut drill = k.via_drill_mm;
-        if matches!(source, Dimensions::FromBoard) {
-            for s in &board.segments {
-                if s.width >= 0.1 {
-                    width = width.min(s.width);
+        if inferred {
+            // With a project, one narrow neck on the input must not shrink
+            // every Default track below the width its class declares.
+            if json.is_null() {
+                for s in &board.segments {
+                    if s.width >= 0.1 {
+                        width = width.min(s.width);
+                    }
                 }
             }
             for v in &board.vias {
@@ -664,10 +724,13 @@ impl Rules {
                 gap: rule("clearance", normal.gap),
             }
         };
-        let (resolved, pair_widths) = match source {
-            Dimensions::FromBoard => NetClasses::resolve(board, &json["net_settings"], normal, class),
+        let (resolved, pair_widths, targets) = match source {
+            Dimensions::FromBoard | Dimensions::Declared => {
+                NetClasses::resolve(board, &json["net_settings"], normal, class, taper)
+            }
             _ => None,
-        }.unzip();
+        }
+        .map_or_else(Default::default, |r| (Some(r.classes), r.pair_widths, r.targets));
         // Without per-net classes every net shares one profile. A project
         // whose assignments this router cannot read routes every net with
         // the largest class dimensions.
@@ -774,7 +837,7 @@ impl Rules {
         let aligned_cells = ((board.outline.width() / aligned).ceil() + 1.)
             * ((board.outline.height() / aligned).ceil() + 1.)
             * board.copper_layers.len() as f64;
-        let pitch = if matches!(source, Dimensions::FromBoard)
+        let pitch = if inferred
             && !dense
             && aligned >= 0.025
             && aligned <= pitch_limit
@@ -787,7 +850,7 @@ impl Rules {
         // On large multi-class boards, gently coarsen pitch within legal
         // spacing bounds so at least 2-3 views fit inside the 16M cell budget
         // instead of collapsing Default signals into the widest power class.
-        let pitch = if matches!(source, Dimensions::FromBoard)
+        let pitch = if inferred
             && !dense
             && let Some(c) = classes.as_ref()
         {
@@ -825,7 +888,7 @@ impl Rules {
         };
         let close = 0.5 * (diameter - drill) + 1e-7 < clearance;
         // Keep the conservative floor on unresolved class assignments.
-        let pad_floor = if matches!(source, Dimensions::FromBoard)
+        let pad_floor = if inferred
             && (classes.is_some() || clearance <= k.clearance_mm.max(floor))
         {
             floor
@@ -882,7 +945,7 @@ impl Rules {
         };
         let mut lead_phase = [None; 2];
         let mut pitch = pitch.min(pitch_limit);
-        if matches!(source, Dimensions::FromBoard)
+        if inferred
             && !dense
             && let Some((aligned, phase)) = escape::align_leads(
                 board,
@@ -896,11 +959,11 @@ impl Rules {
             pitch = aligned;
             lead_phase = phase;
         }
-        Ok(Self {
+        Ok((Self {
             pad_floor,
             lead_phase,
             classes,
-            pair_widths: pair_widths.unwrap_or_default().into(),
+            pair_widths: pair_widths.into(),
             pair_gap: None,
             order: if dense || fine_leads {
                 SearchOrder::EscapeDenseArray
@@ -929,7 +992,7 @@ impl Rules {
             },
             via_steps: (20. / pitch).round() as u32,
             expansions: 400_000,
-        })
+        }, targets))
     }
     pub(super) fn for_repair(
         board: &Board,
@@ -937,7 +1000,7 @@ impl Rules {
         project: &std::path::Path,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         // Don't shrink a requested repair to match narrower existing traces.
-        Self::resolve(board, knobs, project, 0.05, Dimensions::Repair)
+        Ok(Self::resolve(board, knobs, project, 0.05, Dimensions::Repair, &[])?.0)
     }
 
     /// Enable geometric pair refinement without lowering any spacing rule.

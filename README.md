@@ -266,6 +266,14 @@ When inferring dimensions, the negotiated engine accepts class track widths narr
 
 For interleaved differential pads against a board edge, negotiated routing tries staggered vias to leave the intervening pad a way out. Ordinary maze search remains the fallback. `ocean --pair-gap 0.15` opts into a separate geometry refinement pass. It tries rerouting one leg alongside the other at the requested edge gap in millimeters, subject to project clearance. It also tries reversing the order of a straight run and a diagonal between fixed endpoints. It accepts a change only when the longer leg, length mismatch, via count, via imbalance and parallel overlap do not regress. This is a geometric preference, not impedance control. `--json inspect` includes per-pair measurements. `inspect --reference-net GND` also samples adjacent saved fills when JSON output is enabled. Refill the zones first.
 
+### Supply widths
+
+```sh
+pcbmaxxin ocean board.kicad_pcb -o routed.kicad_pcb --taper-class POWER --drc
+```
+
+`--taper-class` reads a KiCad net class that you name. It routes a wide class at the Default width, then widens its tracks up to the class width wherever clearances allow. Without it, a wide class must fit at full width everywhere, including between fine-pitch pins. The result reports `track_squares` before and after, the share of length at full width and the narrowest track. Read the narrowest track: a neck, a via or a pad can still limit the current. This is not a current or temperature rating, and via counts do not change. `widen --net +5V=0.6` runs the same pass on a board that is already routed.
+
 `repair-planes` can add tracks and through vias to join copper islands or restore missing thermal spokes after a KiCad refill. When KiCad identifies a zone, the thermal repair targets that zone's filled copper, even if another zone on the same net overlaps it.
 
 To add vias solely for isolated copper, use `repair-planes routed.kicad_pcb -o repaired.kicad_pcb --stitch-net GND`. Repeat `--stitch-net` for other exact net names. The default allows none. This list applies only to the extra floating-fill pass, not to ordinary open or thermal repairs. Once opens close, the extra pass tries through vias between floating fill and pad-connected fill on another layer of the same net. It does not move tracks or change zone settings. A batch must remove at least one reported island per added via on that net and introduce no new findings. `added_vias` and `added_segments` report all additions. A stitching via can narrow a supply pour on another layer without splitting it. Inspect the antipads and return paths. This is a partial repair, not a verification command. Refill and compare with `diff --drc`. Ordinary `ocean`, automatic feedback and `--quality` do not run this extra pass.
