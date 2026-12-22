@@ -2249,7 +2249,7 @@ fn commit_gpu_path(
 
 fn diff_pair_base(name: &str) -> Option<String> {
     let u = name.to_uppercase();
-    for suffix in ["_DP", "_DM", "_TXP", "_TXN", "_RXP", "_RXN", "_P", "_N", "D+", "D-"] {
+    for suffix in ["_DP", "_DM", "_DN", "_TXP", "_TXN", "_RXP", "_RXN", "_P", "_N", "D+", "D-"] {
         if let Some(base) = u.strip_suffix(suffix)
             && !base.is_empty()
         {

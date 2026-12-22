@@ -227,7 +227,7 @@ Keep these runs separate. Tiny Tapeout and ColdFire use additional KiCad feedbac
 
 ### Reading pair measurements
 
-- The matcher looks for a common name prefix and complementary `_P`/`_N`, `_DP`/`_DM`, `TXP`/`TXN`, `RXP`/`RXN`, `D+`/`D-`, `d+`/`d-` or `USB+`/`USB-` suffixes. These are candidates, not verified electrical assignments. Nets with pours are excluded.
+- The matcher looks for a common name prefix and complementary `_P`/`_N`, `_DP`/`_DM`, `_DP`/`_DN`, `TXP`/`TXN`, `RXP`/`RXN`, `D+`/`D-`, `d+`/`d-` or `USB+`/`USB-` suffixes. These are candidates, not verified electrical assignments. Nets with pours are excluded.
 - Mismatch is the absolute difference in total planar track length, including branches. Parallel percentage counts same-layer parallel overlap with an edge gap up to 0.30 mm, weighted by length across both sides. A split or overlapping neighbor is counted only once per segment. Pairs missing a routed leg or named in KiCad opens are excluded from these aggregates. No tuning meanders are inserted. The shorter leg can grow, but not beyond the previous longer leg.
 - `--reference-net GND` refills another scratch project and samples the pair centerlines against immediately adjacent filled GND polygons on a 0.10 mm grid. This diagnostic covers all candidate copper, including partial routes. The longest unbacked run is per straight segment. A null result means no applicable samples, no matching fill, or a grid above the memory limit. A pour can be isolated. These numbers do not establish return continuity, delay, impedance or signal integrity. Extra quality checks run outside the routing timer.
 

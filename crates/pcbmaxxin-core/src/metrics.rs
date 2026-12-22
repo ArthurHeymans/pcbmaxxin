@@ -22,6 +22,7 @@ pub fn differential_pairs(board: &Board) -> Vec<(u32, u32)> {
         for (pos, neg) in [
             ("_P", "_N"),
             ("_DP", "_DM"),
+            ("_DP", "_DN"),
             ("TXP", "TXN"),
             ("RXP", "RXN"),
             ("D+", "D-"),
@@ -1350,6 +1351,23 @@ pub fn bypass_loops(board: &Board) -> Vec<BypassLoop> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usb_pairs_match_dm_and_dn_suffixes() {
+        let mut board =
+            Board::load(std::path::Path::new("tests/fixtures/bl616-u8.kicad_pcb")).unwrap();
+        board.pours.clear();
+        board.net_name_by_id = [
+            (1, "USB_DP"),
+            (2, "USB_DN"),
+            (3, "OTG_DP"),
+            (4, "OTG_DM"),
+            (5, "AUX_DP"),
+        ]
+        .map(|(id, name)| (id, name.to_owned()))
+        .into();
+        assert_eq!(differential_pairs(&board), [(1, 2), (3, 4)]);
+    }
 
     #[test]
     fn parallel_length_matches_coverage_oracle_on_overlaps_and_splits() {
