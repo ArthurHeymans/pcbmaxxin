@@ -187,6 +187,9 @@ impl Trials<'_> {
             checked.report.unconnected_count,
             board.vias.len()
         );
+        if let Some(count) = checked.report.by_type.get("isolated_copper") {
+            eprintln!("[quality] rejected {attempt:?}: {count} isolated copper findings: {:?}", checked.island_counts());
+        }
         Ok(clean.then_some(Layout {
             board,
             summary,
@@ -447,13 +450,6 @@ pub fn route(
         recovered.ok_or("no quality candidate passed KiCad verification")?
     };
     eprintln!("[quality] selected {:?}", selected.attempt);
-    // The first complete route has no routed reference. Report new islands
-    // against the input, without treating unrouted polygons as a baseline.
-    for (kind, items) in selected.checked.new_findings(&trials.unrouted) {
-        if kind == "isolated_copper" {
-            eprintln!("[quality] new isolated copper: {}", items.join(", "));
-        }
-    }
     selected.summary.total_ms = trials.start.elapsed().as_secs_f64() * 1000.;
     let comparison = Comparison {
         selected: selected.attempt,

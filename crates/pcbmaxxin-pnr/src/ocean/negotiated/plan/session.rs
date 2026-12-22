@@ -287,7 +287,7 @@ impl PreviewSession {
         time()?;
         let checked = crate::drc::refill_copy(&scratch)?;
         time()?;
-        checked.validate_against(&before)?;
+        checked.validate_plan(&before, (&self.source).into())?;
         reject_new_findings(&checked, &before)?;
         let refilled = Board::load(&scratch)?;
         for task in plan.iter().flat_map(|plan| &plan.tasks) {
@@ -322,7 +322,7 @@ impl PreviewSession {
         let copper = fs::read(candidate.export.path())?;
         fs::write(&scratch, &copper)?;
         let checked = crate::drc::refill_copy(&scratch)?;
-        checked.validate_against(&before)?;
+        checked.validate_plan(&before, (&self.source).into())?;
         let refilled = Board::load(&scratch)?;
         let copper = match &candidate.origin {
             Origin::Planned { .. } => copper,

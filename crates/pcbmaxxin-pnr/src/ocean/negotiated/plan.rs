@@ -858,7 +858,9 @@ fn local(
 pub fn run(input: &Path, spec: &Path, scratch: &Path, rounds: usize) -> Result<(Board, Value)> {
     let start = Instant::now();
     let plan = Plan::parse(&fs::read(spec)?)?;
-    let mut prepared = prepare(input, Board::load(input)?, &plan, rounds)?;
+    let source = Board::load(input)?;
+    let baseline = crate::drc::PlanInput::from(&source);
+    let mut prepared = prepare(input, source, &plan, rounds)?;
     let mut stages = Stages::default();
     let original = prepared
         .board
@@ -900,7 +902,7 @@ pub fn run(input: &Path, spec: &Path, scratch: &Path, rounds: usize) -> Result<(
             checked = crate::drc::refill_copy(scratch)?;
             stages.repair += repair.elapsed().as_secs_f64();
         }
-        let valid = checked.validate_against(before.as_ref().unwrap());
+        let valid = checked.validate_plan(before.as_ref().unwrap(), baseline);
         Ok((seeded, route_seconds, checked, valid))
     };
     let mut attempt = |prepared: &mut Prepared<'_>| -> Result<_> {
