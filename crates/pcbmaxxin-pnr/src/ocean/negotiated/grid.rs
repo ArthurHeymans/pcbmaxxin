@@ -191,8 +191,9 @@ pub(super) fn polygon_boxes(board: &Board, pitch: f64) -> std::collections::BTre
         if primitives.len() != 2 {
             return None;
         }
-        let poly = lists(primitives, "gr_poly").next()?;
-        let half = lists(poly, "width")
+        let rect = lists(primitives, "gr_rect").next();
+        let shape = rect.or_else(|| lists(primitives, "gr_poly").next())?;
+        let half = lists(shape, "width")
             .next()?
             .get(1)
             .and_then(text)?
@@ -208,9 +209,17 @@ pub(super) fn polygon_boxes(board: &Board, pitch: f64) -> std::collections::BTre
             x1: hx,
             y1: hy,
         };
-        let pts = lists(poly, "pts").next()?;
-        let mut count = 0;
-        for xy in lists(pts, "xy") {
+        let corners: Vec<_> = if rect.is_some() {
+            lists(shape, "start").chain(lists(shape, "end")).collect()
+        } else {
+            let pts = lists(shape, "pts").next()?;
+            let corners: Vec<_> = lists(pts, "xy").collect();
+            if corners.len() < 3 || corners.len() + 1 != pts.len() {
+                return None;
+            }
+            corners
+        };
+        for xy in &corners {
             let x = text(xy.get(1)?)?.parse::<f64>().ok()?;
             let y = text(xy.get(2)?)?.parse::<f64>().ok()?;
             if !x.is_finite() || !y.is_finite() {
@@ -220,9 +229,12 @@ pub(super) fn polygon_boxes(board: &Board, pitch: f64) -> std::collections::BTre
             r.x1 = r.x1.max(x + half);
             r.y0 = r.y0.min(y - half);
             r.y1 = r.y1.max(y + half);
-            count += 1;
         }
-        (count >= 3 && count + 1 == pts.len()).then_some(r)
+        (corners.len() >= 2).then_some(r)
+    }
+    // Rectangles extend one side of a land of any size, as on QFN corner pins.
+    fn has_rect(pad: &[Node]) -> bool {
+        lists(pad, "primitives").any(|p| lists(p, "gr_rect").next().is_some())
     }
     let mut boxes = std::collections::BTreeMap::new();
     let Some(Node::List { items, .. }) = board.doc.cst().nodes.first() else {
@@ -237,7 +249,7 @@ pub(super) fn polygon_boxes(board: &Board, pitch: f64) -> std::collections::BTre
         let has_custom = fp
             .pads
             .iter()
-            .any(|p| p.size_x.max(p.size_y) < pitch && p.polygon_half_size != [0., 0.]);
+            .any(|p| !p.thru_hole && p.polygon_half_size != [0., 0.]);
         let has_offset = fp
             .pads
             .iter()
@@ -260,7 +272,7 @@ pub(super) fn polygon_boxes(board: &Board, pitch: f64) -> std::collections::BTre
                 continue;
             }
             if !p.thru_hole
-                && p.size_x.max(p.size_y) < pitch
+                && (p.size_x.max(p.size_y) < pitch || has_rect(raw))
                 && raw.get(3).and_then(text) == Some("custom")
                 && let Some(rect) = bounds(raw, p.size_x * 0.5, p.size_y * 0.5)
             {
@@ -1531,6 +1543,17 @@ mod tests {
     use super::*;
     use pcbmaxxin_core::{Knobs, TrackSegment};
     use std::path::Path;
+
+    #[test]
+    fn a_rectangular_toe_blocks_only_its_own_side() {
+        // A box symmetric about the pin would cover the channel of pad 9.
+        let file = Path::new("../pcbmaxxin-core/tests/fixtures/rect-land.kicad_pcb");
+        let board = Board::load(file).unwrap();
+        let boxes = polygon_boxes(&board, 0.07);
+        assert_eq!(boxes.len(), 1);
+        let r = boxes[&(0, 1)];
+        assert_eq!([r.x0, r.y0, r.x1, r.y1], [-0.3, -0.5, 0.3, 0.15]);
+    }
 
     #[test]
     fn merged_views_widen_few_nets() {
