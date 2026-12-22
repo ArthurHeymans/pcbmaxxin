@@ -165,8 +165,9 @@ impl Repair {
         input: &Path,
         rounds: usize,
         deadline: Instant,
+        plan: Option<&super::Plan>,
     ) -> Result<Candidate> {
-        self.prepare(board, input, rounds, deadline)?
+        self.prepare(board, input, rounds, deadline, plan)?
             .window(self)?
             .solve(self.strategy)
     }
@@ -177,7 +178,16 @@ impl Repair {
         input: &Path,
         rounds: usize,
         deadline: Instant,
+        plan: Option<&super::Plan>,
     ) -> Result<Site<'a>> {
+        if let Some(plan) = plan {
+            let preserved = plan.remaining.preserved();
+            for name in std::iter::once(&self.net).chain(&self.movable_nets) {
+                if preserved.contains(name) {
+                    return Err(format!("net {name} is preserved by route_except").into());
+                }
+            }
+        }
         let [x0, y0, x1, y1] = self.region_mm;
         if x0 >= x1 || y0 >= y1 {
             return Err("region_mm needs [left, top, right, bottom] with positive area".into());
@@ -185,7 +195,7 @@ impl Repair {
         let region = Rect { x0, y0, x1, y1 };
         let target = resolve(board, &self.net)?;
         // The explicit circuit treats each drill as a through connection.
-        if board.doc.ast().vias.iter().any(|v| !matches!(v.via_type.as_deref(),None|Some("through")) || !matches!(v.layers.as_slice(),[a,b] if (a=="F.Cu"&&b=="B.Cu") || (a=="B.Cu"&&b=="F.Cu"))) {
+        if !crate::ocean::planes::through_vias(board) {
             return Err("repair requires through vias".into());
         }
         if Instant::now() >= deadline {

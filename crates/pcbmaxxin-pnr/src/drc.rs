@@ -234,6 +234,19 @@ impl Checked {
             && self.new_findings(before).next().is_none()
     }
 
+    pub(crate) fn reject_new_findings(&self, before: &Self) -> Result<(), PnrError> {
+        let findings: Vec<_> = self.new_findings(before)
+            .take(8)
+            .map(|(kind, items)| format!("{kind}: {}", items.join(", ")))
+            .collect();
+        if findings.is_empty() {
+            return Ok(());
+        }
+        Err(PnrError::Drc(format!(
+            "routing introduced new KiCad findings: {}", findings.join("; ")
+        )))
+    }
+
     pub(crate) fn new_findings(&self, before: &Self) -> impl Iterator<Item = &(String, Vec<String>)> {
         self.violations.iter().filter_map(|(item, n)| {
             (*n > before.violations.get(item).copied().unwrap_or(0)).then_some(item)

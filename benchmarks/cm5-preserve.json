@@ -1,0 +1,28 @@
+{
+  "remaining": {
+    "route_except": [
+      "M2_3V3", "/PCIe-M2/M2_LX", "/PCIe-M2/FB", "/CM5/PCIE_PI.PWR_EN",
+      "+5V", "+3V3_PI", "+1V8", "+BATT", "HDMI_+5V", "Net-(J1-VCC)",
+      "VBUS_USB2.0", "/CM5/VBUS_EN", "Net-(U701-ILIM)",
+      "/CM5/ETH_PI.TRD0_P", "/CM5/ETH_PI.TRD0_N",
+      "/CM5/ETH_PI.TRD1_P", "/CM5/ETH_PI.TRD1_N",
+      "/CM5/ETH_PI.TRD2_P", "/CM5/ETH_PI.TRD2_N",
+      "/CM5/ETH_PI.TRD3_P", "/CM5/ETH_PI.TRD3_N",
+      "/USB_C.D_P", "/USB_C.D_N", "/CM5/USB2P.D_P", "/CM5/USB2P.D_N",
+      "/CM5/PCIE_PI.CLK_P", "/CM5/PCIE_PI.CLK_N",
+      "/CM5/PCIE_PI.RX_P", "/CM5/PCIE_PI.RX_N",
+      "/CM5/PCIE_PI.TX_P", "/CM5/PCIE_PI.TX_N",
+      "/CM5/DPHY0_P.C_P", "/CM5/DPHY0_P.C_N",
+      "/CM5/DPHY0_P.D0_P", "/CM5/DPHY0_P.D0_N",
+      "/CM5/DPHY0_P.D1_P", "/CM5/DPHY0_P.D1_N",
+      "/CM5/DPHY0_P.D2_P", "/CM5/DPHY0_P.D2_N",
+      "/CM5/DPHY0_P.D3_P", "/CM5/DPHY0_P.D3_N",
+      "/CM5/HDMI_PI.CK_P", "/CM5/HDMI_PI.CK_N",
+      "/CM5/HDMI_PI.D0_P", "/CM5/HDMI_PI.D0_N",
+      "/CM5/HDMI_PI.D1_P", "/CM5/HDMI_PI.D1_N",
+      "/CM5/HDMI_PI.D2_P", "/CM5/HDMI_PI.D2_N"
+    ]
+  },
+  "tasks": [],
+  "stitch_nets": ["GND"]
+}

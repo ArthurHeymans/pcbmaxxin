@@ -14,9 +14,13 @@ def check_repair(binary, solved):
     # into the gap with a detour, leaving its boundary-crossing lead fixed.
     source = solved.with_name('gap.kicad_pcb')
     text = solved.read_text()
-    track, = [line for line in text.splitlines() if line.startswith('\t(segment ') and '131.17505' in line]
-    require('118.63505' in track, 'ECC83 signal placement changed')
-    text = text.replace(track, track.replace('118.63505', '127.0')+'\n'+track.replace('131.17505', '123.0'))
+    # The routing pitch can shift the endpoints. Split only the vertical
+    # target span that crosses the entire gap inside this repair window.
+    spans = re.finditer(r'^\t\(segment \(start (145\.\d+) ([\d.]+)\) \(end \1 ([\d.]+)\) '
+                        r'\(width 0\.3\) \(layer "B.Cu"\) \(net "P4\\\\P1"\)\)$', text, re.M)
+    span, = [m for m in spans if float(m[2]) > 127 and float(m[3]) < 123]
+    track = span[0]
+    text = text.replace(track, track.replace(span[3], '127.0')+'\n'+track.replace(span[2], '123.0'))
     old, = re.findall(r'\(segment\s+\(start 149.86 111.125\)\s+\(end 149.86 124.841\).*?\n\t\)', text, re.S)
     neighbor = 'Net-(P4-PM)'
     points = [(149.86, 111.125), (149.86, 123.85), (145.32, 123.85), (145.32, 124.841), (149.86, 124.841)]

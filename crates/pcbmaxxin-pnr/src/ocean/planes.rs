@@ -75,9 +75,14 @@ pub fn repair_planes_with_stitches(
     }
     let old_segments = board.segments.len();
     let old_vias = board.vias.len();
-    let state = repair_checked(board, rules_path, knobs)?;
+    let mut state = repair_checked(board, rules_path, knobs)?;
     if !stitch_nets.is_empty() {
-        state.stitch_selected(board, rules_path, knobs, stitch_nets)?;
+        // Unlike a routing plan, standalone repair hasn't stamped arc chords.
+        if !board.doc.ast().arcs.is_empty() {
+            eprintln!("[repair] skipped floating fill: standalone repair requires straight tracks");
+        } else {
+            state.stitch_selected(board, rules_path, knobs, stitch_nets)?;
+        }
     }
     Ok(RepairAdded {
         segments: board.segments.len() - old_segments,
@@ -85,14 +90,28 @@ pub fn repair_planes_with_stitches(
     })
 }
 
+pub(super) fn through_vias(board: &Board) -> bool {
+    board.doc.ast().vias.iter().all(|v| {
+        matches!(v.via_type.as_deref(), None | Some("through"))
+            && matches!(v.layers.as_slice(), [a, b] if (a == "F.Cu" && b == "B.Cu")
+                || (a == "B.Cu" && b == "F.Cu"))
+    })
+}
+
 impl CheckedPlanes {
-    fn stitch_selected(
-        mut self,
+    /// Callers must reserve retained arcs as chord obstacles.
+    /// Keep the last accepted refill alongside its exact board, including on no-op.
+    pub(super) fn stitch_selected(
+        &mut self,
         board: &mut Board,
         rules_path: &Path,
         knobs: &Knobs,
         stitch_nets: &[String],
     ) -> Result<(), Box<dyn std::error::Error>> {
+        if !through_vias(board) {
+            eprintln!("[repair] skipped floating fill: requires through vias");
+            return Ok(());
+        }
         let mut islands = self.checked.island_counts();
         islands.retain(|net, _| stitch_nets.iter().any(|name| name == net));
         if islands.is_empty() {
@@ -103,14 +122,6 @@ impl CheckedPlanes {
             return Ok(());
         }
         let input = board.doc.ast();
-        if !input.arcs.is_empty() || !input.vias.iter().all(|v| {
-            matches!(v.via_type.as_deref(), None | Some("through"))
-                && matches!(v.layers.as_slice(), [a, b] if (a == "F.Cu" && b == "B.Cu")
-                    || (a == "B.Cu" && b == "F.Cu"))
-        }) {
-            eprintln!("[repair] skipped floating fill: requires straight tracks and through vias");
-            return Ok(());
-        }
         let zones = input.zones.iter().filter(|z| !z.has_keepout).count();
         let filled: std::collections::BTreeSet<_> = self.fills.iter()
             .filter_map(|(_, p)| p.zone_id.as_deref()).collect();
@@ -160,7 +171,7 @@ impl CheckedPlanes {
             {
                 eprintln!("[repair] {name}: {removed} fewer islands with {count} through vias");
                 *board = candidate;
-                self = after;
+                *self = after;
             } else {
                 eprintln!("[repair] {name}: rejected batch of {count} stitches");
                 if count > 1 {

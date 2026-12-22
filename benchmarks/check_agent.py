@@ -52,6 +52,26 @@ def main():
         require(len(replies) == len(commands), 'lost request')
         return replies
 
+    # Changing the retained set changes the first task's obstacles. Repairs
+    # must not reach those nets, including via an explicitly movable neighbor.
+    fixed = 'Net-(P1-PM)'
+    held = {'remaining': {'route_except': [fixed]}, 'tasks': [task]}
+    other = {**held, 'remaining': {'route_except': ['Net-(U1B-K)']}}
+    repair = {'op': 'repair', 'net': fixed, 'region_mm': [0, 0, 200, 200],
+              'preserve_outside': True, 'budget_ms': 1000}
+    dest = root/'held.kicad_pcb'
+    explore = {'op': 'explore', 'net': fixed, 'max_movable_nets': 1, 'budget_ms': 1000, 'candidates': 1}
+    replies = stream([other, other, held, repair, {**repair, 'net': net, 'movable_nets': [fixed]},
+                      explore, {**explore, 'net': net, 'allowed_nets': [fixed]},
+                      {**held, 'stitch_nets': ['GND']}, {'op': 'commit', 'revision': 3}], dest)
+    require([r.get('reused_groups') for r in replies[:3]] == [0, 1, 0], 'stale retained obstacles')
+    require(all('preserved by route_except' in r.get('error', '') for r in replies[3:7]),
+            'repair could touch preserved copper')
+    require('requires a KiCad refill' in replies[7].get('error', '') and replies[8]['verified']
+            and replies[8]['preserved_nets'] == [fixed],
+            'unexpected preview stitching or lost revision')
+    require(fixed not in cli('diff', src, dest)['changed_nets'], 'stream commit touched a retained net')
+
     second = {'route': {'kind': 'power', 'net': 'GND'}, 'width_mm': 0.4}
     commands = [{'op': 'score'}, apply(task), {'op': 'diff'},
                 apply({**task, 'via_cost': 0}), {'op': 'diff'},
