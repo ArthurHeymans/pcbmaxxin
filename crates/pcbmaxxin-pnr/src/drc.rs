@@ -192,6 +192,21 @@ impl Checked {
         Ok(())
     }
 
+    /// The first open or blocking finding that `before` did not have.
+    /// Unlike `validate_against`, this tolerates opens already there.
+    pub(crate) fn new_blocking(&self, before: &Self) -> Option<String> {
+        let open = self.open_items.iter().find(|(net, pairs)| {
+            before.open_items.get(*net).is_none_or(|prior| pairs.len() > prior.len())
+        });
+        if let Some((net, _)) = open {
+            return Some(format!("new open on {net}"));
+        }
+        self.blocking.iter().find_map(|(item, n)| {
+            (*n > before.blocking.get(item).copied().unwrap_or(0))
+                .then(|| format!("new {}: {}", item.0, item.1.join(", ")))
+        })
+    }
+
     // Only completed nets can supply a reference for island multiplicity.
     // An open with no identifiable net cannot establish that any net was complete.
     pub(crate) fn validate_plan(&self, before: &Self, input: PlanInput) -> Result<(), PnrError> {

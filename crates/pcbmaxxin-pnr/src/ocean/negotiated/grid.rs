@@ -167,7 +167,7 @@ fn tie_ends(board: &Board, layer: &str, rect: Rect) -> Option<[TieEnd; 2]> {
 
 // A custom land with a tiny anchor is not symmetric about its pin.
 // Keep the anchor as the terminal but center the keepout on the polygon.
-fn polygon_boxes(board: &Board, pitch: f64) -> std::collections::BTreeMap<(usize, usize), Rect> {
+pub(super) fn polygon_boxes(board: &Board, pitch: f64) -> std::collections::BTreeMap<(usize, usize), Rect> {
     use kiutils_sexpr::{Atom, Node};
     fn text(n: &Node) -> Option<&str> {
         match n {

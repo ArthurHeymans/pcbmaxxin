@@ -269,6 +269,34 @@ impl Obstacles {
                     body.layers & other.layers == 0 || body.gap(*other) + 1e-7 >= gap
                 })
     }
+
+    /// Largest half width along this centerline that keeps every foreign
+    /// object at its required gap. Looks no farther than the wire's own
+    /// width plus `reach`; infinite when nothing foreign is that close.
+    pub(super) fn room(
+        &self,
+        circuit: &Circuit<'_>,
+        wire: &TrackSegment,
+        reach: f64,
+        gap: impl Fn(u32) -> f64,
+    ) -> f64 {
+        let wide = circuit.segment(wire);
+        let center = Body { radius: 0., ..wide };
+        self.0
+            .locate_in_envelope_intersecting(wide.bounds(reach))
+            .filter(|Entry(_, other)| {
+                other.net != wide.net && other.layers & wide.layers != 0
+            })
+            .map(|&Entry(_, other)| {
+                let required = match other.feature {
+                    Feature::Track => gap(other.net),
+                    Feature::Via { ring } => gap(other.net).max(circuit.hole_clearance - ring),
+                    Feature::Pad(pad) => gap(other.net).max(pad.clearance.unwrap_or_default()),
+                };
+                other.gap(center) - required
+            })
+            .fold(f64::INFINITY, f64::min)
+    }
 }
 
 /// Routing goals are fixed before rescue, in raw pad coordinates. The same
@@ -716,6 +744,37 @@ impl<'a> Circuit<'a> {
         for v in vias {
             self.fixed.push(self.via(v));
         }
+    }
+    /// Reserve the bounding box of a custom pad's polygon, in pad coordinates.
+    pub(super) fn lock_pad_extent(
+        &mut self,
+        fp: &pcbmaxxin_core::Footprint,
+        pad: &pcbmaxxin_core::Pad,
+        rect: pcbmaxxin_core::Rect,
+        clearance: f64,
+    ) {
+        let (x, y) = fp.pad_world_pos(pad);
+        let (sin, cos) = pad.rot_deg.to_radians().sin_cos();
+        let (u, v) = rect.center();
+        let a = (x + cos * u + sin * v, y - sin * u + cos * v);
+        let side = match pad.copper_side.unwrap_or(fp.side) {
+            Side::Front => "F.Cu",
+            Side::Back => "B.Cu",
+        };
+        self.fixed.push(Body {
+            net: pad.net_id,
+            layers: if pad.thru_hole { self.all() } else { self.mask(side) },
+            a,
+            b: a,
+            radius: 0.,
+            feature: Feature::Pad(PadCore {
+                clearance: Some(clearance),
+                hx: rect.width() / 2.,
+                hy: rect.height() / 2.,
+                sin,
+                cos,
+            }),
+        });
     }
     /// Reuse fixed pads, retained tracks and via lands across local trials.
     /// Original route edges are tested separately since two can be replaced.

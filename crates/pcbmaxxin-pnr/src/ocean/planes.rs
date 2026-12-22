@@ -37,7 +37,7 @@ fn clear_keepouts(board: &Board, s: &TrackSegment) -> bool {
     })
 }
 
-struct Scratch(PathBuf);
+pub(super) struct Scratch(PathBuf);
 impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
@@ -214,7 +214,7 @@ pub(super) fn split_or_lost(
     })
 }
 
-fn staged(
+pub(super) fn staged(
     board: &Board,
     rules_path: &Path,
 ) -> Result<(Scratch, PathBuf), Box<dyn std::error::Error>> {
