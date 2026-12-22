@@ -6,6 +6,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{collections::HashSet, fs, path::Path, time::Instant};
 
+mod couple;
+pub use couple::{Coupled, PairRoute, Resolved, couple, route_pairs};
 mod explain;
 pub use explain::explain;
 pub(super) mod guide;
@@ -139,7 +141,7 @@ impl Route {
     }
 }
 
-fn resolve(board: &Board, name: &str) -> Result<u32> {
+pub(super) fn resolve(board: &Board, name: &str) -> Result<u32> {
     let mut ids = board.nets.iter().filter(|n| n.name == name && n.id != 0);
     let id = ids
         .next()
@@ -157,7 +159,7 @@ impl Task {
         // signal or a group whose names happen to have matching suffixes.
         let width = match (&self.route, self.width_mm) {
             (Route::Pair { nets: [a, b], .. }, None) => {
-                base.pair_width(resolve(board, a)?, resolve(board, b)?)
+                base.pair_class(resolve(board, a)?, resolve(board, b)?).and_then(|c| c.width)
             }
             _ => self.width_mm,
         };
@@ -425,6 +427,27 @@ struct Pass<'a> {
     plan: &'a Plan,
     placement: tune::Placement,
     stages: &'a mut Stages,
+    mode: Mode,
+}
+
+/// What routing one group achieved.
+struct Routed {
+    /// Coarse guide seeds in the accepted attempt.
+    seeded: usize,
+    connected: usize,
+    /// Only `Mode::Remainder` can leave any.
+    missing: usize,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    /// Every branch of every group must route.
+    Complete,
+    /// One pair on a board whose other nets are still to come.
+    LayPair,
+    /// The nets around laid pairs. Missing branches are left out, and KiCad
+    /// must judge the opens.
+    Remainder,
 }
 
 fn group(
@@ -433,7 +456,7 @@ fn group(
     task: Option<&Task>,
     ids: &HashSet<u32>,
     pass: &mut Pass<'_>,
-) -> Result<usize> {
+) -> Result<Routed> {
     let (rounds, plan, placement) = (pass.rounds, pass.plan, pass.placement);
     let build = Instant::now();
     let mut solver =
@@ -552,6 +575,7 @@ fn group(
         )?;
     }
     if plan.remaining != Remaining::Keep
+        && pass.mode != Mode::LayPair
         && task.is_some_and(|t| t.timing.is_none())
         && let Some(Route::Pair {
             gap_mm,
@@ -568,14 +592,20 @@ fn group(
     let mut tracks = Vec::new();
     let mut vias = Vec::new();
     for n in &nets {
-        if n.conflicts(&solver.grid).next().is_some() || n.route.paths.len() != n.tasks.len() {
+        let missing = n.tasks.len() - n.route.paths.len();
+        if n.conflicts(&solver.grid).next().is_some() || (missing != 0 && pass.mode != Mode::Remainder) {
             return Err(Blocked::new(n, &nets, solver, task).into());
+        }
+        if missing != 0 {
+            eprintln!("[plan] {}: {missing} branches left to pours and repair", board.net_name_by_id[&n.id]);
         }
         let mut edges = super::Edges::new(&n.route.paths);
         for path in &n.route.paths {
             path.emit(n.id, &solver.grid, &mut tracks, &mut vias, &mut edges);
         }
     }
+    let connected = nets.iter().map(|n| n.route.paths.len()).sum();
+    let missing = nets.iter().map(|n| n.tasks.len()).sum::<usize>() - connected;
     if let Some(task) = task {
         ribbon::fit(board, &solver.grid, rules, &mut tracks, &vias, task);
     }
@@ -615,6 +645,9 @@ fn group(
             }
         }
         let mut circuit = super::Circuit::for_preview(board, &solver.grid.layers, &goals, rules);
+        if let (Route::Pair { gap_mm, .. }, [a, b]) = (&t.route, &nets[..]) {
+            circuit.couple([a.id, b.id], *gap_mm);
+        }
         circuit.lock(&board.segments, &board.vias);
         let state = circuit.measure(&tracks, &vias);
         let conflicts = state.conflicting_nets();
@@ -639,7 +672,7 @@ fn group(
         t.geometry(board)?;
     }
     pass.stages.local_check += check.elapsed().as_secs_f64();
-    Ok(seeded)
+    Ok(Routed { seeded, connected, missing })
 }
 
 struct Prepared<'a> {
@@ -652,20 +685,31 @@ struct Prepared<'a> {
 
 fn prepare<'a>(
     input: &Path,
-    mut board: Board,
+    board: Board,
     plan: &'a Plan,
     rounds: usize,
 ) -> Result<Prepared<'a>> {
-    if !(1..=1000).contains(&rounds) || (plan.tasks.is_empty() && plan.remaining == Remaining::Keep)
-    {
-        return Err("need 1..1000 rounds and at least one routing target".into());
-    }
     let mut knobs = Knobs::default();
     knobs.infer_from_board(&board, input);
     let base = match plan.remaining {
         Remaining::Route => Rules::for_project(&board, &knobs, input, 0.25, false)?,
         Remaining::Keep | Remaining::RouteExcept(_) => Rules::for_routed(&board, &knobs, input)?,
     };
+    prepare_with(input, board, plan, rounds, knobs, base)
+}
+
+fn prepare_with<'a>(
+    input: &Path,
+    mut board: Board,
+    plan: &'a Plan,
+    rounds: usize,
+    knobs: Knobs,
+    base: Rules,
+) -> Result<Prepared<'a>> {
+    if !(1..=1000).contains(&rounds) || (plan.tasks.is_empty() && plan.remaining == Remaining::Keep)
+    {
+        return Err("need 1..1000 rounds and at least one routing target".into());
+    }
     let mut selected = HashSet::new();
     let mut groups = Vec::new();
     for t in &plan.tasks {
@@ -849,7 +893,7 @@ impl Prepared<'_> {
                 continue;
             }
             let (s, v) = (board.segments.len(), board.vias.len());
-            let count = group(board, rules, Some(task), ids, pass)?;
+            let count = group(board, rules, Some(task), ids, pass)?.seeded;
             seeded += count;
             if let Some(ref mut c) = cache {
                 c.push(std::sync::Arc::new(session::Delta {
@@ -860,7 +904,7 @@ impl Prepared<'_> {
             }
         }
         if pass.plan.remaining != Remaining::Keep {
-            seeded += group(board, &self.base, None, &self.selected, pass)?;
+            seeded += group(board, &self.base, None, &self.selected, pass)?.seeded;
         }
         if (board.segments.len(), board.vias.len()) == initial {
             return Err("no copper routed".into());
@@ -895,6 +939,7 @@ fn local(
             plan,
             placement: tune::Placement::First,
             stages: &mut stages,
+            mode: Mode::Complete,
         },
         cache,
     )?;
@@ -933,6 +978,7 @@ pub fn run(input: &Path, spec: &Path, scratch: &Path, rounds: usize) -> Result<(
                 plan: &plan,
                 placement,
                 stages: &mut stages,
+                mode: Mode::Complete,
             },
             None,
         )?;

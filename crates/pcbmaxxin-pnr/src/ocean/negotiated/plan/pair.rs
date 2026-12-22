@@ -438,13 +438,13 @@ pub(super) fn negotiate(
 }
 
 pub(super) fn route(solver: &mut Solver<'_>, nets: &mut [Net], gap: f64) -> Result<()> {
-    if !(solver.rules.clearance..=2.).contains(&gap) {
-        return Err(format!(
-            "pair gap must be between {} and 2 mm",
-            solver.rules.clearance
-        )
-        .into());
+    let floor = solver.rules.coupled_floor(nets[0].id, nets[1].id);
+    if !(floor..=2.).contains(&gap) {
+        return Err(format!("pair gap must be between {floor} and 2 mm").into());
     }
+    // The grid reserves ordinary clearance around each leg. Search there and
+    // let the continuous fit close the last step to a tighter declared gap.
+    let gap = gap.max(solver.rules.net_gap(nets[0].id));
     if solver.grid.view_of(nets[0].id) != solver.grid.view_of(nets[1].id) {
         return Err("pair nets have different net class dimensions".into());
     }

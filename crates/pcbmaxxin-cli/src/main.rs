@@ -154,6 +154,18 @@ enum Cmd {
         #[arg(long = "net", value_name = "NET=MM", required = true, value_parser = net_width)]
         nets: Vec<(String, f64)>,
     },
+    /// Reroute the pairs of a net class jointly at the class's pair width and gap
+    Couple {
+        board: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Net class whose differential pairs to reroute. Repeat for more classes.
+        #[arg(long = "class", required = true)]
+        classes: Vec<String>,
+        /// Maximum negotiation rounds per attempt.
+        #[arg(long, default_value_t = 160)]
+        rounds: usize,
+    },
     /// Route octilinear copper with the negotiated or classic Ocean engine
     Ocean {
         board: PathBuf,
@@ -204,6 +216,10 @@ enum Cmd {
         /// class width where clearances allow. Repeat for more classes.
         #[arg(long, value_name = "CLASS", conflicts_with_all = ["quality", "checkpoint", "resume", "gpu_wave", "knobs"])]
         taper_class: Vec<String>,
+        /// Route this net class's differential pairs first, jointly at the
+        /// class's pair width and gap. Repeat for more classes.
+        #[arg(long, value_name = "CLASS", conflicts_with_all = ["quality", "checkpoint", "resume", "gpu_wave", "knobs", "pair_gap", "auto_feedback", "plane_feedback"])]
+        pair_class: Vec<String>,
         /// Saved KiCad refill for locating zone-to-zone opens in the report.
         #[arg(long, requires = "plane_feedback")]
         plane_snapshot: Option<PathBuf>,
@@ -406,6 +422,23 @@ fn net_width(arg: &str) -> Result<(String, f64), String> {
     let (net, width) = arg.rsplit_once('=').ok_or("expected NET=MM")?;
     let width = width.parse().map_err(|_| format!("bad width {width:?}"))?;
     Ok((net.to_owned(), width))
+}
+
+fn print_coupled(json: bool, report: &[pcbmaxxin_pnr::ocean::negotiated::plan::Coupled]) {
+    if json {
+        println!("{}", serde_json::json!({ "coupled": report }));
+        return;
+    }
+    for c in report {
+        let was = c.before.map_or(String::new(), |b| {
+            format!(" (was {:.0}%, skew {:.2} mm)", b.coupled_percent, b.skew_mm)
+        });
+        println!(
+            "{} / {}: {:.0}% at {} mm gap, {:.0}% at {} mm width, skew {:.2} mm, vias {:?}{was}",
+            c.nets[0], c.nets[1], c.after.coupled_percent, c.gap_mm,
+            c.after.at_width_percent, c.width_mm, c.after.skew_mm, c.after.vias
+        );
+    }
 }
 
 fn print_widened(json: bool, report: &[pcbmaxxin_pnr::ocean::negotiated::Widened]) {
@@ -888,6 +921,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 println!("Added {added} plane bridge segments and {added_vias} vias. KiCad: {} violations, {} unconnected", report.violation_count, report.unconnected_count);
             }
         }
+        Cmd::Couple { board: path, output, classes, rounds } => {
+            use pcbmaxxin_pnr::ocean::negotiated::plan::couple;
+            let (board, report) = couple(&Board::load(&path)?, &path, &classes, rounds)?;
+            stage_rules(&path, &output)?;
+            board.save(&output)?;
+            print_coupled(cli.json, &report);
+        }
         Cmd::Widen { board: path, output, nets } => {
             use pcbmaxxin_pnr::ocean::negotiated::{Targets, widen};
             let count = nets.len();
@@ -919,6 +959,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             resume,
             pair_gap,
             taper_class,
+            pair_class,
             plane_snapshot,
             escape_shift_mm,
             drc,
@@ -975,8 +1016,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 );
             }
             let mut negotiated = match solver {
-                Solver::Auto if auto_feedback || pair_gap.is_some() || !taper_class.is_empty() => true,
-                Solver::Classic if !taper_class.is_empty() => return Err("--taper-class requires negotiated routing".into()),
+                Solver::Auto if auto_feedback || pair_gap.is_some() || !taper_class.is_empty() || !pair_class.is_empty() => true,
+                Solver::Classic if !taper_class.is_empty() || !pair_class.is_empty() => {
+                    return Err("--taper-class and --pair-class require negotiated routing".into());
+                }
                 Solver::Classic if pair_gap.is_some() => return Err("--pair-gap requires negotiated routing".into()),
                 Solver::Classic if auto_feedback => return Err("--auto-feedback requires negotiated routing".into()),
                 Solver::Auto => !gpu_wave,
@@ -984,7 +1027,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 Solver::Negotiated if gpu_wave => return Err("--gpu-wave requires the classic engine".into()),
                 Solver::Negotiated => true,
             };
-            use pcbmaxxin_pnr::ocean::negotiated::{PlaneFeedback, Rules, Targets, route_project, widen};
+            use pcbmaxxin_pnr::ocean::negotiated::{PlaneFeedback, Rules, Targets, plan::{Resolved, route_pairs}, route_project, widen};
             // The classic engine ignores net classes, so a project the
             // negotiated engine cannot read is an error, not a fallback.
             let resolved = negotiated
@@ -995,8 +1038,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     Rules::for_tapered(&board,&knobs,&board_path,pitch,&taper_class)
                 })
                 .transpose()?;
+            let started = std::time::Instant::now();
+            let mut coupled = Vec::new();
             let mut targets = Targets::new();
-            let summary: OceanSummary = if let Some((mut rules, wide)) = resolved {
+            let mut summary: OceanSummary = if let Some((mut rules, wide)) = resolved {
                 targets = wide;
                 let mut feedback = PlaneFeedback::default();
                 for report in &plane_feedback {
@@ -1027,6 +1072,18 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     let summary = run.summary().clone();
                     cached = Some(run);
                     summary
+                } else if !pair_class.is_empty() {
+                    let ordinary = || {
+                        let mut board = board.clone();
+                        let summary = route_project(&mut board, &rules, rounds, &feedback, &board_path)?
+                            .ok_or("unsupported layer stack or grid too large")?;
+                        Ok((board, summary))
+                    };
+                    let resolved = Resolved { knobs: knobs.clone(), rules: rules.clone(), targets: targets.clone() };
+                    let run = route_pairs(&board, &board_path, resolved, &pair_class, rounds, ordinary)?;
+                    board = run.board;
+                    coupled = run.pairs;
+                    run.summary
                 } else if auto_feedback {
                     pcbmaxxin_pnr::ocean::negotiated::route_automatic(
                         &mut board, &rules, rounds, &board_path, &knobs,
@@ -1034,7 +1091,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 } else {
                     match route_project(&mut board, &rules, rounds, &feedback, &board_path)? {
                         Some(summary) => summary,
-                        None if solver == Solver::Auto && taper_class.is_empty() && escape_shift_mm.is_none() && plane_feedback.is_empty() && pair_gap.is_none() => {
+                        None if solver == Solver::Auto && taper_class.is_empty() && pair_class.is_empty() && escape_shift_mm.is_none() && plane_feedback.is_empty() && pair_gap.is_none() => {
                             eprintln!("[ocean] no negotiated solution available, using classic");
                             negotiated = false;
                             run_ocean_routing(&mut board, &knobs, universes, pitch, shove_iters, gpu_wave)
@@ -1052,6 +1109,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 (board, widened) = widen(&board, &board_path, &targets)?;
             }
             let (metrics, _) = evaluate_board(&board, &knobs);
+            if !coupled.is_empty() || !widened.is_empty() {
+                summary.total_segments = board.segments.len();
+                summary.signal_vias = metrics.signal_via_count;
+                summary.power_vias = metrics.power_via_count;
+                summary.total_ms = started.elapsed().as_secs_f64() * 1000.;
+            }
             let report = if quality || cached.is_some() {
                 let export = staged_file(&output)?;
                 board.save(export.path())?;
@@ -1078,6 +1141,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             if cli.json {
                 let mut data = serde_json::json!({"summary": summary, "metrics": metrics, "drc": report});
                 if let Some(run) = cached { data["checkpoint"] = serde_json::to_value(run.mode)?; }
+                if !coupled.is_empty() { data["coupled"] = serde_json::to_value(&coupled)?; }
                 if !widened.is_empty() { data["widened"] = serde_json::to_value(&widened)?; }
                 if let Some(q) = comparison { data["quality"] = serde_json::to_value(q)?; }
                 println!("{data}");
@@ -1100,6 +1164,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 summary.gpu_shove_ms,
                 summary.total_ms,
             );
+            if !coupled.is_empty() { print_coupled(false, &coupled); }
             if !widened.is_empty() { print_widened(false, &widened); }
             if let Some(r) = report {
                 println!(
