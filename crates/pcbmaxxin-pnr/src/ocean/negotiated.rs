@@ -10,6 +10,8 @@ mod local;
 pub mod plan;
 pub mod quality;
 mod search;
+mod widen;
+pub use widen::{Targets, Widened, widen};
 use super::{Board, Circuit, Knobs, OceanSummary, Pin2Pin, TrackSegment, Via};
 pub use escape::shift_passives;
 use grid::{CopperRef, Grid, Resource, Step};

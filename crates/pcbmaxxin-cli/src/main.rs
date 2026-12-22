@@ -145,6 +145,15 @@ enum Cmd {
         #[arg(long = "stitch-net")]
         stitch_nets: Vec<String>,
     },
+    /// Widen routed tracks up to a target width wherever clearances allow
+    Widen {
+        board: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Exact net name and target width in mm. Repeat for more nets.
+        #[arg(long = "net", value_name = "NET=MM", required = true, value_parser = net_width)]
+        nets: Vec<(String, f64)>,
+    },
     /// Route octilinear copper with the negotiated or classic Ocean engine
     Ocean {
         board: PathBuf,
@@ -386,6 +395,26 @@ fn missing_rules(input: &std::path::Path, output: &std::path::Path) -> std::io::
         }
     }
     Ok(missing)
+}
+
+// Net names can contain '=', widths cannot.
+fn net_width(arg: &str) -> Result<(String, f64), String> {
+    let (net, width) = arg.rsplit_once('=').ok_or("expected NET=MM")?;
+    let width = width.parse().map_err(|_| format!("bad width {width:?}"))?;
+    Ok((net.to_owned(), width))
+}
+
+fn print_widened(json: bool, report: &[pcbmaxxin_pnr::ocean::negotiated::Widened]) {
+    if json {
+        println!("{}", serde_json::json!({ "widened": report }));
+        return;
+    }
+    for w in report {
+        println!(
+            "{}: {:.0} -> {:.0} track squares, {:.0}% of length at {} mm, narrowest {:.3} mm",
+            w.net, w.track_squares[0], w.track_squares[1], w.at_target_percent, w.target_mm, w.narrowest_mm
+        );
+    }
 }
 
 fn stage_rules(input: &std::path::Path, output: &std::path::Path) -> std::io::Result<()> {
@@ -854,6 +883,18 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 println!("Added {added} plane bridge segments and {added_vias} vias. KiCad: {} violations, {} unconnected", report.violation_count, report.unconnected_count);
             }
+        }
+        Cmd::Widen { board: path, output, nets } => {
+            use pcbmaxxin_pnr::ocean::negotiated::{Targets, widen};
+            let count = nets.len();
+            let targets: Targets = nets.into_iter().collect();
+            if targets.len() != count {
+                return Err("name each net once".into());
+            }
+            let (board, report) = widen(&Board::load(&path)?, &path, &targets)?;
+            stage_rules(&path, &output)?;
+            board.save(&output)?;
+            print_widened(cli.json, &report);
         }
         Cmd::Ocean {
             board: board_path,
