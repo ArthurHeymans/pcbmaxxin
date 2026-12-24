@@ -400,7 +400,6 @@ pub fn route(
         Some(Ok((result, mode, checked, mut summary))) => {
             *board = result;
             summary.all_octilinear = crate::octilinear::all_octilinear(&board.segments, 0.05);
-            summary.gpu_shove_ms = 0.;
             summary.stage2_ms = 0.;
             (mode, checked, summary)
         }

@@ -3747,7 +3747,6 @@ fn emit_with_leads(
             };
             goals.push(Pin2Pin {
                 net_id: net.id,
-                net_name: String::new(),
                 src_xy: job.start.center,
                 src_layers: job.start.terminal_mask,
                 dst_xy,
@@ -3756,7 +3755,7 @@ fn emit_with_leads(
             });
         }
     }
-    let circuit = Circuit::new(board, &grid.layers, &goals, &Default::default(), &[], &[]);
+    let circuit = Circuit::new(board, &grid.layers, &goals);
     let routed = goals.len() - circuit.measure(&tracks, &vias).failed;
     let total_segments = tracks.len();
     let signal_vias = vias.len() - power_vias;
@@ -3764,18 +3763,14 @@ fn emit_with_leads(
     board.append_routes(tracks, vias);
     let total_ms = start.elapsed().as_secs_f64() * 1000.;
     OceanSummary {
-        universes: 1,
-        best_universe: 0,
         coarse_pitch_mm: rules.pitch,
         routed_connections: routed,
         failed_connections: total - routed,
         signal_vias,
         power_vias,
         total_segments,
-        bumps_inserted: 0,
         all_octilinear: true,
         stage2_ms: total_ms,
-        gpu_shove_ms: 0.,
         total_ms,
     }
 }

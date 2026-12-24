@@ -204,7 +204,7 @@ def main():
     supply.with_suffix('.kicad_pro').write_text(json.dumps(project))
     def ocean(source, case, *options, reject=None):
         out = source.with_name(case+'.kicad_pcb')
-        proc = subprocess.run([args.binary, '--json', 'ocean', source, '-o', out, '--solver', 'negotiated', *options],
+        proc = subprocess.run([args.binary, '--json', 'ocean', source, '-o', out, *options],
                               capture_output=True, text=True, timeout=900, check=False)
         out.with_suffix('.log').write_text(proc.stderr)
         if reject:

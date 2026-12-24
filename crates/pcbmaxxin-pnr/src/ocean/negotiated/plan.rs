@@ -635,7 +635,6 @@ fn group(
                 };
                 goals.push(super::Pin2Pin {
                     net_id: job.net,
-                    net_name: String::new(),
                     src_xy: job.start.center,
                     dst_xy,
                     src_layers: job.start.terminal_mask,

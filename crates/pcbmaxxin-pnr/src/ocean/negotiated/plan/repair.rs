@@ -267,7 +267,6 @@ impl Site<'_> {
                 }
                 goals.push(Pin2Pin {
                     net_id: n.id,
-                    net_name: String::new(),
                     src_xy: task.start.center,
                     src_layers: task.start.terminal_mask,
                     dst_xy: other.center,

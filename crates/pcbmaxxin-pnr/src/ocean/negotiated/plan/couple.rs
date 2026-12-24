@@ -537,18 +537,14 @@ pub fn route_pairs(
 fn finish(c: Candidate, input: &Input, start: Instant) -> (Board, CheckedPlanes, OceanSummary, &'static [f64]) {
     let total_ms = start.elapsed().as_secs_f64() * 1000.;
     let summary = OceanSummary {
-        universes: 1,
-        best_universe: 0,
         coarse_pitch_mm: input.rules.pitch,
         routed_connections: c.connected,
         failed_connections: c.missing,
         signal_vias: 0,
         power_vias: 0,
         total_segments: 0,
-        bumps_inserted: 0,
         all_octilinear: true,
         stage2_ms: total_ms,
-        gpu_shove_ms: 0.,
         total_ms,
     };
     (c.board, c.state, summary, &REACH_MM[..1])
