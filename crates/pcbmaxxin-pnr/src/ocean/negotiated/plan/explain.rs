@@ -56,7 +56,6 @@ pub(super) fn probe(input: &Path, mut board: Board, net: &str, layers: &[String]
             };
             Some(Pin2Pin {
                 net_id: id,
-                net_name: String::new(),
                 src_xy: job.start.center,
                 src_layers: job.start.terminal_mask,
                 dst_xy: other.center,
@@ -65,7 +64,7 @@ pub(super) fn probe(input: &Path, mut board: Board, net: &str, layers: &[String]
             })
         })
         .collect();
-    let circuit = Circuit::new(&board, &grid.layers, &goals, &Default::default(), &[], &[]);
+    let circuit = Circuit::new(&board, &grid.layers, &goals);
     let existing = through_only.then(|| circuit.explicit_connections(&tracks, &vias));
     Ok(diagnose(
         &mut solver,

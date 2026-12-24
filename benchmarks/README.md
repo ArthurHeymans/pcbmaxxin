@@ -1,9 +1,9 @@
 # Ocean routing checks
 
-Use the KiCad 10.0.8 CLI and a release build. Set up CUDA and NVRTC for the GPU build. Keep the same backend across runs. Local board files are not redistributed. `inputs.sha256` pins the exact inputs, including project files. Use `--boards` to point at a directory with those names. The BL616CL project may also live in a sibling `bl616cl` checkout.
+Use the KiCad 10.0.8 CLI and a release build. Local board files are not redistributed. `inputs.sha256` pins the exact inputs, including project files. Use `--boards` to point at a directory with those names. The BL616CL project may also live in a sibling `bl616cl` checkout.
 
 ```sh
-cargo build --release --features pcbmaxxin-cli/gpu
+cargo build --release
 python3 benchmarks/check.py --repair-planes bl616cl-devboard icepico usb_gbe ulx3s stm32h7
 
 # Separate experiment, never a substitute for the fixed-placement check
@@ -12,24 +12,14 @@ python3 benchmarks/check.py --repair-planes --escape-shift-mm 0.30 usb_gbe
 
 The script prints the run directory and saves each original, output, log and refilled KiCad JSON report there. Pass a new `--output` directory to keep the reports. The exit status is nonzero for any open connection or any new error, dangling track, dangling via or isolated copper island. `new_errors.isolated_copper` counts additional KiCad findings even at warning severity. Compare by type, item description and location with multiplicity rather than by total count or UUID. Multiple islands can share a zone corner. A new island on GND cannot cancel out a removed island on a supply. A moved island within the same zone can go undetected. The input BL616CL project reuses some pad UUIDs across connectors. Inspect other warnings in the reports too.
 
-For timing comparisons, alternate release binaries with `--binary` and use a fresh `--output` directory for each run. Each engine's `seconds` is wall time up to board export, before the independent KiCad check. `cpu_seconds` sums process CPU time across threads and child processes on Unix, so it can exceed wall time. It does not measure GPU time. The `repaired.seconds` field is cumulative, including routing, both KiCad checks and plane repair. Compare `sha256` for byte-identical output. KiCad can return different mask findings on repeated refills of the same board, so inspect the reports separately.
+For timing comparisons, alternate release binaries with `--binary` and use a fresh `--output` directory for each run. Each engine's `seconds` is wall time up to board export, before the independent KiCad check. `cpu_seconds` sums process CPU time across threads and child processes on Unix, so it can exceed wall time. The `repaired.seconds` field is cumulative, including routing, both KiCad checks and plane repair. Compare `sha256` for byte-identical output. KiCad can return different mask findings on repeated refills of the same board, so inspect the reports separately.
 
-The default `--solver auto` uses negotiated routing on all five primary boards. BL616CL has two dedicated power layers. The solver uses their pours for power connections, not as signal routing space. Check `ocean.log` for the actual grid, trace and drill dimensions. Pass `--solver classic` for a control with the same coarse arguments: 0.25 mm pitch, 16 universes and 360 shove iterations for BL616CL, 8 and 300 elsewhere. `--engines original` measures only the inputs. `--engines freeroute` invokes the external Specctra comparison with 12 passes. A rejected DSN or an empty imported session is a failed comparison, not a routing score.
-
-To compare classic CPU routing, CUDA shove and CUDA wavefront routing, build the CPU and GPU binaries separately. Use the same input and a fresh output directory for each run:
-
-```sh
-python3 benchmarks/check.py --binary "$CPU" --solver classic icepico
-python3 benchmarks/check.py --binary "$GPU" --solver classic icepico
-python3 benchmarks/check.py --binary "$GPU" --gpu-wave icepico
-```
-
-`--gpu-wave` selects classic routing. It runs at most three wavefront universes, even if the CPU control uses more. The harness requires a successful batch in each reported universe and rejects failed batches or binaries without wave timing logs. `wave_kernel_seconds` sums the batch timers, not grid preparation or CPU cleanup. `gpu_shove_seconds` is separate. Neither should be added to `verified_seconds`, which already includes both. Compare KiCad opens and new errors, not explicit goal counts: the engines decompose the board differently.
+BL616CL has two dedicated power layers. The solver uses their pours for power connections, not as signal routing space. Check `ocean.log` for the actual grid, trace and drill dimensions. `--engines original` measures only the inputs. `--engines freeroute` invokes the external Specctra comparison with 12 passes. A rejected DSN or an empty imported session is a failed comparison, not a routing score.
 
 For smoke testing the additional standalone boards, use the following command. The 8-round run is not comparable to the 160-round primary check. `--upgrade-copy` asks KiCad to normalize the isolated copy before measuring either side. KiCad 5 `module` records are not modern `footprint` records and cannot be routed directly. These files lack project rules, so the results use KiCad standalone defaults.
 
 ```sh
-python3 benchmarks/check.py --upgrade-copy --rounds 8 --solver negotiated hackrf_one glasgow_revC2 a64_olinuxino
+python3 benchmarks/check.py --upgrade-copy --rounds 8 hackrf_one glasgow_revC2 a64_olinuxino
 ```
 
 `ulx3s.kicad_pro` reproduces the previous standalone 5 mil evaluation profile. It is not the upstream project file. The original boards are not equally clean: the reference STM32H7 already has two opens, and USB GbE and ULX3S have pre-existing electrical errors. The test still requires zero opens on the output.
@@ -56,9 +46,9 @@ while read -r hash url; do
   curl -fsSL "$url" -o "$EXTERNAL/$name" || exit 1
   (cd "$EXTERNAL" && printf '%s  %s\n' "$hash" "$name" | sha256sum -c -) || exit 1
 done < benchmarks/olimex.sha256
-python3 benchmarks/check.py --boards "$EXTERNAL" --solver negotiated --timeout 15 --quality \
+python3 benchmarks/check.py --boards "$EXTERNAL" --timeout 15 --quality \
   RVPC_Rev_B ESP32-EVB_Rev_L
-python3 benchmarks/check.py --boards "$EXTERNAL" --solver negotiated --timeout 15 --quality \
+python3 benchmarks/check.py --boards "$EXTERNAL" --timeout 15 --quality \
   --upgrade-copy Neo6502_Rev_B ESP32-S3-DevKit-LiPo_Rev_B
 ```
 
@@ -75,7 +65,7 @@ while read -r hash url; do
   curl -fsSL "$url" -o "$ORIN/$name" || exit 1
   (cd "$ORIN" && printf '%s  %s\n' "$hash" "$name" | sha256sum -c -) || exit 1
 done < benchmarks/antmicro.sha256
-python3 -B benchmarks/check.py --boards "$ORIN" --solver negotiated --quality \
+python3 -B benchmarks/check.py --boards "$ORIN" --quality \
   --rounds 1 --timeout 600 jetson-orin-baseboard
 ```
 
@@ -87,7 +77,7 @@ To check rule interpretation without running the full search, use the same stage
 ORIN="$ORIN" cargo test -p pcbmaxxin-pnr orin_ -- --ignored
 ```
 
-Negotiated `ocean` reads the project's `.kicad_dru` for a final spacing pass. It handles positive `clearance` minima in mm between two named classes and the board's uncoupled track-to-track class rules, including `layer inner` and `layer outer`. Names and simple leading or trailing `*` patterns select class members. Pair exclusions use the inspector's name matching plus trailing `+` and `-`, not KiCad's electrical model. Unsupported netclass patterns or legacy class member lists disable this pass. It tries both search directions on affected branches, preserves shared drills, and skips recognized pair members when `--pair-gap` was requested. It keeps existing routes when a replacement would drop a branch. It does not interpret arbitrary expressions, area selectors, rule precedence, optimum widths or impedance constraints. Inspect `[clearance]` in `ocean.log` and the independent KiCad report. The pass is not used by the classic router, `plan`, `preview` or a board that `--pair-class` routed pairs first. There, KiCad's check of the custom rules decides whether the ordinary route, which does use the pass, runs instead.
+Negotiated `ocean` reads the project's `.kicad_dru` for a final spacing pass. It handles positive `clearance` minima in mm between two named classes and the board's uncoupled track-to-track class rules, including `layer inner` and `layer outer`. Names and simple leading or trailing `*` patterns select class members. Pair exclusions use the inspector's name matching plus trailing `+` and `-`, not KiCad's electrical model. Unsupported netclass patterns or legacy class member lists disable this pass. It tries both search directions on affected branches, preserves shared drills, and skips recognized pair members when `--pair-gap` was requested. It keeps existing routes when a replacement would drop a branch. It does not interpret arbitrary expressions, area selectors, rule precedence, optimum widths or impedance constraints. Inspect `[clearance]` in `ocean.log` and the independent KiCad report. The pass is not used by `plan`, `preview` or a board that `--pair-class` routed pairs first. There, KiCad's check of the custom rules decides whether the ordinary route, which does use the pass, runs instead.
 
 At `166ad456` the custom pass left 200 opens. The default KiCad report listed eight new clearance errors. KiCad can choose different representatives when tracks have multiple errors. Compare two `check.py --output` directories with a fresh refill and `--all-track-errors` on both exports:
 
@@ -159,19 +149,19 @@ The PIC programmer test uses an illustrative three-net timing group. The fixed m
 
 ```sh
 export DEMOS=/path/to/kicad/demos
-python3 benchmarks/check.py --demo-root "$DEMOS" --solver negotiated --rounds 160 \
+python3 benchmarks/check.py --demo-root "$DEMOS" --rounds 160 \
   --repair-planes --pair-gap 0.15 --reference-net GND --output /tmp/paired \
   ecc83-pp complex_hierarchy pic_programmer StickHub multichannel_mixer \
   CM5_MINIMA_3 RoyalBlue54L-Feather kit-dev-coldfire-xilinx_5213 One-Air-Max tinytapeout-demo
 
 # Same ten boards at a higher effort level. Report separately.
-python3 benchmarks/check.py --demo-root "$DEMOS" --solver negotiated --rounds 400 \
+python3 benchmarks/check.py --demo-root "$DEMOS" --rounds 400 \
   --auto-feedback --pair-gap 0.15 --reference-net GND --output /tmp/feedback400 \
   ecc83-pp complex_hierarchy pic_programmer StickHub multichannel_mixer \
   CM5_MINIMA_3 RoyalBlue54L-Feather kit-dev-coldfire-xilinx_5213 One-Air-Max tinytapeout-demo
 
 # Same solver and checks, without pair refinement
-python3 benchmarks/check.py --demo-root "$DEMOS" --solver negotiated --rounds 160 \
+python3 benchmarks/check.py --demo-root "$DEMOS" --rounds 160 \
   --repair-planes --quality --reference-net GND --output /tmp/plain \
   StickHub CM5_MINIMA_3 RoyalBlue54L-Feather One-Air-Max
 python3 benchmarks/compare_pairs.py /tmp/plain /tmp/paired \
@@ -183,9 +173,9 @@ A failing board still produces a report. A successful pair comparison only means
 Three additional projects are separate from that ten-board set. `interf_u` exercises KiCad display names for copper layers in thermal reports. The project name `sonde xilinx` includes a space. `video` is a larger stress test. Record a timeout as a failure, not a partial score.
 
 ```sh
-python3 benchmarks/check.py --demo-root "$DEMOS" --solver negotiated --pair-gap 0.15 \
+python3 benchmarks/check.py --demo-root "$DEMOS" --pair-gap 0.15 \
   --repair-planes interf_u 'sonde xilinx'
-python3 benchmarks/check.py --demo-root "$DEMOS" --solver negotiated --pair-gap 0.15 \
+python3 benchmarks/check.py --demo-root "$DEMOS" --pair-gap 0.15 \
   --repair-planes --timeout 3600 video
 ```
 
@@ -200,7 +190,7 @@ The `classes` log entry lists the Default profile and the exceptions by net ID: 
 Run one board at a time on an idle host. Put Freerouting on `PATH` first so its timer does not include provisioning. Use a fresh output directory for each budget, record the Freerouting version and alternate the engine order on repeats. For example, with Freerouting 2.6.0:
 
 ```sh
-python3 benchmarks/check.py --demo-root "$DEMOS" --solver negotiated --engines ocean,freeroute \
+python3 benchmarks/check.py --demo-root "$DEMOS" --engines ocean,freeroute \
   --timeout 15 --quality --output /tmp/compare15 ecc83-pp complex_hierarchy pic_programmer StickHub
 ```
 
@@ -213,11 +203,11 @@ Keep `vme-wren` and `jetson-agx-thor-baseboard` separate from the ten-board suit
 ### Focused checks
 
 ```sh
-python3 benchmarks/check.py --demo-root "$DEMOS" --solver negotiated --pair-gap 0.15 \
+python3 benchmarks/check.py --demo-root "$DEMOS" --pair-gap 0.15 \
   --reference-net GND --repair-planes RoyalBlue54L-Feather One-Air-Max
-python3 benchmarks/check.py --demo-root "$DEMOS" --solver negotiated --pair-gap 0.15 \
+python3 benchmarks/check.py --demo-root "$DEMOS" --pair-gap 0.15 \
   --reference-net GND --rounds 160 --auto-feedback tinytapeout-demo
-python3 benchmarks/check.py --demo-root "$DEMOS" --solver negotiated --pair-gap 0.15 \
+python3 benchmarks/check.py --demo-root "$DEMOS" --pair-gap 0.15 \
   --reference-net GND --rounds 400 --auto-feedback kit-dev-coldfire-xilinx_5213
 ```
 

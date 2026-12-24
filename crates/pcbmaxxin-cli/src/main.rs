@@ -7,7 +7,7 @@ use pcbmaxxin_gpu::gpu_available;
 use pcbmaxxin_pnr::{
     DrcReport, OceanSummary, PlaceSummary, RelaxSummary, RouteSummary, export_specctra_dsn,
     import_specctra_ses, run_delaunay_routing, run_freerouting_cli, run_kicad_drc,
-    run_ocean_routing, run_placement, run_routing, run_template_fanout, run_trace_relaxation,
+    run_placement, run_routing, run_template_fanout, run_trace_relaxation,
     run_viahop_inprocess,
 };
 use serde::Serialize;
@@ -21,16 +21,6 @@ struct Cli {
 
     #[command(subcommand)]
     cmd: Cmd,
-}
-
-#[derive(Clone, Copy, clap::ValueEnum, PartialEq, Eq)]
-enum Solver {
-    /// Negotiated routing, or classic where the negotiated grid cannot be built.
-    Auto,
-    /// Negotiate trace and drill clearance across the entire board.
-    Negotiated,
-    /// Coarse parallel search with optional CUDA shove and local rescue.
-    Classic,
 }
 
 #[derive(Subcommand)]
@@ -166,29 +156,20 @@ enum Cmd {
         #[arg(long, default_value_t = 160)]
         rounds: usize,
     },
-    /// Route octilinear copper with the negotiated or classic Ocean engine
+    /// Route a whole board by negotiating trace and drill clearance
     Ocean {
         board: PathBuf,
         #[arg(short, long)]
         output: PathBuf,
         #[arg(long)]
         knobs: Option<PathBuf>,
-        #[arg(long, default_value_t = 16)]
-        universes: usize,
         #[arg(long, default_value_t = 0.40)]
         pitch: f64,
-        #[arg(long, default_value_t = 180)]
-        shove_iters: u32,
         /// Optional GPU multi-seed placement before routing (0 = keep current placement)
         #[arg(long, default_value_t = 0)]
         place_seeds: usize,
-        /// Use CUDA 8-direction batched octilinear wavefront for Stage 2 on RTX 3090
-        #[arg(long)]
-        gpu_wave: bool,
-        #[arg(long, value_enum, default_value_t = Solver::Auto)]
-        solver: Solver,
         /// Compare verified via-saving routes on unrouted boards, refilling any pours with KiCad.
-        #[arg(long, conflicts_with_all = ["plane_feedback", "plane_snapshot", "auto_feedback", "checkpoint", "resume", "gpu_wave", "escape_shift_mm", "pair_gap"])]
+        #[arg(long, conflicts_with_all = ["plane_feedback", "plane_snapshot", "auto_feedback", "checkpoint", "resume", "escape_shift_mm", "pair_gap"])]
         quality: bool,
         /// Reject extra vias on this net versus a clean baseline. Repeat for more nets.
         #[arg(long, requires = "quality")]
@@ -201,24 +182,24 @@ enum Cmd {
         #[arg(long)]
         plane_feedback: Vec<PathBuf>,
         /// Use KiCad refills to replan split supplies in memory, then repair thermals.
-        #[arg(long, conflicts_with_all = ["plane_feedback", "plane_snapshot", "gpu_wave", "escape_shift_mm"])]
+        #[arg(long, conflicts_with_all = ["plane_feedback", "plane_snapshot", "escape_shift_mm"])]
         auto_feedback: bool,
         /// Save freshly checked Ocean copper to a new .pmx file. Implies --auto-feedback.
-        #[arg(long, conflicts_with_all = ["plane_feedback", "plane_snapshot", "gpu_wave", "escape_shift_mm", "pair_gap"])]
+        #[arg(long, conflicts_with_all = ["plane_feedback", "plane_snapshot", "escape_shift_mm", "pair_gap"])]
         checkpoint: Option<PathBuf>,
         /// Recheck a local .pmx checkpoint, routing from scratch on a miss.
-        #[arg(long, conflicts_with_all = ["plane_feedback", "plane_snapshot", "gpu_wave", "escape_shift_mm", "pair_gap"])]
+        #[arg(long, conflicts_with_all = ["plane_feedback", "plane_snapshot", "escape_shift_mm", "pair_gap"])]
         resume: Option<PathBuf>,
         /// Try to bring complementary traces together at this edge gap in mm.
-        #[arg(long, conflicts_with = "gpu_wave")]
+        #[arg(long)]
         pair_gap: Option<f64>,
         /// Route this net class at the Default width, then widen it up to the
         /// class width where clearances allow. Repeat for more classes.
-        #[arg(long, value_name = "CLASS", conflicts_with_all = ["quality", "checkpoint", "resume", "gpu_wave", "knobs"])]
+        #[arg(long, value_name = "CLASS", conflicts_with_all = ["quality", "checkpoint", "resume", "knobs"])]
         taper_class: Vec<String>,
         /// Route this net class's differential pairs first, jointly at the
         /// class's pair width and gap. Repeat for more classes.
-        #[arg(long, value_name = "CLASS", conflicts_with_all = ["quality", "checkpoint", "resume", "gpu_wave", "knobs", "pair_gap", "auto_feedback", "plane_feedback"])]
+        #[arg(long, value_name = "CLASS", conflicts_with_all = ["quality", "checkpoint", "resume", "knobs", "pair_gap", "auto_feedback", "plane_feedback"])]
         pair_class: Vec<String>,
         /// Saved KiCad refill for locating zone-to-zone opens in the report.
         #[arg(long, requires = "plane_feedback")]
@@ -944,12 +925,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             board: board_path,
             output,
             knobs: knobs_path,
-            universes,
             pitch,
-            shove_iters,
             place_seeds,
-            gpu_wave,
-            solver,
             quality,
             protect_net,
             rounds,
@@ -973,8 +950,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let mut quality_report = None;
             let mut comparison = None;
             if quality {
-                if place_seeds != 0 || solver == Solver::Classic {
-                    return Err("--quality needs fixed placement and negotiated routing".into());
+                if place_seeds != 0 {
+                    return Err("--quality needs fixed placement".into());
                 }
                 if output.try_exists()? || output.extension().is_none_or(|s| s != "kicad_pcb") {
                     return Err("--quality needs a new .kicad_pcb output".into());
@@ -1015,94 +992,63 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     evaluate_board(&board, &knobs).0.hpwl_mm
                 );
             }
-            let mut negotiated = match solver {
-                Solver::Auto if auto_feedback || pair_gap.is_some() || !taper_class.is_empty() || !pair_class.is_empty() => true,
-                Solver::Classic if !taper_class.is_empty() || !pair_class.is_empty() => {
-                    return Err("--taper-class and --pair-class require negotiated routing".into());
-                }
-                Solver::Classic if pair_gap.is_some() => return Err("--pair-gap requires negotiated routing".into()),
-                Solver::Classic if auto_feedback => return Err("--auto-feedback requires negotiated routing".into()),
-                Solver::Auto => !gpu_wave,
-                Solver::Classic => false,
-                Solver::Negotiated if gpu_wave => return Err("--gpu-wave requires the classic engine".into()),
-                Solver::Negotiated => true,
-            };
             use pcbmaxxin_pnr::ocean::negotiated::{PlaneFeedback, Rules, Targets, plan::{Resolved, route_pairs}, route_project, widen};
-            // The classic engine ignores net classes, so a project the
-            // negotiated engine cannot read is an error, not a fallback.
-            let resolved = negotiated
-                .then(|| if taper_class.is_empty() {
-                    Rules::for_project(&board,&knobs,&board_path,pitch,knobs_path.is_some())
-                        .map(|rules| (rules, Targets::new()))
-                } else {
-                    Rules::for_tapered(&board,&knobs,&board_path,pitch,&taper_class)
-                })
-                .transpose()?;
+            let (mut rules, targets) = if taper_class.is_empty() {
+                (Rules::for_project(&board, &knobs, &board_path, pitch, knobs_path.is_some())?, Targets::new())
+            } else {
+                Rules::for_tapered(&board, &knobs, &board_path, pitch, &taper_class)?
+            };
+            const NO_ROUTE: &str =
+                "no legal route: unsupported layer stack, grid too large, or conflicts left after the final pass";
             let started = std::time::Instant::now();
             let mut coupled = Vec::new();
-            let mut targets = Targets::new();
-            let mut summary: OceanSummary = if let Some((mut rules, wide)) = resolved {
-                targets = wide;
-                let mut feedback = PlaneFeedback::default();
-                for report in &plane_feedback {
-                    feedback.add_report(&std::fs::read_to_string(report)?)?;
-                }
-                if let Some(gap) = pair_gap {rules.refine_pairs(gap)?;}
-                if let Some(snapshot) = plane_snapshot {
-                    feedback.locate_islands(&Board::load(&snapshot)?, &rules);
-                }
-                eprintln!("[ocean] negotiated {rules:?}");
-                if let Some(distance) = escape_shift_mm {
-                    pcbmaxxin_pnr::ocean::negotiated::shift_passives(&mut board, &rules, &knobs, distance)?;
-                }
-                if quality {
-                    let (summary, checked, compared) = pcbmaxxin_pnr::ocean::negotiated::quality::route(
-                        &mut board, &rules, &board_path, rounds, &protect_net,
-                    )?;
-                    quality_report = Some(checked);
-                    comparison = Some(compared);
-                    summary
-                } else if caching {
-                    use pcbmaxxin_pnr::ocean::negotiated::checkpoint::{Options, route};
-                    let options = Options {
-                        rounds, pitch, explicit_knobs: knobs_path.is_some(), resume: resume.as_deref(),
-                    };
-                    let run = route(&mut board, &rules, &board_path, &knobs, options)?;
-                    eprintln!("[checkpoint] {}", serde_json::to_string(&run.mode)?);
-                    let summary = run.summary().clone();
-                    cached = Some(run);
-                    summary
-                } else if !pair_class.is_empty() {
-                    let ordinary = || {
-                        let mut board = board.clone();
-                        let summary = route_project(&mut board, &rules, rounds, &feedback, &board_path)?
-                            .ok_or("unsupported layer stack or grid too large")?;
-                        Ok((board, summary))
-                    };
-                    let resolved = Resolved { knobs: knobs.clone(), rules: rules.clone(), targets: targets.clone() };
-                    let run = route_pairs(&board, &board_path, resolved, &pair_class, rounds, ordinary)?;
-                    board = run.board;
-                    coupled = run.pairs;
-                    run.summary
-                } else if auto_feedback {
-                    pcbmaxxin_pnr::ocean::negotiated::route_automatic(
-                        &mut board, &rules, rounds, &board_path, &knobs,
-                    )?
-                } else {
-                    match route_project(&mut board, &rules, rounds, &feedback, &board_path)? {
-                        Some(summary) => summary,
-                        None if solver == Solver::Auto && taper_class.is_empty() && pair_class.is_empty() && escape_shift_mm.is_none() && plane_feedback.is_empty() && pair_gap.is_none() => {
-                            eprintln!("[ocean] no negotiated solution available, using classic");
-                            negotiated = false;
-                            run_ocean_routing(&mut board, &knobs, universes, pitch, shove_iters, gpu_wave)
-                        }
-                        None => return Err("unsupported layer stack or grid too large".into()),
-                    }
-                }
+            let mut feedback = PlaneFeedback::default();
+            for report in &plane_feedback {
+                feedback.add_report(&std::fs::read_to_string(report)?)?;
+            }
+            if let Some(gap) = pair_gap {rules.refine_pairs(gap)?;}
+            if let Some(snapshot) = plane_snapshot {
+                feedback.locate_islands(&Board::load(&snapshot)?, &rules);
+            }
+            eprintln!("[ocean] {rules:?}");
+            if let Some(distance) = escape_shift_mm {
+                pcbmaxxin_pnr::ocean::negotiated::shift_passives(&mut board, &rules, &knobs, distance)?;
+            }
+            let mut summary: OceanSummary = if quality {
+                let (summary, checked, compared) = pcbmaxxin_pnr::ocean::negotiated::quality::route(
+                    &mut board, &rules, &board_path, rounds, &protect_net,
+                )?;
+                quality_report = Some(checked);
+                comparison = Some(compared);
+                summary
+            } else if caching {
+                use pcbmaxxin_pnr::ocean::negotiated::checkpoint::{Options, route};
+                let options = Options {
+                    rounds, pitch, explicit_knobs: knobs_path.is_some(), resume: resume.as_deref(),
+                };
+                let run = route(&mut board, &rules, &board_path, &knobs, options)?;
+                eprintln!("[checkpoint] {}", serde_json::to_string(&run.mode)?);
+                let summary = run.summary().clone();
+                cached = Some(run);
+                summary
+            } else if !pair_class.is_empty() {
+                let ordinary = || {
+                    let mut board = board.clone();
+                    let summary = route_project(&mut board, &rules, rounds, &feedback, &board_path)?
+                        .ok_or(NO_ROUTE)?;
+                    Ok((board, summary))
+                };
+                let resolved = Resolved { knobs: knobs.clone(), rules: rules.clone(), targets: targets.clone() };
+                let run = route_pairs(&board, &board_path, resolved, &pair_class, rounds, ordinary)?;
+                board = run.board;
+                coupled = run.pairs;
+                run.summary
+            } else if auto_feedback {
+                pcbmaxxin_pnr::ocean::negotiated::route_automatic(
+                    &mut board, &rules, rounds, &board_path, &knobs,
+                )?
             } else {
-                if !plane_feedback.is_empty() {return Err("--plane-feedback requires negotiated routing".into());}
-                if escape_shift_mm.is_some() {return Err("--escape-shift-mm requires negotiated routing".into());}
-                run_ocean_routing(&mut board, &knobs, universes, pitch, shove_iters, gpu_wave)
+                route_project(&mut board, &rules, rounds, &feedback, &board_path)?.ok_or(NO_ROUTE)?
             };
             let mut widened = Vec::new();
             if !targets.is_empty() {
@@ -1148,20 +1094,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 return Ok(());
             }
             println!(
-                "Ocean {} ({} universes, best #{}, pitch {:.3} mm): {}/{} explicit copper goals connected | {} sig vias (+ {} pwr vias) | {} segs ({} bumps) | octilinear {:.1}% | s2 {:.0} ms, GPU shove {:.1} ms, total {:.0} ms",
-                if negotiated { "negotiated" } else { "classic" },
-                summary.universes,
-                summary.best_universe,
+                "Ocean (pitch {:.3} mm): {}/{} explicit copper goals connected | {} sig vias (+ {} pwr vias) | {} segs | octilinear {:.1}% | s2 {:.0} ms, total {:.0} ms",
                 summary.coarse_pitch_mm,
                 summary.routed_connections,
                 summary.routed_connections + summary.failed_connections,
                 summary.signal_vias,
                 summary.power_vias,
                 summary.total_segments,
-                summary.bumps_inserted,
                 metrics.octilinear_length_pct,
                 summary.stage2_ms,
-                summary.gpu_shove_ms,
                 summary.total_ms,
             );
             if !coupled.is_empty() { print_coupled(false, &coupled); }

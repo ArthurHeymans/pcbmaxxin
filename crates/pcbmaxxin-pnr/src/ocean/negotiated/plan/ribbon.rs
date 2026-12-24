@@ -231,7 +231,7 @@ pub(super) fn fit(
         return;
     };
     let ids = [first.net_id, second.net_id];
-    let mut circuit = Circuit::new(board, &grid.layers, &[], &Default::default(), &[], &[]);
+    let mut circuit = Circuit::new(board, &grid.layers, &[]);
     circuit.lock(&board.segments, &board.vias);
     circuit.lock(&[], vias);
     let index = circuit.obstacle_index();

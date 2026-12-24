@@ -29,7 +29,7 @@ def measure(args, name, folder):
     if project.is_file():
         row['project'] = digest(project)
     t0 = time.monotonic()
-    error = run_router([args.binary, '--json', 'ocean', source, '--solver', 'negotiated',
+    error = run_router([args.binary, '--json', 'ocean', source,
                         '--quality', '--rounds', str(args.rounds), '-o', out],
                        folder, 'ocean', args.timeout)
     row['seconds'] = round(time.monotonic() - t0, 3)

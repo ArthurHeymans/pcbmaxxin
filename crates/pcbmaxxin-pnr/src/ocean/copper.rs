@@ -3,7 +3,7 @@
 mod components;
 use components::Components;
 
-use super::{OctiChain, Pin2Pin, seg_box_dist, seg_seg_dist};
+use super::{Pin2Pin, seg_box_dist, seg_seg_dist};
 use pcbmaxxin_core::{Board, Side, TrackSegment, Via};
 use rstar::{AABB, RTree, RTreeObject};
 use std::collections::{BTreeMap, HashMap};
@@ -246,7 +246,7 @@ fn orin_spacing_rollback_matches_full_scan() {
         .join("jetson-orin-baseboard.kicad_pcb");
     let board = Board::load(&input).unwrap();
     let layers: Vec<_> = board.copper_layers.iter().map(|l| l.name.clone()).collect();
-    let circuit = Circuit::new(&board, &layers, &[], &Default::default(), &[], &[]);
+    let circuit = Circuit::new(&board, &layers, &[]);
     // Use the board's PoE minimum across several dense supply nets to
     // exercise simultaneous track, barrel and fixed-pad conflicts.
     let gap = |_: u32, _: u32, _: Option<&str>| 0.5;
@@ -329,8 +329,6 @@ pub(super) struct Circuit<'a> {
     pins: Vec<Terminal>,
     fixed: Vec<Body>,
     names: &'a HashMap<u32, String>,
-    escapes: &'a [TrackSegment],
-    dogbones: &'a [Via],
     /// Clearance of every net not listed in `gaps`.
     clearance: f64,
     gaps: HashMap<u32, f64>,
@@ -344,73 +342,6 @@ pub(super) struct State {
     sites: BTreeMap<usize, Vec<Terminal>>,
     pub(super) failed: usize,
     conflicts: BTreeMap<(u32, u32), f64>,
-}
-
-/// Snapshot across a batch of edits. If even one old terminal group splits,
-/// restore the tracks and the vias together. Temporary shorts are resolved
-/// separately, before the next checkpoint.
-pub(super) struct Checkpoint {
-    state: State,
-    chains: Vec<OctiChain>,
-    vias: Vec<Via>,
-}
-
-impl Checkpoint {
-    pub(super) fn finish(
-        self,
-        circuit: &Circuit<'_>,
-        chains: &mut Vec<OctiChain>,
-        vias: &mut Vec<Via>,
-    ) -> bool {
-        // Roll back affected nets, then recheck: restoring old geometry can
-        // collide with an otherwise valid edit on a neighbouring net.
-        let mut restored = std::collections::BTreeSet::new();
-        loop {
-            let next = circuit.snapshot(chains, vias);
-            let mut reject = std::collections::BTreeSet::new();
-            let mut roots = HashMap::new();
-            for ((&before, &after), pin) in
-                self.state.roots.iter().zip(&next.roots).zip(&circuit.pins)
-            {
-                if *roots.entry(before).or_insert(after) != after {
-                    reject.insert(pin.net);
-                }
-            }
-            for (&pair, &gap) in &next.conflicts {
-                if self
-                    .state
-                    .conflicts
-                    .get(&pair)
-                    .is_none_or(|&prior| gap < prior - 0.000001)
-                {
-                    reject.extend([pair.0, pair.1]);
-                }
-            }
-            if reject.is_empty() {
-                return true;
-            }
-            reject.retain(|net| restored.insert(*net));
-            if reject.is_empty() || restored.len() >= circuit.pins.len() {
-                *chains = self.chains;
-                *vias = self.vias;
-                return false;
-            }
-            chains.retain(|ch| !reject.contains(&ch.net_id));
-            vias.retain(|v| !reject.contains(&v.net_id));
-            chains.extend(
-                self.chains
-                    .iter()
-                    .filter(|ch| reject.contains(&ch.net_id))
-                    .cloned(),
-            );
-            vias.extend(
-                self.vias
-                    .iter()
-                    .filter(|v| reject.contains(&v.net_id))
-                    .cloned(),
-            );
-        }
-    }
 }
 
 impl State {
@@ -501,7 +432,6 @@ impl State {
                         if best[i].as_ref().is_none_or(|edge| distance < edge.hpwl) {
                             best[i] = Some(Pin2Pin {
                                 net_id: a.net,
-                                net_name: String::new(),
                                 src_xy: p,
                                 dst_xy: q,
                                 src_layers: a.layers,
@@ -574,11 +504,8 @@ impl<'a> Circuit<'a> {
         board: &'a Board,
         layers: &'a [String],
         conns: &[Pin2Pin],
-        ports: &HashMap<Terminal, Terminal>,
-        escapes: &'a [TrackSegment],
-        dogbones: &'a [Via],
     ) -> Self {
-        Self::build(board, layers, conns, ports, escapes, dogbones, None)
+        Self::build(board, layers, conns, None)
     }
 
     pub(super) fn for_preview(
@@ -587,22 +514,18 @@ impl<'a> Circuit<'a> {
         conns: &[Pin2Pin],
         rules: &super::negotiated::Rules,
     ) -> Self {
-        Self::build(board, layers, conns, &HashMap::new(), &[], &[], Some(rules))
+        Self::build(board, layers, conns, Some(rules))
     }
 
     fn build(
         board: &'a Board,
         layers: &'a [String],
         conns: &[Pin2Pin],
-        ports: &HashMap<Terminal, Terminal>,
-        escapes: &'a [TrackSegment],
-        dogbones: &'a [Via],
         rules: Option<&super::negotiated::Rules>,
     ) -> Self {
         let mut pins = Vec::new();
         let mut index = HashMap::new();
         let mut pin = |t: Terminal| {
-            let t = ports.get(&t).copied().unwrap_or(t);
             *index.entry(t).or_insert_with(|| {
                 pins.push(t);
                 pins.len() - 1
@@ -624,8 +547,6 @@ impl<'a> Circuit<'a> {
             pins,
             fixed: vec![],
             names: &board.net_name_by_id,
-            escapes,
-            dogbones,
             clearance,
             gaps,
             coupled: None,
@@ -739,13 +660,6 @@ impl<'a> Circuit<'a> {
     fn widest_gap(&self) -> f64 {
         self.gaps.values().copied().fold(self.clearance, f64::max)
     }
-    pub(super) fn checkpoint(&self, chains: &[OctiChain], vias: &[Via]) -> Checkpoint {
-        Checkpoint {
-            state: self.snapshot(chains, vias),
-            chains: chains.to_vec(),
-            vias: vias.to_vec(),
-        }
-    }
     fn mask(&self, layer: &str) -> u32 {
         self.layers
             .iter()
@@ -830,55 +744,6 @@ impl<'a> Circuit<'a> {
         ))
     }
 
-    pub(super) fn snapshot(&self, chains: &[OctiChain], vias: &[Via]) -> State {
-        let mut tracks: Vec<_> = chains
-            .iter()
-            .flat_map(OctiChain::to_track_segments)
-            .collect();
-        let mut vias = vias.to_vec();
-        self.attach_escapes(&mut tracks, &mut vias);
-        self.measure(&tracks, &vias)
-    }
-    pub(super) fn attach_escapes(&self, tracks: &mut Vec<TrackSegment>, vias: &mut Vec<Via>) {
-        let endpoints: Vec<_> = tracks
-            .iter()
-            .flat_map(|s| [(s.net_id, s.x0, s.y0), (s.net_id, s.x1, s.y1)])
-            .collect();
-        let reached = |net, x: f64, y: f64| {
-            endpoints
-                .iter()
-                .any(|&(n, a, b)| n == net && (x - a).hypot(y - b) < 0.08)
-        };
-        tracks.extend(
-            self.escapes
-                .iter()
-                .filter(|s| reached(s.net_id, s.x1, s.y1))
-                .cloned(),
-        );
-        vias.extend(
-            self.dogbones
-                .iter()
-                .filter(|v| reached(v.net_id, v.x, v.y))
-                .cloned(),
-        );
-    }
-    /// Do not infer a via contact from coincident endpoints. An interior
-    /// T-junction counts, as does overlap with the actual pad edge.
-    pub(super) fn via_layers(&self, via: &Via, tracks: &[TrackSegment]) -> u32 {
-        let disk = self.via(via);
-        self.fixed
-            .iter()
-            .copied()
-            .chain(
-                tracks
-                    .iter()
-                    .filter(|s| s.net_id == via.net_id)
-                    .map(|s| self.segment(s)),
-            )
-            .filter(|b| b.net == disk.net && disk.gap(*b) <= 0.0000005)
-            .fold(0, |mask, b| mask | b.layers)
-    }
-
     pub(super) fn clashes(&self, s: &TrackSegment, vias: &[Via]) -> bool {
         let track = self.segment(s);
         self.fixed
@@ -900,27 +765,6 @@ impl<'a> Circuit<'a> {
             (b.net != disk.net || b.pad().is_some() || b.layers == self.all())
                 && b.gap(disk) < self.widest_gap() - 1e-6
         })
-    }
-
-    pub(super) fn clean_vias(&self, tracks: &[TrackSegment], vias: &mut Vec<Via>) {
-        let old = self.measure(tracks, vias);
-        let mut kept = Vec::<Via>::new();
-        for v in vias.iter() {
-            let disk = self.via(v);
-            let redundant = self.fixed.iter().any(|b| {
-                b.net == disk.net
-                    && b.layers == self.all()
-                    && b.distance(disk.a, disk.a) <= b.radius
-            }) || kept.iter().any(|other| {
-                other.net_id == v.net_id && (other.x - v.x).hypot(other.y - v.y) < 0.08
-            });
-            if !redundant && self.via_layers(v, tracks).count_ones() >= 2 {
-                kept.push(v.clone());
-            }
-        }
-        if kept.len() != vias.len() && self.measure(tracks, &kept).preserves(&old) {
-            *vias = kept;
-        }
     }
 
     pub(super) fn explicit_connections(&self, tracks: &[TrackSegment], vias: &[Via]) -> Vec<bool> {
@@ -1192,7 +1036,6 @@ impl<'a> Circuit<'a> {
                     if closest[idx].as_ref().is_none_or(|p: &Pin2Pin| d < p.hpwl) {
                         closest[idx] = Some(Pin2Pin {
                             net_id: s.net,
-                            net_name: String::new(),
                             src_xy: (x, y),
                             dst_xy: (u, v),
                             src_layers: 1 << idx,
@@ -1206,40 +1049,6 @@ impl<'a> Circuit<'a> {
         closest.into_iter().flatten()
     }
 
-    /// Route between copper components rather than retracing full pad pairs.
-    /// Preserve the layer of the chosen point, even when both XYs coincide.
-    pub(super) fn missing(&self, state: &State) -> Vec<Pin2Pin> {
-        let mut tasks = Vec::new();
-        let mut seen = std::collections::BTreeSet::new();
-        for &(s, d) in &self.goals {
-            let (a, b) = (state.roots[s], state.roots[d]);
-            if a == b || !seen.insert((a.min(b), a.max(b))) {
-                continue;
-            }
-            let mut best = f64::INFINITY;
-            let mut pair = (self.pins[s], self.pins[d]);
-            for &u in &state.sites[&a] {
-                for &v in &state.sites[&b] {
-                    let dist = (u.xy().0 - v.xy().0).hypot(u.xy().1 - v.xy().1);
-                    if dist < best {
-                        best = dist;
-                        pair = (u, v);
-                    }
-                }
-            }
-            let (u, v) = pair;
-            tasks.push(Pin2Pin {
-                net_id: u.net,
-                net_name: self.names.get(&u.net).cloned().unwrap_or_default(),
-                src_xy: u.xy(),
-                dst_xy: v.xy(),
-                src_layers: u.layers,
-                dst_layers: v.layers,
-                hpwl: best,
-            });
-        }
-        tasks
-    }
 }
 
 #[cfg(test)]
@@ -1260,17 +1069,15 @@ mod tests {
         let layers = ["F.Cu".into(), "B.Cu".into()];
         let goals = [(44.99, 23.2), (46.25, 41.25)].map(|xy| Pin2Pin {
             net_id: net,
-            net_name: "VDD33_BL".into(),
             src_xy: xy,
             dst_xy: xy,
             src_layers: 1,
             dst_layers: 2,
             hpwl: 0.0,
         });
-        let circuit = Circuit::new(&board, &layers, &goals, &HashMap::new(), &[], &[]);
+        let circuit = Circuit::new(&board, &layers, &goals);
         let open = circuit.measure(&board.segments, &[]);
         assert_eq!(open.failed, 2);
-        assert_eq!(circuit.missing(&open).len(), 2);
         let via = |x, y| Via {
             x,
             y,
@@ -1285,55 +1092,18 @@ mod tests {
         assert_eq!(first.failed, 1);
         assert_eq!(second.failed, 1);
         assert!(!second.preserves(&first));
-        let mut vias = vec![a, b];
+        let vias = [a, b];
         let closed = circuit.measure(&board.segments, &vias);
         assert_eq!(closed.failed, 0);
         assert!(closed.preserves(&first));
         assert!(!open.preserves(&closed));
-
-        let mut tracks: Vec<_> = board
-            .segments
-            .iter()
-            .map(|s| {
-                OctiChain::from_polyline(
-                    net,
-                    s.layer.clone(),
-                    s.width,
-                    &[(s.x0, s.y0), (s.x1, s.y1)],
-                    0.,
-                )
-                .unwrap()
-            })
-            .collect();
-        let checkpoint = circuit.checkpoint(&tracks, &vias);
-        vias.clear();
-        checkpoint.finish(&circuit, &mut tracks, &mut vias);
-        assert_eq!(circuit.snapshot(&tracks, &vias).failed, 0);
-        assert_eq!(vias.len(), 2);
-
-        // The real R58 repair connects to the middle of the diagonal B.Cu
-        // segment rather than drilling the SMD pad.
-        let mut repaired = board.segments.clone();
-        repaired.push(TrackSegment {
-            x0: 44.25,
-            y0: 22.5,
-            x1: 44.95,
-            y1: 23.2,
-            width: 0.15,
-            layer: "F.Cu".into(),
-            net_id: net,
-        });
-        vias[0] = via(44.25, 22.5);
-        circuit.clean_vias(&repaired, &mut vias);
-        assert_eq!(circuit.measure(&repaired, &vias).failed, 0);
-        assert_eq!(vias.len(), 2);
     }
 
     #[test]
     fn spacing_index_matches_quadratic_oracle_with_pads_and_rollback() {
         let board = Board::load(std::path::Path::new("tests/fixtures/rectangle.kicad_pcb")).unwrap();
         let layers: Vec<_> = board.copper_layers.iter().map(|l| l.name.clone()).collect();
-        let circuit = Circuit::new(&board, &layers, &[], &Default::default(), &[], &[]);
+        let circuit = Circuit::new(&board, &layers, &[]);
         let gap = |_: u32, _: u32, _: Option<&str>| 0.5;
         let oracle = |routes: &[Copper]| {
             let mut active = Vec::new();

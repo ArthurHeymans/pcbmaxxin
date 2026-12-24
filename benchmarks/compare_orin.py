@@ -17,8 +17,8 @@ def measure(root, balance_with=None):
     folder = root / BOARD
     run = check.read_report(folder / 'results.json')
     if (run['inputs'] != check.pins('antmicro.sha256') or run['rounds'] != 1
-            or run['solver'] != 'negotiated' or run['ocean']['explicit_goals'] != 1884):
-        raise ValueError(f'{folder}: expected the pinned one-round negotiated benchmark')
+            or run['ocean']['explicit_goals'] != 1884):
+        raise ValueError(f'{folder}: expected the pinned one-round benchmark')
     # The default KiCad report can pick different representatives for the
     # same cluster of track errors, even when the tracks are identical.
     with tempfile.TemporaryDirectory() as tmp:

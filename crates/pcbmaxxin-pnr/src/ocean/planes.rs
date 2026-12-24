@@ -4,7 +4,9 @@ use super::negotiated::{
     Rules,
     islands::{Bridge, stitch},
 };
-use super::{Board, Circuit, Knobs, OctiChain, StaticObs, TrackSegment, local_micro_astar};
+use super::bridge::{self, Obstacles, PadShape};
+use super::{Board, Circuit, Knobs, TrackSegment};
+use crate::octilinear::OctiChain;
 use crate::drc::Checked;
 use pcbmaxxin_core::Side;
 use std::path::{Path, PathBuf};
@@ -274,7 +276,7 @@ pub(super) fn reconnect_islands(
     if layers.is_empty() || layers.len() > 31 {
         return vec![];
     }
-    let mut guard = Circuit::new(board, &layers, &[], &Default::default(), &[], &[]);
+    let mut guard = Circuit::new(board, &layers, &[]);
     guard.lock(&board.segments, &board.vias);
     guard.set_clearance(clearance);
     let mut bridges = Vec::new();
@@ -482,7 +484,7 @@ fn stitch_isolated_thermal(
     if !(2..=31).contains(&layers.len()) {
         return Ok(());
     }
-    let mut circuit = Circuit::new(board, &layers, &[], &Default::default(), &[], &[]);
+    let mut circuit = Circuit::new(board, &layers, &[]);
     circuit.lock(&board.segments, &board.vias);
     circuit.set_clearance(rules.clearance);
     let mut attempts = 0;
@@ -587,7 +589,7 @@ fn planar_bridges(
     if stack.is_empty() || stack.len() > 31 {
         return vec![];
     }
-    let circuit = Circuit::new(board, &stack, &[], &Default::default(), &[], &[]);
+    let circuit = Circuit::new(board, &stack, &[]);
     let pairs = circuit.plane_pairs(board, fills, &before.open_items);
     if pairs.is_empty() {
         return vec![];
@@ -599,7 +601,7 @@ fn planar_bridges(
         for pad in &fp.pads {
             let (x, y) = fp.pad_world_pos(pad);
             let (w, h) = pad.world_size();
-            obstacles.push(StaticObs {
+            obstacles.push(PadShape {
                 x: x as f32,
                 y: y as f32,
                 hw: (w / 2.) as f32,
@@ -626,14 +628,11 @@ fn planar_bridges(
                 s.layer.clone(),
                 s.width,
                 &[(s.x0, s.y0), (s.x1, s.y1)],
-                0.,
             )
         })
         .collect();
-    let w = knobs.route.trace_width_mm;
-    let c = knobs.route.clearance_mm + 0.002;
     let mut bridges = Vec::new();
-    let mut guard = Circuit::new(board, &layers, &[], &Default::default(), &[], &[]);
+    let mut guard = Circuit::new(board, &layers, &[]);
     guard.lock(&board.segments, &board.vias);
     guard.set_clearance(knobs.route.clearance_mm);
     for options in pairs.into_iter().take(32) {
@@ -652,41 +651,20 @@ fn planar_bridges(
             let local: Vec<_> = obstacles
                 .iter()
                 .filter(|o| o.layer_mask & task.src_layers != 0)
-                .map(|o| StaticObs {
-                    layer_mask: 1,
-                    ..*o
-                })
+                .copied()
                 .collect();
-            let Some((path, _)) = local_micro_astar(
-                task.net_id,
-                task.src_xy,
-                1,
-                task.dst_xy,
-                1,
-                &tracks,
-                None,
-                &board.vias,
-                &local,
-                board,
-                knobs,
-                std::slice::from_ref(layer),
-                1,
-                &[],
-                w / 2. + c,
-                w + c,
-                false,
-                3.,
-                0.0625,
-            ) else {
+            let around = Obstacles { pads: &local, tracks: &tracks, vias: &board.vias };
+            let ends = [task.src_xy, task.dst_xy];
+            let Some(path) = bridge::route(board, &knobs.route, task.net_id, layer, ends, &around)
+            else {
                 continue;
             };
-            let segments: Vec<TrackSegment> =
-                path.iter().flat_map(OctiChain::to_track_segments).collect();
+            let segments = path.to_track_segments();
             if segments.is_empty() || segments.iter().any(|s| guard.clashes(s, &[])) {
                 continue;
             }
             guard.lock(&segments, &[]);
-            tracks.extend(path);
+            tracks.push(path);
             bridges.push(Bridge {
                 tracks: segments,
                 vias: Vec::new(),
@@ -719,7 +697,7 @@ fn restore_spokes(
         if layers.len() > 31 {
             break;
         }
-        let mut circuit = Circuit::new(board, &layers, &[], &Default::default(), &[], &[]);
+        let mut circuit = Circuit::new(board, &layers, &[]);
         circuit.lock(&board.segments, &board.vias);
         circuit.set_clearance(knobs.route.clearance_mm);
         let mut proposals = Vec::new();

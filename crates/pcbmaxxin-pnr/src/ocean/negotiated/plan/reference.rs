@@ -124,7 +124,7 @@ impl Reference {
             if layers.len()>31 || board.doc.ast().vias.len()!=board.vias.len() || board.doc.ast().vias.iter().any(|v| {
                 !matches!(v.layers.as_slice(),[a,b] if (a=="F.Cu" && b=="B.Cu") || (a=="B.Cu" && b=="F.Cu"))
             }) {return Err("anchored reference checks require through vias and at most 31 copper layers".into());}
-            let circuit = Circuit::new(board, &layers, &[], &Default::default(), &[], &[]);
+            let circuit = Circuit::new(board, &layers, &[]);
             circuit.anchored(board, net, &fills)
         } else {
             (vec![true; fills.len()], Vec::new())

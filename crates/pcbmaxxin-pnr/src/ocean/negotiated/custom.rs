@@ -317,7 +317,7 @@ impl Spacing {
             return checks;
         }
         let layers = solver.grid.layers.clone();
-        let circuit = Circuit::new(solver.board, &layers, &[], &Default::default(), &[], &[]);
+        let circuit = Circuit::new(solver.board, &layers, &[]);
         let maximum = self.rules.iter().map(|(_, d)| *d).fold(0., f64::max);
         let mut index = SpacingIndex::new(&circuit, nets.len(), maximum);
         for (i, n) in nets.iter().enumerate() {
@@ -435,7 +435,7 @@ impl Spacing {
         };
         let start = retry.as_ref().map(|_| std::time::Instant::now());
         let layers = solver.grid.layers.clone();
-        let circuit = Circuit::new(solver.board, &layers, &[], &Default::default(), &[], &[]);
+        let circuit = Circuit::new(solver.board, &layers, &[]);
         let prior: Vec<_> = edited
             .clone()
             .map(|i| {
