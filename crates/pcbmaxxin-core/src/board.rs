@@ -2142,6 +2142,27 @@ fn custom_pad_bounds(root: Option<&Node>) -> HashMap<(usize, usize), [f64; 2]> {
                     size[1] = size[1].max(y.abs() + radius);
                 }
             }
+            // Rectangles store opposite corners. A line's stroke covers both ends.
+            for shape in ["gr_rect", "gr_line"] {
+                for part in children(pad, "primitives").flat_map(|p| children(p, shape)) {
+                    let half = children(part, "width")
+                        .next()
+                        .and_then(|w| w.get(1))
+                        .and_then(atom_str)
+                        .and_then(|s| s.parse::<f64>().ok())
+                        .unwrap_or_default()
+                        * 0.5;
+                    let size = result.entry((fi, pi)).or_insert([0.0_f64; 2]);
+                    for (x, y) in part
+                        .iter()
+                        .filter(|n| matches!(list_head(n), Some("start" | "end")))
+                        .filter_map(node_xy)
+                    {
+                        size[0] = size[0].max(x.abs() + half);
+                        size[1] = size[1].max(y.abs() + half);
+                    }
+                }
+            }
             for polygon in children(pad, "primitives").flat_map(|p| children(p, "gr_poly")) {
                 let half = children(polygon, "width")
                     .next()
