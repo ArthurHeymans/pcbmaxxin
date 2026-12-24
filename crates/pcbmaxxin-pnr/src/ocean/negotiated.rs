@@ -228,6 +228,8 @@ impl NetClasses {
             if tapered[i] { Profile { width: p.width.min(normal.width), ..p } } else { p }
         };
         let full_width = |i: usize| classes[i]["track_width"].as_f64();
+        // Lower numbers win. Before schema 4 KiCad ranks them in file order.
+        let rank = |i: usize| (classes[i]["priority"].as_i64().unwrap_or(i as i64), classes[i]["name"].as_str());
         let index = |value: &serde_json::Value| {
             let name = value.as_str().filter(|&s| !s.is_empty() && s != "Default")?;
             classes.iter().position(|c| c["name"].as_str() == Some(name))
@@ -296,9 +298,7 @@ impl NetClasses {
             if let Some(target) = target.reduce(f64::max).filter(|&w| w > normal.width) {
                 targets.insert(name.clone(), target);
             }
-            // Keep the conservative maximum for overlapping classes, via
-            // dimensions and clearance. A unique track width can be narrower.
-            let p = if let Some(&i) = hits.first().filter(|_| hits.len() == 1) {
+            if let Some(&i) = hits.first().filter(|_| hits.len() == 1) {
                 let c = &classes[i];
                 let size = |key: &str| c[key].as_f64().filter(|w| (0.01..=5.).contains(w));
                 pairs.insert(
@@ -309,11 +309,16 @@ impl NetClasses {
                         gap: size("diff_pair_gap"),
                     },
                 );
-                let own = class(i);
-                Profile { width: own.width, ..normal.max(own) }
-            } else {
-                hits.iter().fold(normal, |p, &i| p.max(class(i)))
-            };
+            }
+            // KiCad takes the width from the highest-priority class that
+            // sets one, and from Default only if none does. Keep the
+            // conservative maximum for via dimensions and clearance.
+            let width = hits
+                .iter()
+                .filter(|&&i| full_width(i).is_some_and(|w| w > 0.))
+                .min_by_key(|&&i| rank(i))
+                .map_or(normal.width, |&i| class(i).width);
+            let p = Profile { width, ..hits.iter().fold(normal, |p, &i| p.max(class(i))) };
             if p != normal {
                 exceptions.push((id, p));
             }
@@ -3798,6 +3803,41 @@ fn tiny_tapeout_full_width_pad_access() {
     for net in nets {
         assert_eq!(net.route.paths.len(), net.tasks.len(), "{}", board.net_name_by_id[&net.id]);
     }
+}
+
+#[test]
+fn net_in_several_classes_takes_the_highest_ranked_width() {
+    let board = Board::load(std::path::Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/bl616-vdd33.kicad_pcb"
+    )))
+    .unwrap();
+    let net = board.nets.iter().find(|n| n.name.contains("VDD33")).unwrap().id;
+    let normal = Profile { width: 0.25, diameter: 0.6, drill: 0.3, gap: 0.2 };
+    let width = |classes: serde_json::Value| {
+        let settings = serde_json::json!({
+            "meta": {"version": 4},
+            "classes": classes,
+            "netclass_patterns": [
+                {"pattern": "*VDD*", "netclass": "Rail"},
+                {"pattern": "*VDD33*", "netclass": "Fine"},
+            ],
+        });
+        let class = |c: &serde_json::Value| Profile {
+            width: c["track_width"].as_f64().unwrap_or(normal.width),
+            ..normal
+        };
+        let classes = NetClasses::resolve(&board, &settings, normal, class, &[]).unwrap().classes;
+        classes.exception(net).unwrap_or(normal).width
+    };
+    let rail = |priority| serde_json::json!({"name": "Rail", "track_width": 0.5, "priority": priority});
+    let fine = serde_json::json!({"name": "Fine", "track_width": 0.1525, "priority": 1});
+    // Both narrower and wider than Default, in either order.
+    assert_eq!(width(serde_json::json!([rail(2), fine])), 0.1525);
+    assert_eq!(width(serde_json::json!([rail(0), fine])), 0.5);
+    // A class without a width leaves it to the next one.
+    let unset = serde_json::json!({"name": "Rail", "priority": 0});
+    assert_eq!(width(serde_json::json!([unset, fine])), 0.1525);
 }
 
 #[test]
