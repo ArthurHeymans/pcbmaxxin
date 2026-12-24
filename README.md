@@ -93,7 +93,7 @@ The proposed edit must preserve connectivity and inherited plan constraints, clo
 
 ## Verified routing plans
 
-Use `plan` to reroute named nets without discarding the rest of the board. This opt-in solver needs `kicad-cli` and a **new output filename**. It compares refilled input and output in a scratch project. It refuses to publish a candidate with any opens, new errors, new isolated copper, new dangling tracks or vias, or an unmet plan constraint. An existing board error can remain. If the input has no tracks, arcs or vias, any `isolated_copper` finding blocks publication. On a partly routed input, existing islands are allowed only on nets that had no opens in the input refill. If KiCad cannot identify an open net, the check allows no islands. Review the JSON report and the board before manufacturing.
+Use `plan` to reroute named nets without discarding the rest of the board. This opt-in solver needs `kicad-cli` and a **new output filename**. It compares refilled input and output in a scratch project. It refuses to publish a candidate with any opens, new errors, new isolated copper, new dangling tracks or vias, or an unmet plan constraint. When `remaining` reroutes the unlisted nets, a rejected candidate gets one more attempt with those nets in reverse order. An existing board error can remain. If the input has no tracks, arcs or vias, any `isolated_copper` finding blocks publication. On a partly routed input, existing islands are allowed only on nets that had no opens in the input refill. If KiCad cannot identify an open net, the check allows no islands. Review the JSON report and the board before manufacturing.
 
 For example, save this as `usb.json` for the KiCad 10.0.8 StickHub demo:
 
