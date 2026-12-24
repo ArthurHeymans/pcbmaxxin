@@ -321,7 +321,6 @@ impl Window<'_> {
             search.fixed_centers_mut().set(net, centers);
         }
         Ok(Solver {
-            stamp: vec![false; grid.cells.len()],
             grid,
             search,
             board,

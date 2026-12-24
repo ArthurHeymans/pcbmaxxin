@@ -348,7 +348,7 @@ impl Candidate {
                 islands::reserve(grid, n.id, n.route.used());
                 solver.search.set_fixed_centers(grid, n);
             } else {
-                for id in Solver::stamp(grid, 0, &mut solver.stamp, &n.route.paths) {
+                for id in solver.search.stamp(grid, 0, &n.route.paths) {
                     grid.cells[id as usize].demand += 1;
                 }
             }

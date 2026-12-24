@@ -9,6 +9,7 @@ pub(super) mod islands;
 mod local;
 pub mod plan;
 pub mod quality;
+mod round;
 mod search;
 mod widen;
 pub use widen::{Targets, Widened, widen};
@@ -1864,7 +1865,6 @@ struct Solver<'a> {
     search: Search,
     board: &'a Board,
     rules: &'a Rules,
-    stamp: Vec<bool>,
 }
 
 // Local to a single fixed-placement solve. Never reuse resource indices
@@ -1885,7 +1885,6 @@ impl<'a> Solver<'a> {
         search.deadline = deadline;
         Some(Self {
             search,
-            stamp: vec![false; grid.cells.len()],
             grid,
             board,
             rules,
@@ -1903,7 +1902,9 @@ impl<'a> Solver<'a> {
         reverse: bool,
         rules: &Rules,
     ) -> NetRoute {
-        let (paths, failures) = self.route_tasks_checked(net, &net.routable, mode, reverse, rules);
+        let (paths, failures) = self
+            .search
+            .route_tasks(&self.grid, self.board, rules, net, &net.routable, mode, reverse);
         let mut route = self.stamp_paths(net.id, paths);
         route.failures = failures;
         route
@@ -1917,48 +1918,9 @@ impl<'a> Solver<'a> {
         reverse: bool,
         rules: &Rules,
     ) -> Vec<Path> {
-        self.route_tasks_checked(net, tasks, mode, reverse, rules).0
-    }
-
-    fn route_tasks_checked(
-        &mut self,
-        net: &Net,
-        tasks: &[usize],
-        mode: Mode,
-        reverse: bool,
-        rules: &Rules,
-    ) -> (Vec<Path>, Vec<(usize, RouteFailure)>) {
-        let grid = self.grid.for_net(net.id);
-        let mut paths = Vec::new();
-        let mut failures = Vec::new();
-        for &index in tasks {
-            let mut task = net.tasks[index];
-            let mut attempt = |job: &Job| {
-                self.search
-                    .route_from_checked(grid, self.board, rules, job, mode, reverse, &[])
-            };
-            let result = attempt(&task).or_else(|err| {
-                if task.crossover.take().is_some() {
-                    attempt(&task)
-                } else {
-                    Err(err)
-                }
-            });
-            match result {
-                Ok(mut path) => {
-                    path.task = index;
-                    // Within one net only drill separation matters, at the
-                    // size of the net's own via.
-                    self.search.reserve(grid, &path, true);
-                    paths.push(path);
-                }
-                Err(err) => failures.push((index, err)),
-            }
-        }
-        for p in &paths {
-            self.search.reserve(grid, p, false);
-        }
-        (paths, failures)
+        self.search
+            .route_tasks(&self.grid, self.board, rules, net, tasks, mode, reverse)
+            .0
     }
 
     // The old route is off the grid. Retain the drill reservations of
@@ -1996,38 +1958,7 @@ impl<'a> Solver<'a> {
     }
 
     fn stamp_paths(&mut self, net: u32, paths: Vec<Path>) -> NetRoute {
-        // Each observer sees the net's own width and via with the larger
-        // of the two clearances.
-        let source = self.grid.view_of(net);
-        let halos = self
-            .grid
-            .views()
-            .map(|observer| Self::stamp(observer, source, &mut self.stamp, &paths))
-            .collect();
-        NetRoute {
-            paths,
-            halos,
-            failures: Vec::new(),
-        }
-    }
-
-    fn stamp(grid: &Grid, source: usize, stamp: &mut [bool], paths: &[Path]) -> Vec<u32> {
-        let mut halo = Vec::new();
-        for p in paths {
-            let mut previous = None;
-            for cell in p.used() {
-                grid.source_halo(source, cell, previous.replace(cell), |i| {
-                    if !stamp[i] {
-                        stamp[i] = true;
-                        halo.push(i as u32);
-                    }
-                });
-            }
-        }
-        for &i in &halo {
-            stamp[i as usize] = false;
-        }
-        halo
+        self.search.stamp_paths(&self.grid, net, paths)
     }
 
     // Exact keepout and board-edge clipping is checked on the finalized
@@ -2558,6 +2489,7 @@ impl<'a> Solver<'a> {
             rules
         });
         let mut biased = HashSet::new();
+        let mut helpers = Vec::new();
         let (mut best, mut saved, first) = if let Phase::Resume(routes) = &mut phase {
             self.restart(nets, routes);
             let missing = nets
@@ -2590,36 +2522,13 @@ impl<'a> Solver<'a> {
                 Phase::Survey => ((180 + round as u32 * 3).min(400), 30),
                 Phase::Feedback => ((250 + round as u32 * 3).min(500), 30),
             };
-            for &idx in &order {
-                let net = &mut nets[idx];
-                if net.contested == 0 && net.route.paths.len() == net.routable.len() {
-                    continue;
-                }
-                net.route.occupy(&mut self.grid, false);
-                let mode = Mode::Negotiate(price);
-                let reverse = round % 2 == 1;
-                let (primary, fallback) = match directed.as_ref() {
-                    Some(rules) if biased.contains(&idx) => (rules, None),
-                    other => (self.rules, other),
-                };
-                let mut trial = self.propose_with_rules(net, mode, reverse, primary);
-                if let Some(rules) = fallback
-                    && trial.failures.iter().any(|&(i, cause)| {
-                        cause == RouteFailure::ExpansionCap && matches!(net.tasks[i].goal, Goal::Pin(_))
-                    })
-                {
-                    let retry = self.propose_with_rules(net, mode, reverse, rules);
-                    if retry.paths.len() > trial.paths.len() && retry.paths.len() >= net.route.paths.len() {
-                        biased.insert(idx);
-                        eprintln!("[negotiate] directed retry improved {}", self.board.net_name_by_id[&net.id]);
-                        trial = retry;
-                    }
-                }
-                if trial.paths.len() >= net.route.paths.len() {
-                    net.route = trial;
-                }
-                net.route.occupy(&mut self.grid, true);
-            }
+            let pass = round::Pass {
+                mode: Mode::Negotiate(price),
+                reverse: round % 2 == 1,
+                rules: self.rules,
+                directed: directed.as_ref(),
+            };
+            self.round(nets, &order, &pass, &mut biased, &mut helpers);
             let mut penalty = 0;
             let mut incomplete = 0;
             for net in nets.iter_mut() {
@@ -2747,7 +2656,6 @@ impl<'a> Solver<'a> {
                 let mut worker = Solver {
                     grid: self.grid.clone(),
                     search: self.search.fork(&self.grid),
-                    stamp: vec![false; self.grid.cells.len()],
                     board: self.board,
                     rules: self.rules,
                 };
@@ -3246,7 +3154,7 @@ impl<'a> Solver<'a> {
         debug_assert_eq!(self.grid.views().count(), 1);
         let halo = failed.map(|n| n.halos[0].as_slice()).unwrap_or_default();
         for &id in halo {
-            self.stamp[id as usize] = true;
+            self.search.stamp[id as usize] = true;
         }
         for id in route
             .paths
@@ -3255,13 +3163,13 @@ impl<'a> Solver<'a> {
             .flat_map(Path::used)
         {
             let cell = &mut self.grid.cells[id];
-            if cell.demand > 1 && (failed.is_none() || self.stamp[id]) {
+            if cell.demand > 1 && (failed.is_none() || self.search.stamp[id]) {
                 history.push((id, cell.history));
                 cell.history = cell.history.saturating_add(300);
             }
         }
         for &id in halo {
-            self.stamp[id as usize] = false;
+            self.search.stamp[id as usize] = false;
         }
     }
 

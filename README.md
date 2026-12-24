@@ -1,6 +1,6 @@
 # pcbmaxxin
 
-Experimental PCB placement and routing for KiCad (`.kicad_pcb`). The router runs on the CPU. CUDA accelerates placement and optional coarse guidance. Always refill zones and review KiCad DRC before using a routed board.
+Experimental PCB placement and routing for KiCad (`.kicad_pcb`). The router runs on the CPU, on several threads. CUDA accelerates placement and optional coarse guidance. Always refill zones and review KiCad DRC before using a routed board.
 
 ## TODO
 
@@ -257,7 +257,7 @@ cargo build --release
   --pitch 0.25 --drc --json
 ```
 
-Ocean strips existing tracks and vias. Use a separate output path. It negotiates the whole board: the search reserves wires on their own layers and through drills across the stack, and nets compete for space. Each round charges more for cells with repeated conflicts. The final pass only accepts uncontested paths. `--rounds` sets the search limit, default 160. `--pitch` is an upper bound on the fine grid, not a promise of that exact spacing.
+Ocean strips existing tracks and vias. Use a separate output path. It negotiates the whole board: the search reserves wires on their own layers and through drills across the stack, and nets compete for space. Each round charges more for cells with repeated conflicts. The final pass only accepts uncontested paths. Rounds with many nets search up to 16 of them at once on up to eight threads. The result does not depend on the number of threads. `--rounds` sets the search limit, default 160. `--pitch` is an upper bound on the fine grid, not a promise of that exact spacing.
 
 An incomplete route is still a result. Check `failed_connections`. Ocean fails without writing a board if the layer stack is unsupported, the grid would be too large or conflicts remain after the final pass.
 
