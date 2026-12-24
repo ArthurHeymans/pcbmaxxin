@@ -1,6 +1,6 @@
 //! A track center and a drill center are different resources. One through
 //! drill reserves clearance on every copper layer, even on a plane layer.
-use super::{Point, Profile, Rules};
+use super::{NetClasses, Point, Profile, Rules};
 use crate::ocean::{pt_seg_dist, seg_seg_dist};
 use pcbmaxxin_core::{Board, Rect, Side};
 use std::sync::Arc;
@@ -506,6 +506,38 @@ fn merge_views(profiles: &[(Profile, usize)], budget: usize) -> (Vec<Profile>, V
     (views, of)
 }
 
+/// The class profiles with their net counts, and the view each one routes
+/// on beside the Default view.
+struct ClassViews {
+    profiles: Vec<(Profile, usize)>,
+    views: Vec<Profile>,
+    of: Vec<usize>,
+}
+
+impl ClassViews {
+    fn new(classes: &NetClasses, capacity: usize) -> Self {
+        let mut profiles: Vec<(Profile, usize)> = Vec::new();
+        for (_, p) in classes.assigned() {
+            match profiles.iter_mut().find(|(q, _)| *q == p) {
+                Some((_, nets)) => *nets += 1,
+                None => profiles.push((p, 1)),
+            }
+        }
+        profiles.sort_by(|(a, _), (b, _)| {
+            let key = |p: &Profile| [p.gap, p.width, p.diameter, p.drill];
+            let (a, b) = (key(a), key(b));
+            a.iter().zip(&b).map(|(x, y)| x.total_cmp(y)).fold(std::cmp::Ordering::Equal, std::cmp::Ordering::then)
+        });
+        let (views, of) = merge_views(&profiles, capacity.saturating_sub(1).max(1));
+        Self { profiles, views, of }
+    }
+
+    /// Every class profile with the one it routes at.
+    fn routed(&self) -> impl Iterator<Item = (Profile, Profile)> + '_ {
+        self.profiles.iter().zip(&self.of).map(|(&(own, _), &i)| (own, self.views[i]))
+    }
+}
+
 impl Grid {
     /// Number of complete class views that fit at this sampling pitch.
     pub(super) fn view_capacity(board: &Board, pitch: f64) -> usize {
@@ -516,6 +548,25 @@ impl Grid {
             Self::routing_layers(board).count(),
         )
         .map_or(0, |(_, _, _, holes)| MAX_HOLES / holes)
+    }
+
+    /// Whether the views that fit at `pitch` enlarge no class by more than
+    /// a tenth, or by more than the views at `coarse` already do.
+    pub(super) fn keeps_classes(board: &Board, classes: Option<&NetClasses>, pitch: f64, coarse: f64) -> bool {
+        let [capacity, before] = [pitch, coarse].map(|p| Self::view_capacity(board, p));
+        // A single view routes every net, Default too, at the largest
+        // dimensions. Accept that only where it is already the case.
+        if capacity < before.clamp(1, if classes.is_some() { 2 } else { 1 }) {
+            return false;
+        }
+        classes.is_none_or(|classes| {
+            let [next, now] = [capacity, before].map(|n| ClassViews::new(classes, n));
+            let sizes = |p: Profile| [p.width, p.gap, p.diameter];
+            next.routed().zip(now.routed()).all(|((own, next), (_, now))| {
+                let limits = sizes(own).into_iter().zip(sizes(now));
+                sizes(next).into_iter().zip(limits).all(|(next, (own, now))| next <= now.max(own * 1.1))
+            })
+        })
     }
 
     pub(super) fn routing_until(
@@ -540,23 +591,10 @@ impl Grid {
             );
             return Self::build(board, rules, Some(top), grid.layers, deadline);
         }
-        let mut profiles: Vec<(Profile, usize)> = Vec::new();
-        for (_, p) in classes.assigned() {
-            match profiles.iter_mut().find(|(q, _)| *q == p) {
-                Some((_, nets)) => *nets += 1,
-                None => profiles.push((p, 1)),
-            }
-        }
-        profiles.sort_by(|(a, _), (b, _)| {
-            let key = |p: &Profile| [p.gap, p.width, p.diameter, p.drill];
-            let (a, b) = (key(a), key(b));
-            a.iter().zip(&b).map(|(x, y)| x.total_cmp(y)).fold(std::cmp::Ordering::Equal, std::cmp::Ordering::then)
-        });
         // Bound total cell count. If every class cannot have its own view,
         // merge neighbours. Each net takes the view its class was merged
         // into, never the default.
-        let budget = (MAX_HOLES / grid.holes).saturating_sub(1).max(1);
-        let (views, of) = merge_views(&profiles, budget);
+        let ClassViews { profiles, views, of } = ClassViews::new(classes, MAX_HOLES / grid.holes);
         for profile in views {
             let view = Self::build(board, rules, Some(profile), grid.layers.clone(), deadline)?;
             grid.wider.push(view);

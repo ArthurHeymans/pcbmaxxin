@@ -86,6 +86,13 @@ pub(super) fn stagger(fp: &Footprint, grid: &Grid) -> Vec<Option<Tip>> {
     tips
 }
 
+/// A candidate lattice and the number of tight pins it seals in.
+struct Fit {
+    sealed: usize,
+    pitch: f64,
+    phase: [Option<f64>; 2],
+}
+
 /// When a trace just fits between adjacent lands, a sub-grid translation
 /// can erase every legal start on a row. Fit an integer subdivision of the
 /// pad pitch and retain the exact phase, not a histogram bin center.
@@ -130,17 +137,17 @@ pub(super) fn align_leads(
     if critical.is_empty() {
         return None;
     }
-    let old_phase = Grid::pad_phase(board, pitch);
-    let blocked = |pitch: f64, phase: [f64; 2]| {
+    let blocked = |pitch: f64, axis: usize, phase: f64| {
         critical
             .iter()
-            .filter(|&&(_, axis, pos, slack)| {
-                let d = (pos as f64 / 1e6 - phase[axis]).rem_euclid(pitch);
-                2. * d.min(pitch - d) * 1e6 > slack as f64 + 0.1
+            .filter(|&&(_, a, pos, slack)| {
+                let d = (pos as f64 / 1e6 - phase).rem_euclid(pitch);
+                a == axis && 2. * d.min(pitch - d) * 1e6 > slack as f64 + 0.1
             })
             .count()
     };
-    let before = blocked(pitch, old_phase);
+    let old_phase = Grid::pad_phase(board, pitch);
+    let before: usize = [0, 1].map(|axis| blocked(pitch, axis, old_phase[axis])).iter().sum();
     if before == 0 {
         return None;
     }
@@ -149,29 +156,43 @@ pub(super) fn align_leads(
         *periods.entry(p).or_insert(0usize) += 1;
     }
     let (period, _) = periods.into_iter().max_by_key(|&(_, count)| count)?;
-    let steps = (period + nm(pitch) - 1) / nm(pitch);
-    let fine = period as f64 / steps as f64 / 1e6;
-    let min_banks = classes.map_or(1, |c| c.view_count().min(Grid::view_capacity(board, pitch)));
-    if fine < 0.025 || Grid::view_capacity(board, fine) < min_banks {
-        return None;
-    }
-    let phase = [0, 1].map(|axis| {
-        let mut votes = BTreeMap::new();
-        for &(p, a, pos, _) in &critical {
-            if p == period && a == axis {
-                *votes
-                    .entry((pos * steps).rem_euclid(period))
-                    .or_insert(0usize) += 1;
+    // Rows of different parts rarely share a phase. Try each of their
+    // offsets, and finer subdivisions until one of them suits every row.
+    let fit = |steps: i64| {
+        let fine = period as f64 / steps as f64 / 1e6;
+        let fallback = Grid::pad_phase(board, fine);
+        let axes = [0, 1].map(|axis| {
+            let mut votes = BTreeMap::new();
+            for &(_, _, pos, _) in critical.iter().filter(|c| c.1 == axis) {
+                *votes.entry((pos * steps).rem_euclid(period)).or_insert(0usize) += 1;
             }
+            votes
+                .into_iter()
+                .map(|(pos, count)| {
+                    let phase = pos as f64 / steps as f64 / 1e6;
+                    (blocked(fine, axis, phase), std::cmp::Reverse(count), phase)
+                })
+                .min_by_key(|&(blocked, count, _)| (blocked, count))
+                .map_or((blocked(fine, axis, fallback[axis]), None), |(n, _, phase)| (n, Some(phase)))
+        });
+        Fit { sealed: axes[0].0 + axes[1].0, pitch: fine, phase: axes.map(|(_, phase)| phase) }
+    };
+    let mut best: Option<Fit> = None;
+    for steps in (period + nm(pitch) - 1) / nm(pitch).. {
+        let next = fit(steps);
+        // Four times the cells is the most a few more pins may cost.
+        if next.pitch < (pitch / 2.).max(0.025) || !Grid::keeps_classes(board, classes, next.pitch, pitch) {
+            break;
         }
-        votes
-            .into_iter()
-            .max_by_key(|&(_, count)| count)
-            .map(|(pos, _)| pos as f64 / steps as f64 / 1e6)
-    });
-    let fallback = Grid::pad_phase(board, fine);
-    let after = blocked(fine, [0, 1].map(|i| phase[i].unwrap_or(fallback[i])));
-    (after < before).then_some((fine, phase))
+        let done = next.sealed == 0;
+        if next.sealed < best.as_ref().map_or(before, |b| b.sealed) {
+            best = Some(next);
+        }
+        if done {
+            break;
+        }
+    }
+    best.map(|fit| (fit.pitch, fit.phase))
 }
 
 // A closed pocket without a drill site can only connect to a pin in
