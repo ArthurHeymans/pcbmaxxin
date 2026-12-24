@@ -2,7 +2,7 @@
 //! `route_pairs` lays them on an empty board and routes the rest around them.
 //! `couple` works on complete copper: it takes one pair at a time and may move
 //! neighbours, but an edit survives only if KiCad reports no new finding.
-use super::{Mode, Pass, Plan, Prepared, Remaining, Route, Rules, Stages, Task, group, prepare_with, ribbon::Ribbon, tune};
+use super::{Attempt, Mode, Pass, Plan, Prepared, Remaining, Route, Rules, Stages, Task, group, prepare_with, ribbon::Ribbon};
 use crate::ocean::OceanSummary;
 use crate::ocean::negotiated::Targets;
 use crate::ocean::planes::{CheckedPlanes, reload, repair_checked, verify_local};
@@ -233,7 +233,7 @@ fn propose(
         &mut Pass {
             rounds,
             plan: &plan,
-            placement: tune::Placement::First,
+            attempt: Attempt::First,
             stages: &mut Stages::default(),
             mode: Mode::Complete,
         },
@@ -435,7 +435,7 @@ fn pairs_first(input: &Input, project: &Path, rounds: usize) -> Result<Option<Ca
     let mut pass = Pass {
         rounds,
         plan: &plan,
-        placement: tune::Placement::First,
+        attempt: Attempt::First,
         stages: &mut stages,
         mode: Mode::LayPair,
     };

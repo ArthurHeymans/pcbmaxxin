@@ -1,6 +1,6 @@
 # pcbmaxxin
 
-Experimental PCB placement and routing for KiCad (`.kicad_pcb`). The router runs on the CPU. CUDA accelerates placement and optional coarse guidance. Always refill zones and review KiCad DRC before using a routed board.
+Experimental PCB placement and routing for KiCad (`.kicad_pcb`). The router runs on the CPU, on several threads. CUDA accelerates placement and optional coarse guidance. Always refill zones and review KiCad DRC before using a routed board.
 
 ## TODO
 
@@ -93,7 +93,7 @@ The proposed edit must preserve connectivity and inherited plan constraints, clo
 
 ## Verified routing plans
 
-Use `plan` to reroute named nets without discarding the rest of the board. This opt-in solver needs `kicad-cli` and a **new output filename**. It compares refilled input and output in a scratch project. It refuses to publish a candidate with any opens, new errors, new isolated copper, new dangling tracks or vias, or an unmet plan constraint. An existing board error can remain. If the input has no tracks, arcs or vias, any `isolated_copper` finding blocks publication. On a partly routed input, existing islands are allowed only on nets that had no opens in the input refill. If KiCad cannot identify an open net, the check allows no islands. Review the JSON report and the board before manufacturing.
+Use `plan` to reroute named nets without discarding the rest of the board. This opt-in solver needs `kicad-cli` and a **new output filename**. It compares refilled input and output in a scratch project. It refuses to publish a candidate with any opens, new errors, new isolated copper, new dangling tracks or vias, or an unmet plan constraint. When `remaining` reroutes the unlisted nets, a rejected candidate gets one more attempt with those nets in reverse order. An existing board error can remain. If the input has no tracks, arcs or vias, any `isolated_copper` finding blocks publication. On a partly routed input, existing islands are allowed only on nets that had no opens in the input refill. If KiCad cannot identify an open net, the check allows no islands. Review the JSON report and the board before manufacturing.
 
 For example, save this as `usb.json` for the KiCad 10.0.8 StickHub demo:
 
@@ -257,7 +257,7 @@ cargo build --release
   --pitch 0.25 --drc --json
 ```
 
-Ocean strips existing tracks and vias. Use a separate output path. It negotiates the whole board: the search reserves wires on their own layers and through drills across the stack, and nets compete for space. Each round charges more for cells with repeated conflicts. The final pass only accepts uncontested paths. `--rounds` sets the search limit, default 160. `--pitch` is an upper bound on the fine grid, not a promise of that exact spacing.
+Ocean strips existing tracks and vias. Use a separate output path. It negotiates the whole board: the search reserves wires on their own layers and through drills across the stack, and nets compete for space. Each round charges more for cells with repeated conflicts. The final pass only accepts uncontested paths. Rounds with many nets search up to 16 of them at once on up to eight threads. The result does not depend on the number of threads. `--rounds` sets the search limit, default 160. `--pitch` is an upper bound on the fine grid, not a promise of that exact spacing.
 
 An incomplete route is still a result. Check `failed_connections`. Ocean fails without writing a board if the layer stack is unsupported, the grid would be too large or conflicts remain after the final pass.
 

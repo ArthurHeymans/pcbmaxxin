@@ -1,5 +1,5 @@
 use super::grid::{Cell, Resource, Step};
-use super::{Goal, Grid, Job, Path, Pin, Rules, SearchOrder};
+use super::{Goal, Grid, Job, Net, NetRoute, Path, Pin, Rules, SearchOrder};
 use pcbmaxxin_core::Board;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
@@ -195,30 +195,6 @@ impl Frontier {
     }
 }
 
-// Entering an expensive ring of BGA escapes late in a search can flood
-// the open side of the board first. Start inside the more costly ring.
-// This score orders searches only; legality still comes from Mode::price.
-fn pin_pressure(grid: &Grid, net: u32, pin: Pin) -> u32 {
-    if !pin.mask.is_power_of_two() {
-        return 0;
-    }
-    let layer = pin.mask.trailing_zeros() as usize * grid.area;
-    let (x, y) = (pin.cell % grid.nx, pin.cell / grid.nx);
-    let mut score = 0;
-    // Sample one via diameter in each direction on the dense grid.
-    for row in y.saturating_sub(5)..=(y + 5).min(grid.ny - 1) {
-        for col in x.saturating_sub(5)..=(x + 5).min(grid.nx - 1) {
-            let c = grid.cells[layer + row * grid.nx + col];
-            // Weight a fixed obstruction half as much as an occupied cell
-            // at the initial negotiation price. History dominates later.
-            score += 3 * u32::from(c.owner != 0 && c.owner != net)
-                + 6 * u32::from(c.demand)
-                + u32::from(c.history);
-        }
-    }
-    score
-}
-
 #[derive(Default, Clone)]
 pub(super) struct FixedCenters(BTreeMap<u32, Vec<usize>>);
 
@@ -291,6 +267,11 @@ pub(super) struct Search {
     // Remember one net per XY, not one full grid per supply. Drill and
     // clearance prices still come from the current round.
     plane_at: Vec<Option<(u32, bool)>>,
+    // Stamps of one net's previous route, one bit per cell. Searches that
+    // share a grid leave out their own old copper this way.
+    hidden: Vec<u64>,
+    // Marks cells while collecting a halo. All false between calls.
+    pub(super) stamp: Vec<bool>,
 }
 
 impl Search {
@@ -306,6 +287,8 @@ impl Search {
             own_centers: vec![false; grid.area],
             fixed_centers: FixedCenters::default(),
             plane_at: vec![None; grid.area],
+            hidden: vec![0; grid.cells.len().div_ceil(64)],
+            stamp: vec![false; grid.cells.len()],
         }
     }
 
@@ -351,6 +334,119 @@ impl Search {
             });
         }
     }
+    pub(super) fn hide(&mut self, halo: &[u32], hide: bool) {
+        for &id in halo {
+            let bit = 1 << (id % 64);
+            let word = &mut self.hidden[id as usize / 64];
+            if hide {
+                *word |= bit;
+            } else {
+                *word &= !bit;
+            }
+        }
+    }
+
+    /// The cell without the hidden route.
+    #[inline]
+    pub(super) fn cell(&self, grid: &Grid, id: usize) -> Cell {
+        let mut cell = grid.cells[id];
+        cell.demand -= (self.hidden[id / 64] >> (id % 64) & 1) as u16;
+        cell
+    }
+
+    // Entering an expensive ring of BGA escapes late in a search can flood
+    // the open side of the board first. Start inside the more costly ring.
+    // This score orders searches only; legality still comes from Mode::price.
+    fn pin_pressure(&self, grid: &Grid, net: u32, pin: Pin) -> u32 {
+        if !pin.mask.is_power_of_two() {
+            return 0;
+        }
+        let layer = pin.mask.trailing_zeros() as usize * grid.area;
+        let (x, y) = (pin.cell % grid.nx, pin.cell / grid.nx);
+        let mut score = 0;
+        // Sample one via diameter in each direction on the dense grid.
+        for row in y.saturating_sub(5)..=(y + 5).min(grid.ny - 1) {
+            for col in x.saturating_sub(5)..=(x + 5).min(grid.nx - 1) {
+                let c = self.cell(grid, layer + row * grid.nx + col);
+                // Weight a fixed obstruction half as much as an occupied cell
+                // at the initial negotiation price. History dominates later.
+                score += 3 * u32::from(c.owner != 0 && c.owner != net)
+                    + 6 * u32::from(c.demand)
+                    + u32::from(c.history);
+            }
+        }
+        score
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn route_tasks(
+        &mut self,
+        grid: &Grid,
+        board: &Board,
+        rules: &Rules,
+        net: &Net,
+        tasks: &[usize],
+        mode: Mode,
+        reverse: bool,
+    ) -> (Vec<Path>, Vec<(usize, RouteFailure)>) {
+        let grid = grid.for_net(net.id);
+        let mut paths = Vec::new();
+        let mut failures = Vec::new();
+        for &index in tasks {
+            let mut task = net.tasks[index];
+            let mut attempt =
+                |job: &Job| self.route_from_checked(grid, board, rules, job, mode, reverse, &[]);
+            let result = attempt(&task).or_else(|err| {
+                if task.crossover.take().is_some() {
+                    attempt(&task)
+                } else {
+                    Err(err)
+                }
+            });
+            match result {
+                Ok(mut path) => {
+                    path.task = index;
+                    // Within one net only drill separation matters, at the
+                    // size of the net's own via.
+                    self.reserve(grid, &path, true);
+                    paths.push(path);
+                }
+                Err(err) => failures.push((index, err)),
+            }
+        }
+        for p in &paths {
+            self.reserve(grid, p, false);
+        }
+        (paths, failures)
+    }
+
+    pub(super) fn stamp_paths(&mut self, grid: &Grid, net: u32, paths: Vec<Path>) -> NetRoute {
+        // Each observer sees the net's own width and via with the larger
+        // of the two clearances.
+        let source = grid.view_of(net);
+        let halos = grid.views().map(|observer| self.stamp(observer, source, &paths)).collect();
+        NetRoute { paths, halos, failures: Vec::new() }
+    }
+
+    pub(super) fn stamp(&mut self, grid: &Grid, source: usize, paths: &[Path]) -> Vec<u32> {
+        let mut halo = Vec::new();
+        for p in paths {
+            let mut previous = None;
+            for cell in p.used() {
+                grid.source_halo(source, cell, previous.replace(cell), |i| {
+                    if !self.stamp[i] {
+                        self.stamp[i] = true;
+                        halo.push(i as u32);
+                    }
+                });
+            }
+        }
+        for &i in &halo {
+            self.stamp[i as usize] = false;
+        }
+        halo
+    }
+
     #[inline]
     fn step(&mut self, from: usize, to: usize, cost: u32, heuristic: u32) {
         // `u32::MAX` is the unseen sentinel, so saturated intermediate costs
@@ -419,8 +515,8 @@ impl Search {
         }
         let reverse = match (rules.order, mode, job.goal) {
             (SearchOrder::EscapeDenseArray, Mode::Negotiate(_), Goal::Pin(other)) => {
-                let a = pin_pressure(grid, job.net, job.start);
-                let b = pin_pressure(grid, job.net, other);
+                let a = self.pin_pressure(grid, job.net, job.start);
+                let b = self.pin_pressure(grid, job.net, other);
                 // Preserve both directions when the difference is smaller
                 // than five orthogonal steps.
                 if a.abs_diff(b) > 50 { b > a } else { reverse }
@@ -457,7 +553,7 @@ impl Search {
             let id = start.cell + area * layer;
             if start.mask & (1 << layer) != 0
                 && !grid.solid[start.cell]
-                && mode.price(id, grid.cells[id], net).is_some()
+                && mode.price(id, self.cell(grid, id), net).is_some()
             {
                 self.step(u32::MAX as usize, id, 0, 0);
                 seeded = true;
@@ -465,7 +561,7 @@ impl Search {
         }
         for &id in connected {
             let xy = id % area;
-            if !blocked(id / area) && mode.price(id, grid.cells[id], net).is_some() {
+            if !blocked(id / area) && mode.price(id, self.cell(grid, id), net).is_some() {
                 self.step(u32::MAX as usize, id, 0, estimate(xy % nx, xy / nx));
                 seeded = true;
             }
@@ -478,7 +574,7 @@ impl Search {
         if let Goal::Pin(pin) = goal
             && !(0..grid.layers.len()).any(|layer| {
                 let id = pin.cell + area * layer;
-                pin.mask & (1 << layer) != 0 && mode.price(id, grid.cells[id], net).is_some()
+                pin.mask & (1 << layer) != 0 && mode.price(id, self.cell(grid, id), net).is_some()
             })
         {
             return Err(RouteFailure::Unreachable);
@@ -529,7 +625,7 @@ impl Search {
             } else if reuse {
                 Some(0)
             } else if self.own_holes[xy] == 0 {
-                mode.price(grid.holes + xy, grid.cells[grid.holes + xy], net)
+                mode.price(grid.holes + xy, self.cell(grid, grid.holes + xy), net)
                     .map(|p| p.saturating_mul(via_penalty))
             } else {
                 None
@@ -568,7 +664,7 @@ impl Search {
                             let v = other * area + xy;
                             let cost = g.saturating_add(price).saturating_add(via_cost);
                             if cost < self.cost[v]
-                                && let Some(extra) = mode.price(v, grid.cells[v], net)
+                                && let Some(extra) = mode.price(v, self.cell(grid, v), net)
                             {
                                 self.step(id, v, cost.saturating_add(extra), estimate(x, y));
                             }
@@ -627,7 +723,7 @@ impl Search {
                 } else {
                     0
                 };
-                let Some(price) = mode.price(next, grid.cells[next], net) else {
+                let Some(price) = mode.price(next, self.cell(grid, next), net) else {
                     continue;
                 };
                 let separation = match mode {

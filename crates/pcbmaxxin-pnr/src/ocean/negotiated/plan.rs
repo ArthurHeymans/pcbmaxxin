@@ -422,10 +422,20 @@ struct Stages {
     repair: f64,
 }
 
+/// How one candidate for the whole plan is routed.
+#[derive(Clone, Copy, PartialEq)]
+enum Attempt {
+    First,
+    /// Tune pairs and buses at the other end.
+    Retune,
+    /// Route the unlisted nets in reverse order.
+    ReverseRemainder,
+}
+
 struct Pass<'a> {
     rounds: usize,
     plan: &'a Plan,
-    placement: tune::Placement,
+    attempt: Attempt,
     stages: &'a mut Stages,
     mode: Mode,
 }
@@ -457,7 +467,11 @@ fn group(
     ids: &HashSet<u32>,
     pass: &mut Pass<'_>,
 ) -> Result<Routed> {
-    let (rounds, plan, placement) = (pass.rounds, pass.plan, pass.placement);
+    let (rounds, plan) = (pass.rounds, pass.plan);
+    let placement = match pass.attempt {
+        Attempt::First | Attempt::ReverseRemainder => tune::Placement::First,
+        Attempt::Retune => tune::Placement::Opposite,
+    };
     let build = Instant::now();
     let mut solver =
         Solver::new(board, rules).ok_or("unsupported layer stack or grid too large")?;
@@ -494,6 +508,9 @@ fn group(
     let mut nets = selected_requests(&solver.grid, board, rules, |id| {
         ids.contains(&id) == task.is_some()
     });
+    if task.is_none() && pass.attempt == Attempt::ReverseRemainder {
+        nets.reverse();
+    }
     if let Some(t) = task {
         if nets.len() != ids.len() {
             let missing: Vec<_> = t
@@ -936,7 +953,7 @@ fn local(
         &mut Pass {
             rounds,
             plan,
-            placement: tune::Placement::First,
+            attempt: Attempt::First,
             stages: &mut stages,
             mode: Mode::Complete,
         },
@@ -968,14 +985,14 @@ pub fn run(input: &Path, spec: &Path, scratch: &Path, rounds: usize) -> Result<(
         .collect::<Vec<_>>();
     // Defer baseline DRC until local geometry accepts a candidate.
     let mut before = None;
-    let mut route = |prepared: &mut Prepared<'_>, placement| -> Result<_> {
+    let mut route = |prepared: &mut Prepared<'_>, attempt| -> Result<_> {
         let mut stitches = 0;
         let routing = Instant::now();
         let seeded = prepared.route(
             &mut Pass {
                 rounds,
                 plan: &plan,
-                placement,
+                attempt,
                 stages: &mut stages,
                 mode: Mode::Complete,
             },
@@ -1026,45 +1043,53 @@ pub fn run(input: &Path, spec: &Path, scratch: &Path, rounds: usize) -> Result<(
             stages.repair += repair.elapsed().as_secs_f64();
         }
         let reference = before.as_ref().unwrap();
-        let valid = checked.validate_plan(reference, baseline).and_then(|()| {
-            match plan.remaining {
-                Remaining::RouteExcept(_) => checked.reject_new_findings(reference),
-                Remaining::Keep | Remaining::Route => Ok(()),
+        let judge = || -> Result<Vec<_>> {
+            checked.validate_plan(reference, baseline)?;
+            if matches!(plan.remaining, Remaining::RouteExcept(_)) {
+                checked.reject_new_findings(reference)?;
             }
-        });
-        Ok((seeded, route_seconds, stitches, checked, valid))
+            if plan.tasks.is_empty() {
+                return Ok(Vec::new());
+            }
+            // Unlisted copper shapes the pours that named tasks refer to.
+            let refilled = Board::load(scratch)?;
+            plan.tasks.iter().map(|t| t.measure(&refilled)).collect()
+        };
+        let judged = judge();
+        Ok((seeded, route_seconds, stitches, checked, judged))
     };
     let mut attempt = |prepared: &mut Prepared<'_>| -> Result<_> {
-        let try_other_end = plan.remaining == Remaining::Keep
-            && plan
-                .tasks
-                .iter()
-                .any(|t| matches!(t.route, Route::Pair { .. } | Route::Bus { .. }));
-        let retry = try_other_end.then(|| prepared.board.clone());
-        let (mut seeded, mut route_seconds, mut stitches, mut checked, mut valid) =
-            route(prepared, tune::Placement::First)?;
-        if checked.report.unconnected_count > 0
-            && let Some(other) = retry
-        {
-            eprintln!(
-                "[plan] {} opens after refill, trying alternate tuning locations",
-                checked.report.unconnected_count
-            );
+        let next = if plan.remaining != Remaining::Keep {
+            Some(Attempt::ReverseRemainder)
+        } else {
+            let tuned = |t: &Task| matches!(t.route, Route::Pair { .. } | Route::Bus { .. });
+            plan.tasks.iter().any(tuned).then_some(Attempt::Retune)
+        };
+        let retry = next.map(|next| (next, prepared.board.clone()));
+        let (mut seeded, mut route_seconds, mut stitches, mut checked, mut judged) =
+            route(prepared, Attempt::First)?;
+        let opens = checked.report.unconnected_count;
+        let rejected = |next| match next {
+            Attempt::First => false,
+            Attempt::Retune => opens > 0,
+            Attempt::ReverseRemainder => judged.is_err(),
+        };
+        if let Some((next, other)) = retry.filter(|&(next, _)| rejected(next)) {
+            match (&judged, next) {
+                (Err(reason), Attempt::ReverseRemainder) => {
+                    eprintln!("[plan] {reason}, trying the unlisted nets in reverse order");
+                }
+                _ => eprintln!("[plan] {opens} opens after refill, trying alternate tuning locations"),
+            }
             prepared.board = other;
-            let (count, elapsed, added, report, result) = route(prepared, tune::Placement::Opposite)?;
+            let (count, elapsed, added, report, result) = route(prepared, next)?;
             stitches = added;
-            valid = result;
+            judged = result;
             route_seconds += elapsed;
             seeded = count;
             checked = report;
         }
-        valid?;
-        let tasks = if plan.tasks.is_empty() {
-            Vec::new()
-        } else {
-            let refilled = Board::load(scratch)?;
-            plan.tasks.iter().map(|t| t.measure(&refilled)).collect::<Result<Vec<_>>>()?
-        };
+        let tasks = judged?;
         Ok((seeded, route_seconds, stitches, checked.report, tasks))
     };
     // Try fixed placement first. Never reuse old routes or search indices
