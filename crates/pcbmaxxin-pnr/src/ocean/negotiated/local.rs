@@ -340,12 +340,27 @@ impl Candidate {
         Ok(reused)
     }
 
+    fn freeze_net_leads(&self, grid: &mut Grid, rules: &Rules, target: u32) {
+        for n in &self.nets {
+            if n.id == target {
+                for lead in &n.leads {
+                    grid.freeze_leads(rules, &lead.segments);
+                }
+            } else {
+                for lead in n.used_leads() {
+                    grid.freeze_leads(rules, &lead.segments);
+                }
+            }
+        }
+    }
+
     // A guide can cross existing tracks at a price. It only selects the
     // editable cells; the real solve starts over against fixed obstacles.
     fn guide_solver<'a>(&'a self, scope: &'a RoutingScope, net: u32) -> Option<Solver<'a>> {
         let mut solver = Solver::new_in(&self.board, scope, None)?;
         let grid = &mut solver.grid;
         grid.freeze_repairs(scope.rules(), &self.repairs);
+        self.freeze_net_leads(grid, scope.rules(), net);
         for n in &self.nets {
             if n.id == net {
                 islands::reserve(grid, n.id, n.route.used());
@@ -408,6 +423,7 @@ impl Candidate {
         let mut solver = Solver::new_in(&self.board, scope, None)?;
         let grid = &mut solver.grid;
         grid.freeze_repairs(rules, &self.repairs);
+        self.freeze_net_leads(grid, rules, gap.net);
         gap.region.restrict(grid, gap, margin);
         let mut work = Vec::new();
         let mut mapping = Vec::new();
@@ -529,6 +545,7 @@ impl Candidate {
                     id: n.id,
                     routable: (0..tasks.len()).collect(),
                     tasks,
+                    leads: Vec::new(),
                     route: NetRoute::default(),
                     contested: 0,
                 });

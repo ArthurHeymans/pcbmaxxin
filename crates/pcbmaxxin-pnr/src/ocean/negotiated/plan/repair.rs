@@ -677,6 +677,7 @@ impl Window<'_> {
                 id,
                 routable: (0..tasks.len()).collect(),
                 tasks,
+                leads: Vec::new(),
                 route: Default::default(),
                 contested: 0,
             })

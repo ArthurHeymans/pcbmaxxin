@@ -69,13 +69,13 @@ struct Artwork {
 
 /// Widths are limited only here; the centreline already passed the
 /// router's own checks.
-struct Surroundings {
+pub(super) struct Surroundings {
     art: Vec<Artwork>,
     edge: f64,
 }
 
 impl Surroundings {
-    fn new(board: &Board, rules: &Rules) -> Self {
+    pub(super) fn new(board: &Board, rules: &Rules) -> Self {
         let art = board
             .copper_graphics()
             .into_iter()
@@ -122,47 +122,110 @@ impl Surroundings {
     }
 }
 
+/// Whether input board copper stays fixed as an obstacle when checking
+/// segment clearance.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::ocean::negotiated) enum CopperScope {
+    /// Whole-board route that discards prior board copper before emitting.
+    StripInput,
+    /// Selective or incremental route where existing board copper stays fixed.
+    RetainInput,
+}
+
+/// Segment clearance oracle combining pads, custom pad extents, optional
+/// retained copper, artwork/mask openings, board edges, and keepouts.
+pub(super) struct SegmentSpace<'a> {
+    board: &'a Board,
+    circuit: Circuit<'a>,
+    obstacles: crate::ocean::copper::Obstacles,
+    around: &'a Surroundings,
+}
+
+impl<'a> SegmentSpace<'a> {
+    pub(super) fn new(
+        board: &'a Board,
+        rules: &Rules,
+        layers: &'a [String],
+        polygons: &BTreeMap<(usize, usize), Rect>,
+        around: &'a Surroundings,
+        scope: CopperScope,
+    ) -> Self {
+        let mut circuit = Circuit::for_preview(board, layers, &[], rules);
+        if scope == CopperScope::RetainInput {
+            circuit.lock(&board.segments, &board.vias);
+        }
+        for (fi, fp) in board.footprints.iter().enumerate() {
+            for (pi, pad) in fp.pads.iter().enumerate() {
+                let rect = polygons.get(&(fi, pi)).copied().or_else(|| {
+                    let [x, y] = pad.polygon_half_size;
+                    (x > 0. || y > 0.).then_some(Rect {
+                        x0: -x,
+                        y0: -y,
+                        x1: x,
+                        y1: y,
+                    })
+                });
+                if let Some(rect) = rect {
+                    circuit.lock_pad_extent(fp, pad, rect, rules);
+                }
+            }
+        }
+        let obstacles = circuit.obstacle_index();
+        Self {
+            board,
+            circuit,
+            obstacles,
+            around,
+        }
+    }
+
+    pub(super) fn room(&self, s: &TrackSegment, margin: f64) -> f64 {
+        self.obstacles
+            .room(&self.circuit, s, margin)
+            .min(self.around.room(self.board, s) - margin)
+    }
+
+    pub(super) fn keepout_blocked(&self, s: &TrackSegment, radius: f64) -> bool {
+        self.board.keepouts.iter().any(|ko| {
+            ko.no_tracks
+                && ko.matches_layer(&s.layer)
+                && ko.intersects_segment((s.x0, s.y0), (s.x1, s.y1), radius)
+        })
+    }
+
+    pub(super) fn fits(&self, s: &TrackSegment, margin: f64) -> bool {
+        let half = s.width * 0.5;
+        self.room(s, margin) >= half && !self.keepout_blocked(s, half + margin)
+    }
+}
+
 /// Propose wider copper for one net against the current board.
 fn propose(
     board: &Board,
     rules: &Rules,
-    around: &Surroundings,
     polygons: &BTreeMap<(usize, usize), Rect>,
+    around: &Surroundings,
     net: u32,
     target: f64,
     tracks: &[(usize, TrackSegment)],
 ) -> Vec<Edit> {
     let layers: Vec<_> = board.copper_layers.iter().map(|l| l.name.clone()).collect();
-    let mut circuit = Circuit::for_preview(board, &layers, &[], rules);
-    circuit.lock(&board.segments, &board.vias);
-    for (fi, fp) in board.footprints.iter().enumerate() {
-        for (pi, pad) in fp.pads.iter().enumerate() {
-            let rect = polygons.get(&(fi, pi)).copied().or_else(|| {
-                let [x, y] = pad.polygon_half_size;
-                (x > 0. || y > 0.).then_some(Rect { x0: -x, y0: -y, x1: x, y1: y })
-            });
-            if let Some(rect) = rect {
-                circuit.lock_pad_extent(fp, pad, rect, rules);
-            }
-        }
-    }
-    let obstacles = circuit.obstacle_index();
+    let space = SegmentSpace::new(
+        board,
+        rules,
+        &layers,
+        polygons,
+        around,
+        CopperScope::RetainInput,
+    );
     let width_at = |s: &TrackSegment| {
         let wide = TrackSegment { width: target, ..s.clone() };
-        let half = obstacles
-            .room(&circuit, &wide, MARGIN_MM)
-            .min(around.room(board, s) - MARGIN_MM);
+        let half = space.room(&wide, MARGIN_MM);
         // Snap down from the target, so an unobstructed track reaches it.
         let missing = ((target - 2. * half).max(0.) / STEP_MM - 1e-9).ceil().max(0.);
         let mut width = (target - missing * STEP_MM).max(s.width);
         // Keepouts answer yes or no rather than giving a distance.
-        while width > s.width
-            && board.keepouts.iter().any(|ko| {
-                ko.no_tracks
-                    && ko.matches_layer(&s.layer)
-                    && ko.intersects_segment((s.x0, s.y0), (s.x1, s.y1), width / 2. + MARGIN_MM)
-            })
-        {
+        while width > s.width && space.keepout_blocked(s, width / 2. + MARGIN_MM) {
             width = (width - STEP_MM).max(s.width);
         }
         width
@@ -265,13 +328,13 @@ pub fn widen(input: &Board, project: &Path, targets: &Targets) -> Result<(Board,
         .enumerate()
         .filter(|(i, _)| !locked.contains(i))
         .collect();
-    let around = Surroundings::new(&board, &rules);
     let polygons = polygon_boxes(&board, rules.pitch);
+    let around = Surroundings::new(&board, &rules);
     // Later nets see the widened copper of earlier ones.
     let mut edits: Vec<Edit> = Vec::new();
     for &(net, _, target) in &wanted {
         let current = apply(&board, &edits)?;
-        edits.extend(propose(&current, &rules, &around, &polygons, net, target, &tracks));
+        edits.extend(propose(&current, &rules, &polygons, &around, net, target, &tracks));
     }
     let mut kept: Vec<Edit> = Vec::new();
     let mut result = board.clone();

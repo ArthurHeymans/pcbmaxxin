@@ -601,6 +601,22 @@ fn group_once(
     let mut nets = selected_requests(&solver.grid, board, rules, |id| {
         ids.contains(&id) == task.is_some()
     });
+    let may_lead = task.is_none_or(|t| {
+        t.width_mm.is_none()
+            && t.microstrip.is_none()
+            && matches!(
+                t.route,
+                Route::Signal { .. } | Route::Group { .. } | Route::Power { .. }
+            )
+    });
+    if may_lead {
+        super::quality::access::leads(
+            &mut solver,
+            &mut nets,
+            super::quality::access::LeadMode::TrappedOnly,
+            super::quality::access::CopperScope::RetainInput,
+        );
+    }
     if task.is_none() && pass.attempt == Attempt::ReverseRemainder {
         nets.reverse();
     }
@@ -740,6 +756,7 @@ fn group_once(
         if missing != 0 {
             eprintln!("[plan] {}: {missing} branches left to pours and repair", board.net_name_by_id[&n.id]);
         }
+        n.extend_used_leads(&mut tracks);
         let mut edges = super::Edges::new(&n.route.paths);
         for path in &n.route.paths {
             path.emit(n.id, &solver.grid, &mut tracks, &mut vias, &mut edges);
