@@ -168,7 +168,7 @@ impl Task {
             if !(1..=10_000).contains(&cost) {
                 return Err("via_cost must be 1..10000".into());
             }
-            rules.via_steps = cost;
+            rules.via_cost = super::ViaCost::Length(f64::from(cost) * rules.pitch / 10.);
         }
         Ok(rules)
     }
@@ -441,6 +441,8 @@ struct Pass<'a> {
     attempt: Attempt,
     stages: &'a mut Stages,
     mode: Mode,
+    /// Whether post-route via reduction may run on this attempt.
+    polish: bool,
     /// Kept clear for pours that earlier attempts cut apart.
     necks: &'a [super::islands::Neck],
 }
@@ -452,6 +454,8 @@ struct Routed {
     connected: usize,
     /// Only `Mode::Remainder` can leave any.
     missing: usize,
+    /// Whether post-route via reduction modified any net.
+    polished: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -551,6 +555,7 @@ fn group(
         }
     }
     let mut seeded = 0;
+    let mut polished = false;
     if let Some(Task {
         route: Route::Pair { gap_mm, .. },
         ..
@@ -584,6 +589,41 @@ fn group(
             solver.negotiate(&mut nets, rounds, &PlaneFeedback::default(), None);
         }
         solver.straighten(&mut nets);
+        let may_polish = pass.polish
+            && rules.via_cost == super::ViaCost::Default
+            && pass.mode != Mode::LayPair
+            && task.is_none_or(|t| {
+                matches!(t.route, Route::Signal { .. } | Route::Group { .. })
+                    && t.timing.is_none()
+                    && t.reference.is_none()
+                    && t.microstrip.is_none()
+                    && t.corridor_mm.is_none()
+            })
+            && nets.iter().all(|n| n.conflicts(&solver.grid).next().is_none());
+        if may_polish {
+            let (scope, watched) = if task.is_some() {
+                (
+                    super::quality::polish::Scope::AllSelected,
+                    super::quality::pair_nets(board, rules),
+                )
+            } else {
+                (
+                    super::quality::polish::Scope::SignalsOnly,
+                    super::quality::watched(board, rules, &[]),
+                )
+            };
+            polished = super::quality::polish::optimize(
+                &mut solver,
+                &mut nets,
+                &watched,
+                scope,
+                super::quality::polish::Topology::ExportOnly,
+                super::quality::polish::Policy::PerVia {
+                    mm_per_via: 20.,
+                    via_mm: 25.,
+                },
+            );
+        }
     }
     if let Some(t) = task
         && let Route::Pair { max_skew_mm, .. } | Route::Bus { max_skew_mm, .. } = &t.route
@@ -700,7 +740,7 @@ fn group(
         t.geometry(board)?;
     }
     pass.stages.local_check += check.elapsed().as_secs_f64();
-    Ok(Routed { seeded, connected, missing })
+    Ok(Routed { seeded, connected, missing, polished })
 }
 
 /// Route a named task, looking between the usual grid lines when its nets
@@ -940,9 +980,10 @@ impl Prepared<'_> {
         &mut self,
         pass: &mut Pass<'_>,
         mut cache: Option<&mut session::Prefix>,
-    ) -> Result<usize> {
+    ) -> Result<(usize, bool)> {
         let board = &mut self.board;
         let mut seeded = 0;
+        let mut polished = false;
         let initial = (board.segments.len(), board.vias.len());
         for (i, (task, ids, rules)) in self.groups.iter().enumerate() {
             if let Some(done) = cache.as_ref().and_then(|c| c.get(i)) {
@@ -951,23 +992,26 @@ impl Prepared<'_> {
                 continue;
             }
             let (s, v) = (board.segments.len(), board.vias.len());
-            let count = named(board, rules, task, ids, pass)?.seeded;
-            seeded += count;
+            let routed = named(board, rules, task, ids, pass)?;
+            seeded += routed.seeded;
+            polished |= routed.polished;
             if let Some(ref mut c) = cache {
                 c.push(std::sync::Arc::new(session::Delta {
                     tracks: board.segments[s..].to_vec(),
                     vias: board.vias[v..].to_vec(),
-                    seeded: count,
+                    seeded: routed.seeded,
                 }));
             }
         }
         if pass.plan.remaining != Remaining::Keep {
-            seeded += group(board, &self.base, None, &self.selected, pass)?.seeded;
+            let routed = group(board, &self.base, None, &self.selected, pass)?;
+            seeded += routed.seeded;
+            polished |= routed.polished;
         }
         if (board.segments.len(), board.vias.len()) == initial {
             return Err("no copper routed".into());
         }
-        Ok(seeded)
+        Ok((seeded, polished))
     }
 }
 
@@ -983,25 +1027,50 @@ fn local(
     prepared: &mut Prepared<'_>,
     plan: &Plan,
     rounds: usize,
-    cache: Option<&mut session::Prefix>,
+    mut cache: Option<&mut session::Prefix>,
     start: Instant,
 ) -> Result<Value> {
     if !plan.stitch_nets.is_empty() {
         return Err("stitch_nets requires a KiCad refill; use plan instead of preview".into());
     }
-    let reused = cache.as_ref().map_or(0, |c| c.len());
+    let mut reused = cache.as_ref().map_or(0, |c| c.len());
     let mut stages = Stages::default();
-    let seeded = prepared.route(
+    let original = prepared.board.clone();
+    let seeded = match prepared.route(
         &mut Pass {
             rounds,
             plan,
             attempt: Attempt::First,
             stages: &mut stages,
             mode: Mode::Complete,
+            polish: true,
             necks: &[],
         },
-        cache,
-    )?;
+        cache.as_deref_mut(),
+    ) {
+        Ok((seeded, _)) => seeded,
+        Err(_) => {
+            prepared.board = original;
+            if let Some(prefix) = cache.as_deref_mut() {
+                prefix.clear();
+            }
+            reused = 0;
+            prepared
+                .route(
+                    &mut Pass {
+                        rounds,
+                        plan,
+                        attempt: Attempt::First,
+                        stages: &mut stages,
+                        mode: Mode::Complete,
+                        polish: false,
+                        necks: &[],
+                    },
+                    cache,
+                )?
+                .0
+        }
+    };
     let tasks = plan
         .tasks
         .iter()
@@ -1016,6 +1085,7 @@ fn local(
 struct Candidate {
     board: Board,
     seeded: usize,
+    polished: bool,
     route_seconds: f64,
     stitches: usize,
     checked: crate::drc::Checked,
@@ -1041,7 +1111,11 @@ pub fn run(input: &Path, spec: &Path, scratch: &Path, rounds: usize) -> Result<(
     // Defer baseline DRC until local geometry accepts a candidate.
     let mut before = None;
     // Leaves `prepared` as it was, whether or not a route is found.
-    let mut route = |prepared: &mut Prepared<'_>, attempt, necks: &[super::islands::Neck]| -> Result<Candidate> {
+    let mut route = |prepared: &mut Prepared<'_>,
+                     attempt,
+                     polish: bool,
+                     necks: &[super::islands::Neck]|
+     -> Result<Candidate> {
         let mut stitches = 0;
         let fixed = prepared.board.clone();
         let routing = Instant::now();
@@ -1052,12 +1126,13 @@ pub fn run(input: &Path, spec: &Path, scratch: &Path, rounds: usize) -> Result<(
                 attempt,
                 stages: &mut stages,
                 mode: Mode::Complete,
+                polish,
                 necks,
             },
             None,
         );
         let mut candidate = std::mem::replace(&mut prepared.board, fixed);
-        let seeded = routed?;
+        let (seeded, polished) = routed?;
         let route_seconds = routing.elapsed().as_secs_f64();
         let board = &mut candidate;
         let check = Instant::now();
@@ -1135,45 +1210,109 @@ pub fn run(input: &Path, spec: &Path, scratch: &Path, rounds: usize) -> Result<(
                 ));
             }
         }
-        Ok(Candidate { board: candidate, seeded, route_seconds, stitches, checked, judged, wanted })
+        Ok(Candidate { board: candidate, seeded, polished, route_seconds, stitches, checked, judged, wanted })
     };
     let mut attempt = |prepared: &mut Prepared<'_>| -> Result<Candidate> {
-        let tuned = |t: &Task| matches!(t.route, Route::Pair { .. } | Route::Bus { .. });
-        let mut best = route(prepared, Attempt::First, &[])?;
-        // Tuning elsewhere only helps against opens.
-        let fallback = if plan.remaining != Remaining::Keep {
-            Some(Attempt::ReverseRemainder)
-        } else {
-            (best.checked.report.unconnected_count > 0 && plan.tasks.iter().any(tuned)).then_some(Attempt::Retune)
-        };
-        let mut necks: Vec<super::islands::Neck> = Vec::new();
-        for _ in 0..POUR_RETRIES {
-            let (Err(reason), false) = (&best.judged, best.wanted.is_empty()) else { break };
-            eprintln!("[plan] {reason}, reserving {} necks", best.wanted.len());
-            let tracks = &best.board.segments[prepared.board.segments.len()..];
-            let vias = &best.board.vias[prepared.board.vias.len()..];
-            for neck in &mut necks {
-                neck.held &= !neck.crossed(tracks, vias);
-            }
-            necks.append(&mut best.wanted);
-            match route(prepared, Attempt::First, &necks) {
-                Ok(next) => best = Candidate { route_seconds: best.route_seconds + next.route_seconds, ..next },
-                Err(error) => {
-                    eprintln!("[plan] {error}");
+        fn retry_pours(
+            prepared: &mut Prepared<'_>,
+            best: &mut Candidate,
+            limit: usize,
+            mut step: impl FnMut(&mut Prepared<'_>, &[super::islands::Neck]) -> Result<Candidate>,
+        ) {
+            let mut necks: Vec<super::islands::Neck> = Vec::new();
+            for _ in 0..limit {
+                let (Err(reason), false) = (&best.judged, best.wanted.is_empty()) else {
                     break;
+                };
+                eprintln!("[plan] {reason}, reserving {} necks", best.wanted.len());
+                let tracks = &best.board.segments[prepared.board.segments.len()..];
+                let vias = &best.board.vias[prepared.board.vias.len()..];
+                for neck in &mut necks {
+                    neck.held &= !neck.crossed(tracks, vias);
+                }
+                necks.append(&mut best.wanted);
+                match step(prepared, &necks) {
+                    Ok(next) => {
+                        *best = Candidate {
+                            route_seconds: best.route_seconds + next.route_seconds,
+                            ..next
+                        };
+                    }
+                    Err(error) => {
+                        eprintln!("[plan] {error}");
+                        break;
+                    }
                 }
             }
         }
-        if let (Err(reason), Some(next)) = (&best.judged, fallback) {
-            let how = match next {
-                Attempt::Retune => "alternate tuning locations",
-                _ => "the unlisted nets in reverse order",
+        fn finish_unpolished(
+            plan: &Plan,
+            prepared: &mut Prepared<'_>,
+            mut best: Candidate,
+            mut step: impl FnMut(&mut Prepared<'_>, Attempt, &[super::islands::Neck]) -> Result<Candidate>,
+        ) -> Result<Candidate> {
+            let tuned = |t: &Task| matches!(t.route, Route::Pair { .. } | Route::Bus { .. });
+            // Tuning elsewhere only helps against opens; capture before pour retries, matching main.
+            let fallback = if plan.remaining != Remaining::Keep {
+                Some(Attempt::ReverseRemainder)
+            } else {
+                (best.checked.report.unconnected_count > 0 && plan.tasks.iter().any(tuned))
+                    .then_some(Attempt::Retune)
             };
-            eprintln!("[plan] {reason}, trying {how}");
-            // This worked without necks before. Do not make it depend on them.
-            let other = route(prepared, next, &[])?;
-            best = Candidate { route_seconds: best.route_seconds + other.route_seconds, ..other };
+            retry_pours(prepared, &mut best, POUR_RETRIES, |p, necks| {
+                step(p, Attempt::First, necks)
+            });
+            if let (Err(reason), Some(next)) = (&best.judged, fallback) {
+                let how = match next {
+                    Attempt::Retune => "alternate tuning locations",
+                    _ => "the unlisted nets in reverse order",
+                };
+                eprintln!("[plan] {reason}, trying {how}");
+                // This worked without necks before. Do not make it depend on them.
+                let other = step(prepared, next, &[])?;
+                best = Candidate {
+                    route_seconds: best.route_seconds + other.route_seconds,
+                    ..other
+                };
+            }
+            Ok(best)
         }
+        // Try via reduction speculatively. If polishing blocks a later task or
+        // fails any KiCad check (pours, DRU rules, etc.), fall back to the full
+        // unpolished attempt so polish can never cost completion or legality.
+        let best = match route(prepared, Attempt::First, true, &[]) {
+            Ok(mut candidate) => {
+                if candidate.judged.is_ok() {
+                    candidate
+                } else if !candidate.polished {
+                    finish_unpolished(&plan, prepared, candidate, |p, a, necks| {
+                        route(p, a, false, necks)
+                    })?
+                } else {
+                    retry_pours(prepared, &mut candidate, POUR_RETRIES / 2, |p, necks| {
+                        route(p, Attempt::First, true, necks)
+                    });
+                    if candidate.judged.is_ok() {
+                        candidate
+                    } else {
+                        eprintln!("[plan] retrying without via reduction");
+                        let prior_seconds = candidate.route_seconds;
+                        let mut plain = route(prepared, Attempt::First, false, &[])?;
+                        plain.route_seconds += prior_seconds;
+                        finish_unpolished(&plan, prepared, plain, |p, a, necks| {
+                            route(p, a, false, necks)
+                        })?
+                    }
+                }
+            }
+            Err(error) => {
+                eprintln!("[plan] {error}; retrying without via reduction");
+                let plain = route(prepared, Attempt::First, false, &[])?;
+                finish_unpolished(&plan, prepared, plain, |p, a, necks| {
+                    route(p, a, false, necks)
+                })?
+            }
+        };
         match best.judged {
             Ok(_) => Ok(best),
             Err(reason) => Err(reason),

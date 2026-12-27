@@ -135,7 +135,7 @@ impl Explore {
                 trials.insert(2.min(trials.len()), focused);
             }
             // Try a cheaper layer transition after the ordinary cuts.
-            let cheaper = (window.rules.via_steps / 3).clamp(1, 10000);
+            let cheaper = (window.rules.via_steps() / 3).clamp(1, 10000);
             let mut alternate = repair.clone();
             alternate.via_cost = Some(cheaper);
             trials.push(alternate);

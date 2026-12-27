@@ -331,7 +331,6 @@ pub(super) fn align_lanes(board: &Board, rules: &Rules, nets: &HashSet<u32>, lay
             found.push(Rules {
                 pitch,
                 lead_phase: phase.map(Some),
-                via_steps: (20. / pitch).round() as u32,
                 tolerance: LANE_TOLERANCE,
                 ..rules.clone()
             });

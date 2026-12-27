@@ -23,11 +23,129 @@ impl Cost {
     }
 }
 
-fn eligible(board: &Board, n: &Net, watched: &HashSet<u32>) -> bool {
+/// Which nets post-route via reduction may revisit.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::ocean::negotiated) enum Scope {
+    /// Whole-board polish: skip power/supply nets by name as well as watched nets.
+    SignalsOnly,
+    /// Selective task polish: allow every explicitly selected non-plane signal net.
+    AllSelected,
+}
+
+/// Whether multi-branch nets may form planar T-junctions (`Order::Tree`).
+/// Branch-level legalization and rescue partition paths by shared drills only,
+/// so callers that repair routes later must keep branches pin-anchored.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::ocean::negotiated) enum Topology {
+    BranchIndependent,
+    ExportOnly,
+}
+
+/// Wire-length and search budget for post-route via reduction.
+#[derive(Clone, Copy)]
+pub(in crate::ocean::negotiated) enum Policy {
+    /// Whole-board `--quality` polish: keep total wire within 4.9% of `limit`.
+    WholeBoard { limit: Option<f64> },
+    /// Per-net via reduction: trade up to `mm_per_via` extra wire (bounded
+    /// relative to net length) per eliminated via at `via_mm` search cost.
+    PerVia { mm_per_via: f64, via_mm: f64 },
+}
+
+struct State {
+    policy: Policy,
+    room: f64,
+    allow_tree: bool,
+}
+
+impl State {
+    fn new(policy: Policy, topology: Topology, total: f64) -> Self {
+        let room = match policy {
+            Policy::WholeBoard { limit } => limit
+                .unwrap_or(total)
+                .mul_add(1.049, -total)
+                .min(total * 0.049)
+                .max(0.),
+            Policy::PerVia { .. } => 0.,
+        };
+        Self {
+            policy,
+            room,
+            allow_tree: topology == Topology::ExportOnly,
+        }
+    }
+
+    fn max_growth(&self, old: Cost, saved: usize) -> f64 {
+        let saved = saved as f64;
+        match self.policy {
+            Policy::WholeBoard { .. } => self.room.min(0.25 * old.mm).min(5. * saved),
+            Policy::PerVia { mm_per_via, .. } => (mm_per_via * saved).min(old.mm * 2. + 10.),
+        }
+    }
+
+    fn exchange_target_limit(&self, old: Cost, saved: usize) -> f64 {
+        match self.policy {
+            Policy::WholeBoard { .. } => 0.25 * old.mm,
+            Policy::PerVia { .. } => self.max_growth(old, saved),
+        }
+    }
+
+    fn blocker_ok(&self, old: Cost, new: Cost) -> bool {
+        let limit = match self.policy {
+            Policy::WholeBoard { .. } => 1.25 * old.mm,
+            Policy::PerVia { mm_per_via, .. } => (1.25 * old.mm).max(old.mm + mm_per_via),
+        };
+        new.vias <= old.vias && new.mm <= limit
+    }
+
+    fn exchange_limit(&self, base_mm: f64, saved: usize) -> f64 {
+        match self.policy {
+            Policy::WholeBoard { .. } => self.room.min(5. * saved as f64),
+            Policy::PerVia { mm_per_via, .. } => (mm_per_via * saved as f64).min(base_mm * 2. + 10.),
+        }
+    }
+
+    fn should_skip(&self, e: &Entry, pass: usize) -> bool {
+        !e.movable
+            || match self.policy {
+                Policy::WholeBoard { .. } => {
+                    e.cost.vias == 0 && (pass != 0 || e.net.tasks.len() == 1)
+                }
+                Policy::PerVia { .. } => e.cost.vias == 0,
+            }
+    }
+
+    fn accepts(&self, old: Cost, new: Cost) -> bool {
+        let improves = match self.policy {
+            Policy::WholeBoard { .. } => new.vias < old.vias || new.mm + 1. < old.mm,
+            Policy::PerVia { .. } => new.vias < old.vias,
+        };
+        improves && new.mm - old.mm <= self.max_growth(old, old.vias.saturating_sub(new.vias))
+    }
+
+    fn spend(&mut self, delta: f64) {
+        if matches!(self.policy, Policy::WholeBoard { .. }) {
+            self.room -= delta;
+        }
+    }
+}
+
+fn eligible(board: &Board, n: &Net, watched: &HashSet<u32>, scope: Scope) -> bool {
+    if watched.contains(&n.id)
+        || n.tasks.len() > 128
+        || n.tasks.len() != n.routable.len()
+        || !n
+            .tasks
+            .iter()
+            .all(|t| t.crossover.is_none() && matches!(t.goal, Goal::Pin(_)))
+    {
+        return false;
+    }
+    if scope == Scope::AllSelected {
+        return true;
+    }
     let name = board.net_name_by_id[&n.id].to_ascii_uppercase();
     let leaf = name.rsplit('/').next().unwrap_or(&name);
-    !watched.contains(&n.id)
-        && !leaf.starts_with(['+', '-'])
+    !leaf.starts_with(['+', '-'])
         && ![
             "GND", "VCC", "VSS", "VDD", "VBUS", "VBAT", "EARTH", "POWER", "PWR", "SHIELD", "VRAW",
             "VCHG", "VADJ", "VPREBIAS",
@@ -36,11 +154,6 @@ fn eligible(board: &Board, n: &Net, watched: &HashSet<u32>) -> bool {
         .any(|key| name.contains(key))
         && !matches!(leaf, "G" | "R")
         && !(leaf.starts_with(|c: char| c.is_ascii_digit()) && leaf.contains('V'))
-        && n.tasks.len() <= 128
-        && n.tasks.len() == n.routable.len()
-        && n.tasks
-            .iter()
-            .all(|t| t.crossover.is_none() && matches!(t.goal, Goal::Pin(_)))
 }
 
 // requests() adds one terminal at a time in Prim order. The first pair
@@ -113,7 +226,10 @@ fn candidate(
     if paths.len() == 1 && matches!(mode, Mode::Legal) {
         paths[0].straighten(grid, n.id);
     }
-    if paths.iter().any(|p| grid.path_clips(&p.nodes)) {
+    if paths
+        .iter()
+        .any(|p| grid.path_clips(&p.nodes) || p.used().any(|id| grid.is_reserved(id)))
+    {
         return None;
     }
     let cost = Cost::of(&solver.grid, n.id, &paths);
@@ -134,11 +250,14 @@ fn exchange(
     entries: &mut [Entry],
     i: usize,
     order: Order,
-    room: f64,
+    state: &State,
 ) -> Option<f64> {
     let target = &entries[i];
     let (cost, route) = candidate(solver, target.net, rules, Mode::Rescue(10), order)?;
-    if cost.vias >= target.cost.vias || cost.mm > target.cost.mm * 1.25 {
+    if cost.vias >= target.cost.vias
+        || cost.mm - target.cost.mm
+            > state.exchange_target_limit(target.cost, target.cost.vias - cost.vias)
+    {
         return None;
     }
     route.occupy(&mut solver.grid, true);
@@ -160,7 +279,7 @@ fn exchange(
     let mut saved = target.cost.vias - cost.vias;
     for &j in &blockers {
         let e = &entries[j];
-        let order = if e.net.tasks.len() > 1 {
+        let order = if state.allow_tree && e.net.tasks.len() > 1 {
             Order::Tree
         } else if matches!(order, Order::Reverse) {
             Order::Reverse
@@ -170,7 +289,7 @@ fn exchange(
         let Some((cost, route)) = candidate(solver, e.net, rules, Mode::Legal, order) else {
             break;
         };
-        if cost.vias > e.cost.vias || cost.mm > 1.25 * e.cost.mm {
+        if !state.blocker_ok(e.cost, cost) {
             break;
         }
         route.occupy(&mut solver.grid, true);
@@ -178,9 +297,9 @@ fn exchange(
         saved += e.cost.vias - cost.vias;
         pending.push((j, cost, route));
     }
+    let base_mm: f64 = pending.iter().map(|&(j, _, _)| entries[j].cost.mm).sum();
     if pending.len() == blockers.len() + 1
-        && delta <= room
-        && delta <= 5. * saved as f64
+        && delta <= state.exchange_limit(base_mm, saved)
         && pending.iter().all(|(j, _, r)| {
             let g = solver.grid.for_net(entries[*j].net.id);
             r.used().all(|id| g.cells[id].demand == 1)
@@ -202,31 +321,112 @@ fn exchange(
     }
 }
 
-// `limit` is the verified baseline length. The caller rejects anything
-// over 1.05 times that, so spend at most 4.9% of it, not of this route.
-pub(super) fn optimize(
+fn run_passes(solver: &mut Solver, rules: &Rules, entries: &mut [Entry], state: &mut State) -> bool {
+    let mut any_changed = false;
+    let exhausted = |solver: &Solver| {
+        solver.search.remaining == 0
+            || solver
+                .search
+                .deadline
+                .is_some_and(|d| Instant::now() >= d)
+    };
+    let orders: &[Order] = if state.allow_tree {
+        &[Order::Forward, Order::Reverse, Order::Tree]
+    } else {
+        &[Order::Forward, Order::Reverse]
+    };
+    for pass in 0..2 {
+        entries.sort_by_key(|e| std::cmp::Reverse(e.cost.vias));
+        let mut changed = false;
+        for e in entries.iter_mut() {
+            if exhausted(solver) {
+                return any_changed;
+            }
+            if state.should_skip(e, pass) {
+                continue;
+            }
+            e.net.route.occupy(&mut solver.grid, false);
+            let old = e.cost;
+            for &order in orders {
+                let Some((cost, route)) = candidate(solver, e.net, rules, Mode::Legal, order)
+                else {
+                    continue;
+                };
+                if cost < e.cost && state.accepts(old, cost) {
+                    e.net.route = route;
+                    e.cost = cost;
+                }
+            }
+            state.spend(e.cost.mm - old.mm);
+            changed |= e.cost != old;
+            any_changed |= e.cost != old;
+            e.net.route.occupy(&mut solver.grid, true);
+        }
+        if !changed {
+            break;
+        }
+    }
+    for i in 0..entries.len() {
+        if exhausted(solver) {
+            return any_changed;
+        }
+        if !entries[i].movable || entries[i].cost.vias == 0 {
+            continue;
+        }
+        let first = if state.allow_tree && entries[i].net.tasks.len() > 1 {
+            Order::Tree
+        } else {
+            Order::Forward
+        };
+        entries[i].net.route.occupy(&mut solver.grid, false);
+        if let Some(delta) = [first, Order::Reverse]
+            .into_iter()
+            .find_map(|order| exchange(solver, rules, entries, i, order, state))
+        {
+            state.spend(delta);
+            any_changed = true;
+        } else {
+            entries[i].net.route.occupy(&mut solver.grid, true);
+        }
+    }
+    any_changed
+}
+
+pub(in crate::ocean::negotiated) fn optimize(
     solver: &mut Solver,
     nets: &mut [Net],
     watched: &HashSet<u32>,
-    limit: Option<f64>,
-) {
+    scope: Scope,
+    topology: Topology,
+    policy: Policy,
+) -> bool {
+    let (via_mm, search_budget) = match policy {
+        Policy::WholeBoard { .. } => (10., 100_000_000),
+        Policy::PerVia { via_mm, .. } => (via_mm, 30_000_000),
+    };
     let mut rules = solver.rules.clone();
-    rules.via_steps = (100. / rules.pitch).round() as u32;
+    rules.via_cost = ViaCost::Length(via_mm);
     rules.expansions = 100_000;
-    solver.search.remaining = 100_000_000;
-    // Negotiation history describes old congestion. Exchanges should price
-    // only actual blockers. Freeze protected copper in every observing view.
-    for cell in solver.grid.banks_mut().flatten() {
-        cell.history = 0;
-    }
+    let saved_remaining = solver.search.remaining;
+    solver.search.remaining = search_budget;
+    // Negotiation history describes old congestion. Keep reserved pour necks,
+    // and temporarily wall off immovable nets so Rescue exchanges cannot cross them.
+    solver.grid.clear_unreserved_history();
+    let mut saved_owners: Vec<(usize, usize, u32)> = Vec::new();
     let mut entries: Vec<_> = nets
         .iter_mut()
         .map(|n| {
-            let movable = eligible(solver.board, n, watched);
+            let movable = eligible(solver.board, n, watched, scope);
             if !movable {
-                for (cells, halo) in solver.grid.banks_mut().zip(&n.route.halos) {
+                for (bank, (cells, halo)) in
+                    solver.grid.banks_mut().zip(&n.route.halos).enumerate()
+                {
                     for &id in halo {
-                        cells[id as usize].owner = grid::WALL;
+                        let cell = &mut cells[id as usize];
+                        if cell.owner != grid::WALL {
+                            saved_owners.push((bank, id as usize, cell.owner));
+                            cell.owner = grid::WALL;
+                        }
                     }
                 }
             }
@@ -238,73 +438,12 @@ pub(super) fn optimize(
         })
         .collect();
     let total = entries.iter().map(|e| e.cost.mm).sum::<f64>();
-    let mut room = limit.unwrap_or(total).mul_add(1.049, -total).min(total * 0.049).max(0.);
-    for pass in 0..2 {
-        entries.sort_by_key(|e| std::cmp::Reverse(e.cost.vias));
-        let mut changed = false;
-        for e in &mut entries {
-            if solver.search.remaining == 0
-                || solver
-                    .search
-                    .deadline
-                    .is_some_and(|d| Instant::now() >= d)
-            {
-                return;
-            }
-            if !e.movable || (e.cost.vias == 0 && (pass != 0 || e.net.tasks.len() == 1)) {
-                continue;
-            }
-            e.net.route.occupy(&mut solver.grid, false);
-            let old = e.cost;
-            for order in [Order::Forward, Order::Reverse, Order::Tree] {
-                let Some((cost, route)) = candidate(solver, e.net, &rules, Mode::Legal, order)
-                else {
-                    continue;
-                };
-                if cost < e.cost
-                    && (cost.vias < old.vias || cost.mm + 1. < old.mm)
-                    && cost.mm - old.mm
-                        <= room
-                            .min(0.25 * old.mm)
-                            .min(5. * (old.vias - cost.vias) as f64)
-                {
-                    e.net.route = route;
-                    e.cost = cost;
-                }
-            }
-            room -= e.cost.mm - old.mm;
-            changed |= e.cost != old;
-            e.net.route.occupy(&mut solver.grid, true);
-        }
-        if !changed {
-            break;
-        }
+    let mut state = State::new(policy, topology, total);
+    let changed = run_passes(solver, &rules, &mut entries, &mut state);
+    let mut banks: Vec<_> = solver.grid.banks_mut().collect();
+    for (bank, id, owner) in saved_owners {
+        banks[bank][id].owner = owner;
     }
-    for i in 0..entries.len() {
-        if solver.search.remaining == 0
-            || solver
-                .search
-                .deadline
-                .is_some_and(|d| Instant::now() >= d)
-        {
-            break;
-        }
-        if !entries[i].movable || entries[i].cost.vias == 0 {
-            continue;
-        }
-        let first = if entries[i].net.tasks.len() > 1 {
-            Order::Tree
-        } else {
-            Order::Forward
-        };
-        entries[i].net.route.occupy(&mut solver.grid, false);
-        if let Some(delta) = [first, Order::Reverse]
-            .into_iter()
-            .find_map(|order| exchange(solver, &rules, &mut entries, i, order, room))
-        {
-            room -= delta;
-        } else {
-            entries[i].net.route.occupy(&mut solver.grid, true);
-        }
-    }
+    solver.search.remaining = saved_remaining;
+    changed
 }

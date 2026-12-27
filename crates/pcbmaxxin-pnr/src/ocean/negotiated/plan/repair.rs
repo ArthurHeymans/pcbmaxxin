@@ -242,7 +242,7 @@ impl Site<'_> {
             if !(1..=10000).contains(&cost) {
                 return Err("via_cost must be 1..10000".into());
             }
-            rules.via_steps = cost;
+            rules.via_cost = super::super::ViaCost::Length(f64::from(cost) * rules.pitch / 10.);
         }
         let requests = selected_requests(&self.grid, board, &rules, |n| {
             n == target || movable.contains(&n)

@@ -260,6 +260,7 @@ pub(super) struct Search {
     // but no new hole may touch the drill clearance of a previous branch.
     own_holes: Vec<u16>,
     own_centers: Vec<bool>,
+    own_center_count: usize,
     // Fixed barrels are already reserved on the grid. Unlike temporary
     // branch reservations they survive the entire local negotiation.
     fixed_centers: FixedCenters,
@@ -285,6 +286,7 @@ impl Search {
             heap: Frontier::default(),
             own_holes: vec![0; grid.area],
             own_centers: vec![false; grid.area],
+            own_center_count: 0,
             fixed_centers: FixedCenters::default(),
             plane_at: vec![None; grid.area],
             hidden: vec![0; grid.cells.len().div_ceil(64)],
@@ -299,6 +301,7 @@ impl Search {
         worker.remaining = self.remaining;
         worker.fixed_centers.clone_from(&self.fixed_centers);
         worker.own_centers.clone_from(&self.own_centers);
+        worker.own_center_count = self.own_center_count;
         worker.own_holes.clone_from(&self.own_holes);
         worker
     }
@@ -321,7 +324,15 @@ impl Search {
 
     pub fn reserve(&mut self, grid: &Grid, path: &Path, enable: bool) {
         for &id in &path.drills {
-            self.own_centers[id - grid.holes] = enable;
+            let slot = &mut self.own_centers[id - grid.holes];
+            if *slot != enable {
+                *slot = enable;
+                if enable {
+                    self.own_center_count += 1;
+                } else {
+                    self.own_center_count -= 1;
+                }
+            }
             grid.halo(id, |i| {
                 if i >= grid.holes {
                     let c = &mut self.own_holes[i - grid.holes];
@@ -538,31 +549,46 @@ impl Search {
         let weight = rules.search.weight;
         let via_penalty = rules.search.via_pressure;
         let blocked = |layer: usize| rules.search.blocked_layers & (1 << layer) != 0;
-        let estimate = |x: usize, y: usize| {
+        let via_steps = rules.via_steps();
+        let has_reuse = self.own_center_count > 0 || self.fixed_centers.0.contains_key(&net);
+        let min_via = if has_reuse {
+            0
+        } else if matches!(mode, Mode::Follow { .. }) {
+            via_steps.saturating_mul(2)
+        } else {
+            via_steps
+        };
+        let estimate = |layer: usize, x: usize, y: usize| {
             target.map_or(0, |(tx, ty)| {
                 let (dx, dy) = (tx.abs_diff(x) as u32, ty.abs_diff(y) as u32);
-                10u32
+                let dist = 10u32
                     .saturating_mul(dx.max(dy))
                     .saturating_add(4u32.saturating_mul(dx.min(dy)))
                     .saturating_mul(weight)
-                    / 10
+                    / 10;
+                let via = match goal {
+                    Goal::Pin(p) if p.mask & (1 << layer) == 0 => min_via,
+                    _ => 0,
+                };
+                dist.saturating_add(via)
             })
         };
         let mut seeded = false;
+        let (sx, sy) = (start.cell % nx, start.cell / nx);
         for layer in 0..grid.layers.len() {
             let id = start.cell + area * layer;
             if start.mask & (1 << layer) != 0
                 && !grid.solid[start.cell]
                 && mode.price(id, self.cell(grid, id), net).is_some()
             {
-                self.step(u32::MAX as usize, id, 0, 0);
+                self.step(u32::MAX as usize, id, 0, estimate(layer, sx, sy));
                 seeded = true;
             }
         }
         for &id in connected {
             let xy = id % area;
             if !blocked(id / area) && mode.price(id, self.cell(grid, id), net).is_some() {
-                self.step(u32::MAX as usize, id, 0, estimate(xy % nx, xy / nx));
+                self.step(u32::MAX as usize, id, 0, estimate(id / area, xy % nx, xy / nx));
                 seeded = true;
             }
         }
@@ -653,9 +679,9 @@ impl Search {
                         let via_cost = if reuse {
                             1
                         } else if matches!(mode, Mode::Follow { .. }) {
-                            rules.via_steps.saturating_mul(2)
+                            via_steps.saturating_mul(2)
                         } else {
-                            rules.via_steps
+                            via_steps
                         };
                         for other in 0..grid.layers.len() {
                             if other == layer || blocked(other) {
@@ -666,7 +692,7 @@ impl Search {
                             if cost < self.cost[v]
                                 && let Some(extra) = mode.price(v, self.cell(grid, v), net)
                             {
-                                self.step(id, v, cost.saturating_add(extra), estimate(x, y));
+                                self.step(id, v, cost.saturating_add(extra), estimate(other, x, y));
                             }
                         }
                     }
@@ -739,7 +765,7 @@ impl Search {
                     cost.saturating_add(price)
                         .saturating_add(step_penalty)
                         .saturating_add(separation),
-                    estimate(u, v),
+                    estimate(layer, u, v),
                 );
             }
         }

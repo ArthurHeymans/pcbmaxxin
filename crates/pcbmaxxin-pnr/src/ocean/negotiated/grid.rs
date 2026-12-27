@@ -1212,6 +1212,18 @@ impl Grid {
         self.reserved.contains(&id)
     }
 
+    /// Clear negotiation history while keeping reserved pour-neck prices intact.
+    pub(super) fn clear_unreserved_history(&mut self) {
+        for (id, cell) in self.cells.iter_mut().enumerate() {
+            if !self.reserved.contains(&id) {
+                cell.history = 0;
+            }
+        }
+        for grid in &mut self.wider {
+            grid.clear_unreserved_history();
+        }
+    }
+
     pub(super) fn restrict_layers(&mut self, allowed: &[String]) {
         for (i, layer) in self.layers.iter().enumerate() {
             if !allowed.is_empty() && !allowed.contains(layer) {
