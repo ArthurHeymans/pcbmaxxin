@@ -5,7 +5,7 @@ use crate::drc::{Checked, DrcReport, Refill, check_routes_until};
 use std::path::Path as File;
 use std::time::Duration;
 
-mod access;
+pub(super) mod access;
 pub(super) mod polish;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -215,17 +215,17 @@ impl Trials<'_> {
             return Ok(None);
         };
         let mut nets = requests(&solver.grid, self.input, rules);
-        let leads = if matches!(attempt, Attempt::PadEnds | Attempt::PadEndsOrdinary) {
-            let leads = access::leads(&solver, &mut nets);
-            if leads.is_empty() {
-                eprintln!("[quality] skipped {attempt:?}: no land needs a lead");
-                return Ok(None);
-            }
-            solver.grid.freeze_leads(rules, &leads);
-            leads
-        } else {
-            Vec::new()
-        };
+        if matches!(attempt, Attempt::PadEnds | Attempt::PadEndsOrdinary)
+            && !access::leads(
+                &mut solver,
+                &mut nets,
+                access::LeadMode::CrowdedAndTrapped,
+                access::CopperScope::StripInput,
+            )
+        {
+            eprintln!("[quality] skipped {attempt:?}: no land needs a lead");
+            return Ok(None);
+        }
         // Every quality candidate must close all nets; fail fast before
         // spending 160 negotiation rounds when static traps remain.
         let trapped = nets
@@ -264,7 +264,7 @@ impl Trials<'_> {
                 polish::Policy::WholeBoard { limit },
             );
         }
-        self.finish(solver, nets, leads, attempt, baseline, started)
+        self.finish(solver, nets, attempt, baseline, started)
     }
 
     // If the fresh route moved a protected net, try improving the legal
@@ -305,7 +305,6 @@ impl Trials<'_> {
         self.finish(
             solver,
             nets,
-            Vec::new(),
             Attempt::PolishOriginal,
             Some(baseline),
             started,
@@ -316,7 +315,6 @@ impl Trials<'_> {
         &self,
         solver: Solver<'_>,
         nets: Vec<Net>,
-        leads: Vec<TrackSegment>,
         attempt: Attempt,
         baseline: Option<&Layout>,
         started: Instant,
@@ -328,14 +326,7 @@ impl Trials<'_> {
             return Ok(None);
         }
         let mut board = self.input.clone();
-        let summary = emit_with_leads(
-            &mut board,
-            &solver.grid,
-            solver.rules,
-            &nets,
-            started,
-            leads,
-        );
+        let summary = emit_routes(&mut board, &solver.grid, solver.rules, &nets, started);
         drop(solver);
         if let Some(old) = baseline
             && (board.vias.len() >= old.board.vias.len()

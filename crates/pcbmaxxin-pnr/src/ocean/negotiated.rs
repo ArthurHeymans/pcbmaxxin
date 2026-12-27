@@ -182,6 +182,7 @@ fn net_selector(pattern: &str) -> Option<Vec<String>> {
 
 struct Resolved {
     classes: NetClasses,
+    non_default: std::sync::Arc<[u32]>,
     pairs: PairClasses,
     targets: widen::Targets,
 }
@@ -315,6 +316,7 @@ impl NetClasses {
             return None;
         }
         let mut exceptions = Vec::new();
+        let mut non_default = Vec::new();
         let mut pairs = PairClasses::new();
         for (&id, name) in &board.net_name_by_id {
             // A class may match as both a wildcard and a regular expression.
@@ -325,6 +327,7 @@ impl NetClasses {
             if id == 0 || hits.is_empty() {
                 continue;
             }
+            non_default.push(id);
             let target = hits.iter().filter(|&&i| tapered[i]).filter_map(|&i| full_width(i));
             if let Some(target) = target.reduce(f64::max).filter(|&w| w > normal.width) {
                 targets.insert(name.clone(), target);
@@ -354,8 +357,14 @@ impl NetClasses {
                 exceptions.push((id, p));
             }
         }
+        non_default.sort_unstable();
         exceptions.sort_unstable_by_key(|&(id, _)| id);
-        Some(Resolved { classes: Self { normal, exceptions: exceptions.into() }, pairs, targets })
+        Some(Resolved {
+            classes: Self { normal, exceptions: exceptions.into() },
+            non_default: non_default.into(),
+            pairs,
+            targets,
+        })
     }
 }
 
@@ -499,6 +508,32 @@ pub(super) enum PlanePolicy {
     Relaxed,
 }
 
+/// Escape-lead policy for elongated surface lands.
+#[derive(Clone, Debug)]
+pub(super) enum PadExits {
+    /// Custom `.kicad_dru` rules exist: disable pad-exit leads.
+    Disabled,
+    /// Only full-width leads (explicit width override or unresolved net classes).
+    FullWidth,
+    /// Default-class nets may neck down to `floor`; any net explicitly assigned
+    /// to a non-Default class (`protected`, sorted by net ID) keeps full width.
+    NeckDefault {
+        floor: f64,
+        protected: std::sync::Arc<[u32]>,
+    },
+}
+
+impl PadExits {
+    pub(super) fn neck_floor_for(&self, net: u32) -> Option<f64> {
+        match self {
+            Self::Disabled | Self::FullWidth => None,
+            Self::NeckDefault { floor, protected } => {
+                protected.binary_search(&net).err().map(|_| *floor)
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Rules {
     search: SearchCosts,
@@ -510,6 +545,7 @@ pub struct Rules {
     pair_gap: Option<f64>,
     annulus: Annulus,
     pub(super) plane_policy: PlanePolicy,
+    pub(super) pad_exits: PadExits,
     pub(super) width: f64,
     pub(super) clearance: f64,
     pub(super) diameter: f64,
@@ -533,6 +569,102 @@ enum Dimensions {
     Declared,
     Explicit,
     Repair,
+}
+
+struct ArrayWindow {
+    track: f64,
+    diagonal: f64,
+}
+
+fn dense_array_windows(board: &Board, gap: f64) -> (bool, Vec<ArrayWindow>) {
+    let mut has_dense = false;
+    let mut windows = Vec::new();
+    for f in &board.footprints {
+        let balls: Vec<_> = f
+            .pads
+            .iter()
+            .filter(|p| {
+                p.corner_radius > 0.
+                    && (p.size_x - p.size_y).abs() < 1e-6
+                    && (p.size_x - 2. * p.corner_radius).abs() < 1e-6
+                    && !p.thru_hole
+            })
+            .collect();
+        if balls.len() < 36 {
+            continue;
+        }
+        has_dense = true;
+        let pos: Vec<_> = balls.iter().map(|p| f.pad_world_pos(p)).collect();
+        let mut track = f64::INFINITY;
+        let mut diagonal = f64::INFINITY;
+        for (i, p) in balls.iter().enumerate() {
+            if p.net_id == 0 {
+                continue;
+            }
+            // Use each ball's nearest foreign neighbor as the local array pitch
+            // and track orthogonal and diagonal escape windows per footprint.
+            let mut nearest: Option<(f64, f64)> = None;
+            for (j, q) in balls.iter().enumerate() {
+                if i == j || q.net_id == 0 || q.net_id == p.net_id {
+                    continue;
+                }
+                let d = (pos[i].0 - pos[j].0).hypot(pos[i].1 - pos[j].1);
+                if d < 0.25 {
+                    continue;
+                }
+                if nearest.is_none_or(|(best_d, _)| d < best_d) {
+                    nearest = Some((d, p.size_x.max(q.size_x)));
+                }
+            }
+            if let Some((ball_pitch, ball_dia)) = nearest {
+                track = track.min(ball_pitch - ball_dia - 2. * gap);
+                diagonal =
+                    diagonal.min(ball_pitch * std::f64::consts::SQRT_2 - ball_dia - 2. * gap);
+            }
+        }
+        if track.is_finite() && diagonal.is_finite() {
+            windows.push(ArrayWindow { track, diagonal });
+        }
+    }
+    (has_dense, windows)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct FabFloor {
+    track: f64,
+    via: f64,
+    drill: f64,
+    ring: f64,
+}
+
+fn fit_dense_array(base: Profile, windows: &[ArrayWindow], floor: FabFloor) -> Profile {
+    let mut out = base;
+    if let Some(track_window) = windows
+        .iter()
+        .map(|w| w.track)
+        .filter(|&w| w >= floor.track)
+        .reduce(f64::min)
+        && out.width > track_window + 1e-6
+    {
+        let target = ((track_window - 0.05).max(floor.track) * 100. + 1e-9).floor() / 100.;
+        out.width = out.width.min(target.max(floor.track));
+    }
+    if let Some(diag_window) = windows
+        .iter()
+        .map(|w| w.diagonal)
+        .filter(|&w| w >= floor.via)
+        .reduce(f64::min)
+        && out.diameter > diag_window + 1e-6
+    {
+        let target_dia = ((diag_window - 0.10).max(floor.via) * 20. + 1e-9).floor() / 20.;
+        out.diameter = out.diameter.min(target_dia.max(floor.via));
+        let target_drill =
+            (((out.diameter - 2. * floor.ring).min(out.diameter * 0.55)) * 20. + 1e-9).floor()
+                / 20.;
+        out.drill = out.drill.min(target_drill).max(floor.drill);
+        out.diameter = out.diameter.max(floor.via).max(out.drill + 2. * floor.ring);
+    }
+    out
 }
 
 impl Rules {
@@ -697,6 +829,9 @@ impl Rules {
             });
         }
         if width_mm.is_some() {
+            if !matches!(rules.pad_exits, PadExits::Disabled) {
+                rules.pad_exits = PadExits::FullWidth;
+            }
             let gap = rules.classes.as_ref().map_or(rules.clearance, |c| c.normal.gap);
             let limit = (width + gap) * 0.999;
             if rules.pitch > limit {
@@ -788,13 +923,74 @@ impl Rules {
                 min("min_track_width", 0.)
             ).into());
         }
+        let has_custom_dru = project.with_extension("kicad_dru").try_exists()?;
         let floor = min("min_clearance", default_min);
         let ring = if min_ring > 0. { min_ring } else { 0.1 };
+        let gap = k.clearance_mm.max(floor);
+        let fab_min_width = min("min_track_width", default_min).max(min("min_connection", 0.));
+        // Zero project minima disable KiCad's checks; keep safe fabrication
+        // floors so neither dense-array fitting nor trapped leads emit
+        // unmanufacturable tracks or microvias.
+        let fab_floor = {
+            let track = if fab_min_width > 0. {
+                fab_min_width.max(0.075)
+            } else {
+                0.10
+            };
+            let drill = if min_drill > 0. {
+                min_drill.max(0.15)
+            } else {
+                0.20
+            };
+            let via = (if min_dia > 0. {
+                min_dia.max(0.35)
+            } else {
+                0.40
+            })
+            .max(drill + 2. * ring);
+            FabFloor {
+                track,
+                via,
+                drill,
+                ring,
+            }
+        };
+        let (dense, array_windows) = dense_array_windows(board, gap);
+        // For whole-board solves with declared project fabrication limits where
+        // the Default class cannot physically escape a dense ball/land array,
+        // fit Default within the array's escape channels independent of any
+        // prior copper on the input board. Never bypass a custom .kicad_dru.
+        if source == Dimensions::Declared && !json.is_null() && !array_windows.is_empty() {
+            if has_custom_dru {
+                eprintln!(
+                    "[rules] skipped dense array escape fit and pad-exit leads: custom .kicad_dru present"
+                );
+            } else {
+                let base = Profile {
+                    width,
+                    diameter,
+                    drill,
+                    gap,
+                };
+                let fitted = fit_dense_array(base, &array_windows, fab_floor);
+                if fitted != base {
+                    eprintln!(
+                        "[rules] dense array escape fit: Default track {:.3} -> {:.3} mm, via {:.3}/{:.3} -> {:.3}/{:.3} mm",
+                        base.width, fitted.width, base.diameter, base.drill, fitted.diameter, fitted.drill
+                    );
+                    width = fitted.width;
+                    diameter = fitted.diameter;
+                    drill = fitted.drill;
+                }
+            }
+        } else if has_custom_dru && source != Dimensions::Repair {
+            eprintln!("[rules] skipped pad-exit leads: custom .kicad_dru present");
+        }
         let normal = Profile {
             width,
             diameter,
             drill,
-            gap: k.clearance_mm.max(floor),
+            gap,
         };
         let classes = json["net_settings"]["classes"].as_array();
         let widest = classes
@@ -820,13 +1016,32 @@ impl Rules {
                 gap: rule("clearance", normal.gap),
             }
         };
-        let (resolved, pairs, targets) = match source {
+        let (resolved, non_default, pairs, targets) = match source {
             Dimensions::FromBoard | Dimensions::Declared | Dimensions::Repair => {
                 NetClasses::resolve(board, &json["net_settings"], normal, class, taper)
             }
             Dimensions::Explicit => None,
         }
-        .map_or_else(Default::default, |r| (Some(r.classes), r.pairs, r.targets));
+        .map_or_else(Default::default, |r| {
+            (Some(r.classes), Some(r.non_default), r.pairs, r.targets)
+        });
+        let pad_exits = if has_custom_dru {
+            PadExits::Disabled
+        } else if source == Dimensions::Explicit {
+            PadExits::FullWidth
+        } else if let Some(protected) = non_default {
+            PadExits::NeckDefault {
+                floor: fab_floor.track,
+                protected,
+            }
+        } else if json.is_null() {
+            PadExits::NeckDefault {
+                floor: fab_floor.track,
+                protected: std::sync::Arc::from([]),
+            }
+        } else {
+            PadExits::FullWidth
+        };
         for name in taper {
             let mut found = json["net_settings"]["classes"].as_array().into_iter().flatten();
             let Some(wide) = found.find(|c| c["name"] == **name) else {
@@ -901,18 +1116,6 @@ impl Rules {
             drill,
             gap: clearance,
         } = shared;
-        let dense = board.footprints.iter().any(|f| {
-            f.pads
-                .iter()
-                .filter(|p| {
-                    p.corner_radius > 0.
-                        && (p.size_x - p.size_y).abs() < 1e-6
-                        && (p.size_x - 2. * p.corner_radius).abs() < 1e-6
-                        && !p.thru_hole
-                })
-                .count()
-                >= 36
-        });
         // Sample at least five positions across a drill land. Dense ball
         // arrays need the 0.1 mm lattice to keep 0.8 mm channels centered.
         // When a stricter class sets the shared clearance, sample the
@@ -1084,6 +1287,7 @@ impl Rules {
                 Annulus::Separate
             },
             plane_policy: PlanePolicy::Strict,
+            pad_exits,
             width,
             clearance,
             diameter,
@@ -1678,6 +1882,7 @@ struct Net {
     // Task indices with a possible static escape. Reporting still uses
     // the complete task list, including permanently disconnected pins.
     routable: Vec<usize>,
+    leads: Vec<quality::access::Lead>,
     route: NetRoute,
     contested: usize,
 }
@@ -1686,6 +1891,18 @@ impl Net {
     fn conflicts<'a>(&'a self, grid: &'a Grid) -> impl Iterator<Item = usize> + 'a {
         let cells = &grid.for_net(self.id).cells;
         self.route.used().filter(|&id| cells[id].demand > 1)
+    }
+
+    pub(super) fn used_leads(&self) -> impl Iterator<Item = &quality::access::Lead> {
+        self.leads
+            .iter()
+            .filter(|lead| self.route.paths.iter().any(|p| p.nodes.contains(&lead.node)))
+    }
+
+    pub(super) fn extend_used_leads(&self, tracks: &mut Vec<TrackSegment>) {
+        for lead in self.used_leads() {
+            tracks.extend(lead.segments.iter().cloned());
+        }
     }
 }
 
@@ -1988,39 +2205,43 @@ fn selected_requests(
             }
         }
         if !tasks.is_empty() {
-            let isolated = |pin: Pin, other: Pin| {
-                pin.mask.is_power_of_two()
-                    && escape::trapped(
-                        grid,
-                        net,
-                        pin.mask.trailing_zeros() as usize,
-                        pin.cell,
-                        (pin.mask & other.mask != 0).then_some(other.cell),
-                        512,
-                    )
-            };
-            let routable = tasks
-                .iter()
-                .enumerate()
-                .filter_map(|(i, job)| match job.goal {
-                    Goal::Pin(other)
-                        if isolated(job.start, other) || isolated(other, job.start) =>
-                    {
-                        None
-                    }
-                    _ => Some(i),
-                })
-                .collect();
-            nets.push(Net {
+            let mut item = Net {
                 id: net,
-                routable,
+                routable: Vec::new(),
                 tasks,
+                leads: Vec::new(),
                 route: NetRoute::default(),
                 contested: usize::MAX,
-            });
+            };
+            recompute_routable(grid, &mut item);
+            nets.push(item);
         }
     }
     nets
+}
+
+fn recompute_routable(grid: &Grid, net: &mut Net) {
+    let g = grid.for_net(net.id);
+    let isolated = |pin: Pin, other: Pin| {
+        pin.mask.is_power_of_two()
+            && escape::trapped(
+                g,
+                net.id,
+                pin.mask.trailing_zeros() as usize,
+                pin.cell,
+                (pin.mask & other.mask != 0).then_some(other.cell),
+                512,
+            )
+    };
+    net.routable = net
+        .tasks
+        .iter()
+        .enumerate()
+        .filter_map(|(i, job)| match job.goal {
+            Goal::Pin(other) if isolated(job.start, other) || isolated(other, job.start) => None,
+            _ => Some(i),
+        })
+        .collect();
 }
 
 struct Solver<'a> {
@@ -3863,6 +4084,12 @@ fn route_automatic_pass(
             Solver::new_in(board, &scope, None).ok_or("unsupported layer stack or grid too large")?;
         let high_plane_cost = initial.grid.has_high_plane_cost();
         let mut nets = requests(&initial.grid, board, rules);
+        quality::access::leads(
+            &mut initial,
+            &mut nets,
+            quality::access::LeadMode::TrappedOnly,
+            quality::access::CopperScope::StripInput,
+        );
         let mut routes = initial.compete(&mut nets, rounds.min(RESTART), Phase::Initial);
         if rounds > RESTART && nets.iter().any(|n| n.contested != 0) {
             initial.restart(&mut nets, &routes);
@@ -4064,6 +4291,14 @@ fn solve_once(
     let rules = scope.rules();
     let mut solver = Solver::new_in(board, &scope, None)?;
     let mut nets = requests(&solver.grid, board, rules);
+    if matches!(run, Run::Board(_, _)) {
+        quality::access::leads(
+            &mut solver,
+            &mut nets,
+            quality::access::LeadMode::TrappedOnly,
+            quality::access::CopperScope::StripInput,
+        );
+    }
     let rounds = rounds.clamp(1, 1000);
     match run {
         Run::Board(feedback, seed) => solver.negotiate(&mut nets, rounds, feedback, seed),
@@ -4139,23 +4374,14 @@ fn emit_routes(
     nets: &[Net],
     start: Instant,
 ) -> OceanSummary {
-    emit_with_leads(board, grid, rules, nets, start, Vec::new())
-}
-
-fn emit_with_leads(
-    board: &mut Board,
-    grid: &Grid,
-    rules: &Rules,
-    nets: &[Net],
-    start: Instant,
-    mut tracks: Vec<TrackSegment>,
-) -> OceanSummary {
+    let mut tracks = Vec::new();
     let mut vias = vec![];
     let mut total = 0;
     let mut goals = Vec::new();
     let mut power_vias = 0;
     for net in nets {
         total += net.tasks.len();
+        net.extend_used_leads(&mut tracks);
         let mut edges = Edges::new(&net.route.paths);
         if net.tasks.len() != net.route.paths.len() {
             let mut counts: BTreeMap<&'static str, usize> = BTreeMap::new();
