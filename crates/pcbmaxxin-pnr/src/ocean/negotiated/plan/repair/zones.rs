@@ -93,7 +93,7 @@ impl Patch {
         deadline: Instant,
     ) -> Result<(tempfile::NamedTempFile, Vec<serde_json::Value>)> {
         let mut fragments = vec![];
-        for island in report.new_islands(before).take(MAX_FRAGMENTS) {
+        for island in report.islands_above(Some(before)).take(MAX_FRAGMENTS) {
             if Instant::now() >= deadline {
                 return Err("zone refinement budget exhausted".into());
             }

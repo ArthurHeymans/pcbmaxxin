@@ -255,7 +255,7 @@ fn verify(
     before: &CheckedPlanes,
 ) -> Result<std::result::Result<CheckedPlanes, String>> {
     let mut state = verify_local(board, project)?;
-    let nets: HashSet<_> = state.checked.new_islands(&before.checked).map(|i| i.net.clone()).collect();
+    let nets: HashSet<_> = state.checked.islands_above(Some(&before.checked)).map(|i| i.net.clone()).collect();
     if !nets.is_empty() && board.doc.ast().arcs.is_empty() {
         state.stitch_selected(board, project, knobs, &Vec::from_iter(nets))?;
     }

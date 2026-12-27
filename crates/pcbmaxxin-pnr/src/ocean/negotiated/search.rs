@@ -264,6 +264,9 @@ pub(super) struct Search {
     // Fixed barrels are already reserved on the grid. Unlike temporary
     // branch reservations they survive the entire local negotiation.
     fixed_centers: FixedCenters,
+    // Existing same-net through-hole pads inside inner planes. Stored
+    // separately so per-pass `set_fixed_centers` clears never drop them.
+    plane_anchors: FixedCenters,
     // The outline and zone priorities are immutable during negotiation.
     // Remember one net per XY, not one full grid per supply. Drill and
     // clearance prices still come from the current round.
@@ -288,6 +291,7 @@ impl Search {
             own_centers: vec![false; grid.area],
             own_center_count: 0,
             fixed_centers: FixedCenters::default(),
+            plane_anchors: FixedCenters::default(),
             plane_at: vec![None; grid.area],
             hidden: vec![0; grid.cells.len().div_ceil(64)],
             stamp: vec![false; grid.cells.len()],
@@ -300,6 +304,7 @@ impl Search {
         worker.deadline = self.deadline;
         worker.remaining = self.remaining;
         worker.fixed_centers.clone_from(&self.fixed_centers);
+        worker.plane_anchors.clone_from(&self.plane_anchors);
         worker.own_centers.clone_from(&self.own_centers);
         worker.own_center_count = self.own_center_count;
         worker.own_holes.clone_from(&self.own_holes);
@@ -308,6 +313,22 @@ impl Search {
 
     pub(super) fn fixed_centers_mut(&mut self) -> &mut FixedCenters {
         &mut self.fixed_centers
+    }
+
+    pub(super) fn plane_anchors_mut(&mut self) -> &mut FixedCenters {
+        &mut self.plane_anchors
+    }
+
+    fn has_any_reuse(&self, net: u32) -> bool {
+        self.own_center_count > 0
+            || self.fixed_centers.0.contains_key(&net)
+            || self.plane_anchors.0.contains_key(&net)
+    }
+
+    fn reuses(&self, net: u32, xy: usize) -> bool {
+        self.own_centers[xy]
+            || self.fixed_centers.contains(net, xy)
+            || self.plane_anchors.contains(net, xy)
     }
 
     pub(super) fn set_fixed_centers(&mut self, grid: &Grid, net: &super::Net) {
@@ -550,8 +571,7 @@ impl Search {
         let via_penalty = rules.search.via_pressure;
         let blocked = |layer: usize| rules.search.blocked_layers & (1 << layer) != 0;
         let via_steps = rules.via_steps();
-        let has_reuse = self.own_center_count > 0 || self.fixed_centers.0.contains_key(&net);
-        let min_via = if has_reuse {
+        let min_via = if self.has_any_reuse(net) {
             0
         } else if matches!(mode, Mode::Follow { .. }) {
             via_steps.saturating_mul(2)
@@ -641,7 +661,7 @@ impl Search {
             let prev = self.parent[id] as usize;
             let base = id - xy;
             let same_layer = prev.wrapping_sub(base) < area;
-            let reuse = self.own_centers[xy] || self.fixed_centers.contains(net, xy);
+            let reuse = self.reuses(net, xy);
             // Arrival through a via already relaxed every reachable layer
             // at this XY directly. A second paid transition cannot improve it.
             let via_price = if job.crossover.is_some_and(|c| !c.vias.contains(&xy))
@@ -659,7 +679,11 @@ impl Search {
             if let Some(price) = via_price {
                 match goal {
                     Goal::Plane => {
-                        let score = g.saturating_add(price).saturating_add(if reuse { 0 } else { 30 });
+                        let score = g.saturating_add(price).saturating_add(if reuse {
+                            0
+                        } else {
+                            rules.via_steps()
+                        });
                         if best.is_none_or(|b| score < b) {
                             let inside = match self.plane_at[xy] {
                                 Some((owner, value)) if owner == net => value,
@@ -791,7 +815,7 @@ impl Search {
             let prev = self.parent[id] as usize;
             if prev != u32::MAX as usize
                 && prev / area != id / area
-                && !(self.own_centers[id % area] || self.fixed_centers.contains(net, id % area))
+                && !self.reuses(net, id % area)
             {
                 let xy = id % area;
                 let p = grid.xy(xy);

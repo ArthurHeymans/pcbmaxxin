@@ -479,7 +479,7 @@ fn check_class_widths(
         return Ok(());
     };
     for id in ids {
-        let requested = classes.exception(id).unwrap_or(classes.normal).width;
+        let requested = classes.profile(id).width;
         let actual = grid.for_net(id).profile.width;
         if actual != requested {
             return Err(format!(
@@ -493,6 +493,45 @@ fn check_class_widths(
 }
 
 fn group(
+    board: &mut Board,
+    rules: &Rules,
+    task: Option<&Task>,
+    ids: &HashSet<u32>,
+    pass: &mut Pass<'_>,
+) -> Result<Routed> {
+    let high_cost = rules.plane_policy == super::PlanePolicy::Strict
+        && board.copper_layers.iter().any(|l| {
+            rules.layer_plane_cost(board, &l.name) > 9
+                && task.is_none_or(|t| {
+                    (t.layers.is_empty() || t.layers.contains(&l.name))
+                        && !t.prefer_layers.contains(&l.name)
+                })
+        });
+    let saved = (high_cost && pass.mode == Mode::Remainder).then(|| board.clone());
+    match group_once(board, rules, task, ids, pass) {
+        Ok(routed) if high_cost && routed.missing > 0 => {
+            let mut relaxed_board = saved.unwrap();
+            let mut relaxed = rules.clone();
+            relaxed.plane_policy = super::PlanePolicy::Relaxed;
+            if let Ok(alt) = group_once(&mut relaxed_board, &relaxed, task, ids, pass)
+                && alt.missing < routed.missing
+            {
+                *board = relaxed_board;
+                return Ok(alt);
+            }
+            Ok(routed)
+        }
+        Ok(routed) => Ok(routed),
+        Err(err) if high_cost && err.downcast_ref::<Blocked>().is_some() => {
+            let mut relaxed = rules.clone();
+            relaxed.plane_policy = super::PlanePolicy::Relaxed;
+            group_once(board, &relaxed, task, ids, pass)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn group_once(
     board: &mut Board,
     rules: &Rules,
     task: Option<&Task>,
@@ -1188,7 +1227,31 @@ pub fn run(input: &Path, spec: &Path, scratch: &Path, rounds: usize) -> Result<(
             stages.repair += repair.elapsed().as_secs_f64();
         }
         let mut stitched = None;
-        if !plan.stitch_nets.is_empty()
+        if plan.remaining == Remaining::Route
+            && prepared.groups.is_empty()
+            && checked.report.unconnected_count == 0
+            && checked.report.by_type.contains_key("isolated_copper")
+        {
+            let repair = Instant::now();
+            let mut state = super::super::planes::CheckedPlanes {
+                checked,
+                fills: Board::load(scratch)?.saved_fills(),
+            };
+            let island_baseline = (!matches!(baseline, crate::drc::PlanInput::Bare))
+                .then_some(before.as_ref())
+                .flatten();
+            let cleanup = state.clean_floating_islands(
+                board,
+                &prepared.base,
+                input,
+                &prepared.knobs,
+                island_baseline,
+            );
+            stitches = cleanup.stitches;
+            checked = state.checked;
+            stitched = Some(state.fills);
+            stages.repair += repair.elapsed().as_secs_f64();
+        } else if !plan.stitch_nets.is_empty()
             && checked.report.unconnected_count == 0
             && checked.report.by_type.contains_key("isolated_copper")
         {
