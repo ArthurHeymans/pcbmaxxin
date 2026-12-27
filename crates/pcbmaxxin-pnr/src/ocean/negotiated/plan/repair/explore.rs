@@ -135,7 +135,7 @@ impl Explore {
                 trials.insert(2.min(trials.len()), focused);
             }
             // Try a cheaper layer transition after the ordinary cuts.
-            let cheaper = (window.rules.via_steps() / 3).clamp(1, 10000);
+            let cheaper = (window.scope.rules().via_steps() / 3).clamp(1, 10000);
             let mut alternate = repair.clone();
             alternate.via_cost = Some(cheaper);
             trials.push(alternate);
@@ -262,7 +262,8 @@ impl Window<'_> {
     fn groups(&self, cap: usize, allowed: Option<&HashSet<u32>>, preserved: &[String]) -> Result<Vec<Vec<u32>>> {
         let board = self.original;
         let grid = self.base.for_net(self.target);
-        let circuit = super::Circuit::for_preview(board, &grid.layers, &self.goals, &self.rules);
+        let circuit =
+            super::Circuit::for_preview(board, &grid.layers, &self.goals, self.scope.rules());
         let before = circuit.measure(&board.segments, &board.vias);
         let gaps = before.region_links(|p| self.available(p), self.deadline);
         self.time()?;
@@ -300,7 +301,7 @@ impl Window<'_> {
             });
         }
         let signals: HashSet<_> =
-            selected_requests(self.base, board, &self.rules, |id| eligible.contains(&id))
+            selected_requests(self.base, board, self.scope.rules(), |id| eligible.contains(&id))
                 .into_iter()
                 .filter(|n| n.tasks.iter().all(|t| matches!(t.goal, Goal::Pin(_))))
                 .map(|n| n.id)
@@ -343,7 +344,7 @@ impl Window<'_> {
         for &i in &cut.vias {
             *via_count.entry(board.vias[i].net_id).or_default() += 1;
         }
-        let reach = 3. * self.rules.diameter;
+        let reach = 3. * self.scope.rules().diameter;
         for &id in &direct {
             self.time()?;
             for layer in &grid.layers {
@@ -412,7 +413,7 @@ impl Window<'_> {
         let visit = |record: &mut dyn FnMut(Resource, u32)| -> Result<()> {
             for chunk in board.segments.chunks(64) {
                 self.time()?;
-                grid.visit_copper(&self.rules, chunk, &[], |r, c| {
+                grid.visit_copper(self.scope.rules(), chunk, &[], |r, c| {
                     if let CopperRef::Segment(i) = c {
                         record(r, chunk[i].net_id);
                     }
@@ -420,7 +421,7 @@ impl Window<'_> {
             }
             for chunk in board.vias.chunks(64) {
                 self.time()?;
-                grid.visit_copper(&self.rules, &[], chunk, |r, c| {
+                grid.visit_copper(self.scope.rules(), &[], chunk, |r, c| {
                     if let CopperRef::Via(i) = c {
                         record(r, chunk[i].net_id);
                     }

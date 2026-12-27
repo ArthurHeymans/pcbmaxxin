@@ -435,7 +435,9 @@ pub fn shift_passives(
     if !(0.0..=1.0).contains(&distance) || distance == 0. {
         return Err("escape shift must be in (0, 1] mm".into());
     }
-    let grid = Grid::new(board, rules).ok_or("unsupported layer stack or grid too large")?;
+    let scope = super::RoutingScope::for_board(board, rules)
+        .ok_or("unsupported layer stack or grid too large")?;
+    let grid = Grid::new(board, scope.rules()).ok_or("unsupported layer stack or grid too large")?;
     let initial = blocked(board, &grid);
     if initial.is_empty() {
         return Ok(());
@@ -513,7 +515,7 @@ pub fn shift_passives(
     }
     let next = blocked(
         &candidate,
-        &Grid::new(&candidate, rules).ok_or("invalid shifted board")?,
+        &Grid::new(&candidate, scope.rules()).ok_or("invalid shifted board")?,
     );
     if next.len() < initial.len() && next.keys().all(|k| initial.contains_key(k)) {
         for &index in moves.keys() {

@@ -35,15 +35,17 @@ pub(super) fn probe(input: &Path, mut board: Board, net: &str, layers: &[String]
         .cloned()
         .collect();
     board.strip_nets(&HashSet::from([id]))?;
-    let mut solver =
-        Solver::new(&board, &rules).ok_or("unsupported layer stack or grid too large")?;
+    let scope = super::super::RoutingScope::for_task(&board, &rules, HashSet::from([id]), None)
+        .ok_or("unsupported layer stack or grid too large")?;
+    let mut solver = Solver::new_in(&board, &scope, None)
+        .ok_or("unsupported layer stack or grid too large")?;
     for layer in layers {
         if !solver.grid.layers.contains(layer) {
             return Err(format!("unavailable signal layer {layer}").into());
         }
     }
     solver.grid.restrict_layers(layers);
-    let target = selected_requests(&solver.grid, &board, &rules, |n| n == id)
+    let target = selected_requests(&solver.grid, &board, scope.rules(), |n| n == id)
         .pop()
         .ok_or("no routable terminal pair")?;
     let grid = solver.grid.for_net(id);
@@ -79,11 +81,11 @@ pub(super) fn probe(input: &Path, mut board: Board, net: &str, layers: &[String]
 // provisional paths. This diagnoses the last topology, not a proof of failure.
 pub(super) fn failure(
     board: &Board,
-    rules: &Rules,
+    scope: &super::super::RoutingScope,
     task: Option<&super::Task>,
     target: &super::Net,
 ) -> Option<Value> {
-    let mut solver = Solver::new(board, rules)?;
+    let mut solver = Solver::new_in(board, scope, None)?;
     let layers = task.map_or(&[][..], |t| &t.layers[..]);
     solver.grid.restrict_layers(layers);
     if let Some(t) = task {

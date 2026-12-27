@@ -1,8 +1,9 @@
 //! A track center and a drill center are different resources. One through
 //! drill reserves clearance on every copper layer, even on a plane layer.
-use super::{NetClasses, Point, Profile, Rules};
+use super::{NetClasses, Point, Profile, RoutingScope, Rules};
 use crate::ocean::{pt_seg_dist, seg_seg_dist};
 use pcbmaxxin_core::{Board, Rect, Side};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 pub(super) const WALL: u32 = u32::MAX;
@@ -429,7 +430,8 @@ fn step_from_indices(nx: usize, area: usize, a: usize, b: usize) -> Option<Step>
     Step::canonical(a, b, dx, dy)
 }
 
-const MAX_HOLES: usize = 16_000_000;
+pub(super) const MAX_HOLES: usize = 16_000_000;
+pub(super) const MAX_LAYERS: usize = 31;
 
 fn grid_dims(
     width: f64,
@@ -437,7 +439,7 @@ fn grid_dims(
     pitch: f64,
     layers: usize,
 ) -> Option<(usize, usize, usize, usize)> {
-    if !(2..=8).contains(&layers)
+    if !(2..=MAX_LAYERS).contains(&layers)
         || !pitch.is_finite()
         || pitch <= 0.
         || !width.is_finite()
@@ -520,13 +522,23 @@ struct ClassViews {
 }
 
 impl ClassViews {
-    fn new(classes: &NetClasses, capacity: usize) -> Self {
+    fn new_for(classes: &NetClasses, capacity: usize, active_nets: Option<&HashSet<u32>>) -> Self {
         let mut profiles: Vec<(Profile, usize)> = Vec::new();
-        for (_, p) in classes.assigned() {
+        for (id, p) in classes.assigned() {
+            if active_nets.is_some_and(|set| !set.contains(&id)) {
+                continue;
+            }
             match profiles.iter_mut().find(|(q, _)| *q == p) {
                 Some((_, nets)) => *nets += 1,
                 None => profiles.push((p, 1)),
             }
+        }
+        if profiles.is_empty() {
+            return Self {
+                profiles,
+                views: Vec::new(),
+                of: Vec::new(),
+            };
         }
         profiles.sort_by(|(a, _), (b, _)| {
             let key = |p: &Profile| [p.gap, p.width, p.diameter, p.drill];
@@ -546,13 +558,7 @@ impl ClassViews {
 impl Grid {
     /// Number of complete class views that fit at this sampling pitch.
     pub(super) fn view_capacity(board: &Board, pitch: f64) -> usize {
-        grid_dims(
-            board.outline.width(),
-            board.outline.height(),
-            pitch,
-            Self::routing_layers(board).count(),
-        )
-        .map_or(0, |(_, _, _, holes)| MAX_HOLES / holes)
+        Self::window_holes(board, pitch, board.outline).map_or(0, |holes| MAX_HOLES / holes)
     }
 
     /// Whether the views that fit at `pitch` enlarge no class by more than
@@ -565,7 +571,7 @@ impl Grid {
             return false;
         }
         classes.is_none_or(|classes| {
-            let [next, now] = [capacity, before].map(|n| ClassViews::new(classes, n));
+            let [next, now] = [capacity, before].map(|n| ClassViews::new_for(classes, n, None));
             let sizes = |p: Profile| [p.width, p.gap, p.diameter];
             next.routed().zip(now.routed()).all(|((own, next), (_, now))| {
                 let limits = sizes(own).into_iter().zip(sizes(now));
@@ -574,34 +580,97 @@ impl Grid {
         })
     }
 
-    pub(super) fn routing_until(
+    /// Holes needed by one routing view of `region` at `pitch`.
+    pub(super) fn window_holes(board: &Board, pitch: f64, region: Rect) -> Option<usize> {
+        grid_dims(
+            region.width(),
+            region.height(),
+            pitch,
+            Self::routing_layers(board).count(),
+        )
+        .map(|(_, _, _, holes)| holes)
+    }
+
+    /// Whether `rect` with `layers` at `pitch` fits within `max_holes`.
+    pub(super) fn fits_region(rect: Rect, layers: usize, pitch: f64, max_holes: usize) -> bool {
+        grid_dims(rect.width(), rect.height(), pitch, layers)
+            .is_some_and(|(_, _, _, holes)| holes <= max_holes.min(MAX_HOLES))
+    }
+
+    /// Smallest pitch (rounded up to 1 um) for which `rect` with `layers`
+    /// fits within `max_holes` (capped at `MAX_HOLES`).
+    pub(super) fn min_pitch(rect: Rect, layers: usize, max_holes: usize) -> Option<f64> {
+        let limit = max_holes.min(MAX_HOLES);
+        if !(2..=MAX_LAYERS).contains(&layers)
+            || rect.width() <= 0.
+            || rect.height() <= 0.
+            || limit == 0
+        {
+            return None;
+        }
+        let fits = |um: u64| Self::fits_region(rect, layers, um as f64 * 1e-3, limit);
+        // grid_dims requires nx >= 4 and ny >= 4, which holds when min_dim / pitch > 2.
+        let min_dim = rect.width().min(rect.height());
+        let mut hi = (min_dim * 500.).floor().min(1e9) as u64;
+        while hi >= 25 && (min_dim / (hi as f64 * 1e-3)).ceil() < 3. {
+            hi -= 1;
+        }
+        if hi < 25 || !fits(hi) {
+            return None;
+        }
+        let mut lo = 25u64;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if fits(mid) {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        Some(lo as f64 * 1e-3)
+    }
+
+    pub(super) fn routing_in(
         board: &Board,
-        rules: &Rules,
+        scope: &RoutingScope,
         deadline: Option<std::time::Instant>,
     ) -> Option<Self> {
+        let rules = scope.rules();
+        let region = scope.bounds();
+        let active = scope.active_nets();
         let layers = Self::routing_layers(board)
             .map(|i| board.copper_layers[i].name.clone())
             .collect();
         let Some(classes) = rules.classes.as_ref() else {
-            return Self::build(board, rules, None, layers, deadline);
+            return Self::build(board, rules, None, layers, region, deadline);
         };
-        let top = classes.assigned().fold(classes.normal, |p, (_, e)| p.max(e));
-        let mut grid = Self::build(board, rules, Some(classes.normal), layers, deadline)?;
+        if let Some(single) = classes.single_profile(active) {
+            return Self::build(board, rules, Some(single), layers, region, deadline);
+        }
+        let active_assigned = || {
+            classes
+                .assigned()
+                .filter(|&(id, _)| active.is_none_or(|set| set.contains(&id)))
+        };
+        let top = active_assigned().fold(classes.normal, |p, (_, e)| p.max(e));
+        let mut grid = Self::build(board, rules, Some(classes.normal), layers, region, deadline)?;
         // A grid too large for one bank per class routes every net with
-        // the largest class dimensions.
+        // the largest active class dimensions.
         if grid.holes > MAX_HOLES / 2 {
             eprintln!(
                 "[grid] {} cells exceeds 8M multi-view cap; falling back to widest class (w={:.3} gap={:.3})",
                 grid.holes, top.width, top.gap
             );
-            return Self::build(board, rules, Some(top), grid.layers, deadline);
+            return Self::build(board, rules, Some(top), grid.layers, region, deadline);
         }
         // Bound total cell count. If every class cannot have its own view,
         // merge neighbours. Each net takes the view its class was merged
         // into, never the default.
-        let ClassViews { profiles, views, of } = ClassViews::new(classes, MAX_HOLES / grid.holes);
+        let ClassViews { profiles, views, of } =
+            ClassViews::new_for(classes, MAX_HOLES / grid.holes, active);
         for profile in views {
-            let view = Self::build(board, rules, Some(profile), grid.layers.clone(), deadline)?;
+            let view =
+                Self::build(board, rules, Some(profile), grid.layers.clone(), region, deadline)?;
             grid.wider.push(view);
         }
         for (&(profile, count), &index) in profiles.iter().zip(&of) {
@@ -613,7 +682,7 @@ impl Grid {
                 );
             }
         }
-        for (id, p) in classes.assigned() {
+        for (id, p) in active_assigned() {
             let i = profiles.iter().position(|&(q, _)| q == p)?;
             grid.wider[of[i]].members.push(id);
         }
@@ -660,19 +729,33 @@ impl Grid {
         let layers = Self::routing_layers(board)
             .map(|i| board.copper_layers[i].name.clone())
             .collect();
-        Self::build(board, rules, None, layers, None)
+        Self::build(board, rules, None, layers, board.outline, None)
     }
 
     /// Every copper layer, dedicated inner planes included.
     pub(super) fn physical(board: &Board, rules: &Rules) -> Option<Self> {
         let layers = board.copper_layers.iter().map(|l| l.name.clone()).collect();
-        Self::build(board, rules, None, layers, None)
+        Self::build(board, rules, None, layers, board.outline, None)
     }
 
-    pub fn refill(board: &Board, rules: &Rules) -> Option<Self> {
+    /// Physical grid, coarsening pitch (up to `rules.diameter`) only if
+    /// `rules.pitch` exceeds `MAX_HOLES`. Safe only when cell IDs stay local.
+    pub(super) fn physical_fitting(board: &Board, rules: &Rules) -> Option<Self> {
+        Self::physical(board, rules).or_else(|| {
+            let pitch = Self::min_pitch(board.outline, board.copper_layers.len(), MAX_HOLES)?;
+            if pitch > rules.diameter {
+                return None;
+            }
+            let mut coarse = rules.clone();
+            coarse.pitch = pitch;
+            coarse.lead_phase = [None; 2];
+            Self::physical(board, &coarse)
+        })
+    }
+
+    fn mask_inner_planes(board: &Board, grid: &mut Self) {
         // Flood existing fills across *all* layers. Mark dedicated inner
         // planes unavailable for new wire, not absent from connectivity.
-        let mut grid = Self::physical(board, rules)?;
         for (i, layer) in board.copper_layers.iter().enumerate() {
             if layer.kind == "power" && i > 0 && i + 1 < grid.layers.len() {
                 for cell in &mut grid.cells[i * grid.area..(i + 1) * grid.area] {
@@ -680,6 +763,19 @@ impl Grid {
                 }
             }
         }
+    }
+
+    /// Strict physical refill grid sharing pitch and cell geometry with the solver.
+    pub fn refill(board: &Board, rules: &Rules) -> Option<Self> {
+        let mut grid = Self::physical(board, rules)?;
+        Self::mask_inner_planes(board, &mut grid);
+        Some(grid)
+    }
+
+    /// Refill grid that may coarsen pitch for self-contained island passes.
+    pub(super) fn refill_fitting(board: &Board, rules: &Rules) -> Option<Self> {
+        let mut grid = Self::physical_fitting(board, rules)?;
+        Self::mask_inner_planes(board, &mut grid);
         Some(grid)
     }
 
@@ -703,6 +799,7 @@ impl Grid {
         rules: &Rules,
         class: Option<Profile>,
         layers: Vec<String>,
+        region: Rect,
         deadline: Option<std::time::Instant>,
     ) -> Option<Self> {
         let profile = class.unwrap_or(Profile {
@@ -715,13 +812,16 @@ impl Grid {
         if expired() {
             return None;
         }
-        if !(2..=8).contains(&layers.len()) || layers.first()? != "F.Cu" || layers.last()? != "B.Cu"
+        if !(2..=MAX_LAYERS).contains(&layers.len())
+            || layers.first()? != "F.Cu"
+            || layers.last()? != "B.Cu"
         {
             return None;
         }
+        let region = region.intersect(board.outline)?;
         let pitch = rules.pitch;
         let (nx, ny, area, holes) =
-            grid_dims(board.outline.width(), board.outline.height(), pitch, layers.len())?;
+            grid_dims(region.width(), region.height(), pitch, layers.len())?;
         // Fit the routing lattice to pad rows, not to the location of the
         // surrounding sheet. Keep the two axes independent.
         let phases = Self::pad_phase(board, pitch);
@@ -763,7 +863,7 @@ impl Grid {
             pitch,
             layers,
             plane_cost,
-            origin: (origin(board.outline.x0, 0), origin(board.outline.y0, 1)),
+            origin: (origin(region.x0, 0), origin(region.y0, 1)),
             cells: vec![],
             solid: vec![],
             steps: Arc::default(),
@@ -775,7 +875,7 @@ impl Grid {
         let radius = profile.width / 2.;
         let via = profile.diameter / 2.;
         let clr = rules.clearance;
-        let bit_all = (1 << grid.layers.len()) - 1;
+        let bit_all = (1u32 << grid.layers.len()) - 1;
         let boxes = polygon_boxes(board, pitch);
         for (fi, fp) in board.footprints.iter().enumerate() {
             if expired() {
@@ -822,7 +922,7 @@ impl Grid {
                 } else if pad.copper_side.unwrap_or(fp.side) == Side::Front {
                     1
                 } else {
-                    1 << (grid.layers.len() - 1)
+                    1u32 << (grid.layers.len() - 1)
                 };
                 grid.visit(
                     (x, y),
@@ -1505,11 +1605,27 @@ impl Grid {
             self.origin.1 + (i / self.nx) as f64 * self.pitch,
         )
     }
+    fn span(
+        lo: f64,
+        hi: f64,
+        origin: f64,
+        pitch: f64,
+        len: usize,
+    ) -> Option<std::ops::RangeInclusive<usize>> {
+        let a = ((lo - origin) / pitch).round() as isize;
+        let b = ((hi - origin) / pitch).round() as isize;
+        (b >= 0 && a < len as isize).then(|| a.max(0) as usize..=(b as usize).min(len - 1))
+    }
+
     pub(super) fn visit(&self, (x, y): Point, (rx, ry): Point, mut f: impl FnMut(usize, Point)) {
-        let lo = self.at((x - rx, y - ry));
-        let hi = self.at((x + rx, y + ry));
-        for row in lo / self.nx..=hi / self.nx {
-            for col in lo % self.nx..=hi % self.nx {
+        let Some(cols) = Self::span(x - rx, x + rx, self.origin.0, self.pitch, self.nx) else {
+            return;
+        };
+        let Some(rows) = Self::span(y - ry, y + ry, self.origin.1, self.pitch, self.ny) else {
+            return;
+        };
+        for row in rows {
+            for col in cols.clone() {
                 let i = row * self.nx + col;
                 f(i, self.xy(i));
             }
@@ -1535,15 +1651,25 @@ impl Grid {
             );
             return;
         }
-        let first = self.at((x0, y0.min(y1) - r)) / self.nx;
-        let last = self.at((x1, y0.max(y1) + r)) / self.nx;
+        if Self::span(x0.min(x1) - r, x0.max(x1) + r, self.origin.0, self.pitch, self.nx).is_none() {
+            return;
+        }
+        let Some(rows) =
+            Self::span(y0.min(y1) - r, y0.max(y1) + r, self.origin.1, self.pitch, self.ny)
+        else {
+            return;
+        };
         let project = |y: f64| x0 + dx * ((y - y0) / dy).clamp(0., 1.);
-        for row in first..=last {
+        for row in rows {
             let y = self.xy(row * self.nx).1;
             let (a, b) = (project(y - r), project(y + r));
-            let lo = self.at((a.min(b) - r, y));
-            let hi = self.at((a.max(b) + r, y));
-            for i in lo..=hi {
+            let Some(cols) =
+                Self::span(a.min(b) - r, a.max(b) + r, self.origin.0, self.pitch, self.nx)
+            else {
+                continue;
+            };
+            let base = row * self.nx;
+            for i in (base + *cols.start())..=(base + *cols.end()) {
                 visit(i, self.xy(i));
             }
         }
@@ -1659,7 +1785,8 @@ mod tests {
         rules.width = 0.20;
         rules.clearance = 0.20;
         rules.pitch = 0.08;
-        let mut grid = Grid::routing_until(&board, &rules, None).unwrap();
+        let scope = RoutingScope::full(&board, rules.clone());
+        let mut grid = Grid::routing_in(&board, &scope, None).unwrap();
 
         let a = grid.at((grid.origin.0 + 1.6, grid.origin.1 + 1.6));
         let (ax, ay) = grid.xy(a);
@@ -1883,6 +2010,41 @@ mod tests {
             assert!((got_waste - best_waste).abs() <= 1e-12, "budget={budget}: {got_waste} vs {best_waste}");
         }
     }
+
+    #[test]
+    fn windowed_grid_keeps_true_outline_and_exact_min_pitch() {
+        let file = Path::new("tests/fixtures/rectangle.kicad_pcb");
+        let board = Board::load(file).unwrap();
+        let rules = Rules::for_project(&board, &Knobs::default(), file, 0.1, false).unwrap();
+        let full =
+            Grid::routing_in(&board, &RoutingScope::full(&board, rules.clone()), None).unwrap();
+        let o = board.outline;
+        let window = Rect {
+            x0: o.x0 + o.width() * 0.25,
+            y0: o.y0 + o.height() * 0.25,
+            x1: o.x1 - o.width() * 0.25,
+            y1: o.y1 - o.height() * 0.25,
+        };
+        let layers = Grid::routing_layers(&board)
+            .map(|i| board.copper_layers[i].name.clone())
+            .collect();
+        let sub = Grid::build(&board, &rules, None, layers, window, None).unwrap();
+        assert!(sub.holes < full.holes);
+        // Interior window border must not receive artificial board-edge clearance.
+        let inner = sub.at((window.x0 + sub.pitch, window.center().1));
+        assert!(!sub.solid[inner]);
+        // Out-of-window visit must invoke the callback zero times.
+        let mut hits = 0usize;
+        sub.visit((o.x0 - 10., o.y0 - 10.), (0.5, 0.5), |_, _| hits += 1);
+        assert_eq!(hits, 0);
+
+        // Exact 1 um fit for a 200 x 100 mm, 10-layer board stays under 0.4 / 3.5 mm.
+        let large = Rect { x0: 0., y0: 0., x1: 200., y1: 100. };
+        let pitch = Grid::min_pitch(large, 10, MAX_HOLES).unwrap();
+        assert!(pitch <= 0.113, "expected <= 0.113 mm, got {pitch}");
+        assert!(Grid::fits_region(large, 10, pitch, MAX_HOLES));
+        assert!(!Grid::fits_region(large, 10, pitch - 0.001, MAX_HOLES));
+    }
 }
 
 #[cfg(kani)]
@@ -1955,7 +2117,7 @@ mod proofs {
         let pitch: f64 = kani::any();
         let layers: usize = kani::any();
         if let Some((nx, ny, area, holes)) = grid_dims(width, height, pitch, layers) {
-            assert!((2..=8).contains(&layers));
+            assert!((2..=MAX_LAYERS).contains(&layers));
             assert!(pitch.is_finite() && pitch > 0.);
             assert!(width.is_finite() && width >= 0.);
             assert!(height.is_finite() && height >= 0.);

@@ -108,20 +108,20 @@ fn pin(grid: &Grid, id: usize) -> Pin {
 impl Candidate {
     pub(super) fn repair(
         &mut self,
-        rules: &Rules,
+        scope: &RoutingScope,
         project: &std::path::Path,
         rounds: usize,
         routing_ms: &mut f64,
     ) -> Result<(), Box<dyn std::error::Error>> {
         // Fixed copper below uses a single clearance bank. A multi-class
         // solve needs separate reservations for every observer.
-        if rules.classes.is_some() || self.state.checked.report.unconnected_count == 0 {
+        if scope.rules().classes.is_some() || self.state.checked.report.unconnected_count == 0 {
             return Ok(());
         }
         let mut alternate = self.clone();
-        let reused = self.pass(rules, project, rounds, routing_ms, Pass::Rectangle)?;
+        let reused = self.pass(scope, project, rounds, routing_ms, Pass::Rectangle)?;
         if self.state.checked.report.unconnected_count > 0 {
-            self.pass(rules, project, rounds, routing_ms, Pass::Corridor)?;
+            self.pass(scope, project, rounds, routing_ms, Pass::Corridor)?;
         }
         let opens = self.state.checked.report.unconnected_count;
         if opens == 0 {
@@ -130,17 +130,17 @@ impl Candidate {
         // A cheap attachment to a fixed barrel can block a later branch.
         // Try independent escapes, but keep the incumbent as the DRC baseline.
         if reused {
-            alternate.pass(rules, project, rounds, routing_ms, Pass::Independent)?;
+            alternate.pass(scope, project, rounds, routing_ms, Pass::Independent)?;
             if alternate.state.checked.report.unconnected_count > 0 {
-                alternate.pass(rules, project, rounds, routing_ms, Pass::Corridor)?;
+                alternate.pass(scope, project, rounds, routing_ms, Pass::Corridor)?;
             }
         }
         if !reused || alternate.state.checked.report.unconnected_count > opens {
-            self.pass(rules, project, rounds, routing_ms, Pass::RebuildCorridor)?;
+            self.pass(scope, project, rounds, routing_ms, Pass::RebuildCorridor)?;
             return Ok(());
         }
         if alternate.state.checked.report.unconnected_count > 0 {
-            alternate.pass(rules, project, rounds, routing_ms, Pass::RebuildCorridor)?;
+            alternate.pass(scope, project, rounds, routing_ms, Pass::RebuildCorridor)?;
         }
         if alternate.state.checked.report.unconnected_count >= opens {
             return Ok(());
@@ -151,7 +151,7 @@ impl Candidate {
                 &alternate.board,
                 &alternate.state,
                 &self.state.checked,
-                rules.clearance,
+                scope.rules().clearance,
             );
             *routing_ms += start.elapsed().as_secs_f64() * 1000.;
             if tracks.is_empty() {
@@ -175,12 +175,13 @@ impl Candidate {
 
     fn pass(
         &mut self,
-        rules: &Rules,
+        scope: &RoutingScope,
         project: &std::path::Path,
         rounds: usize,
         routing_ms: &mut f64,
         pass: Pass,
     ) -> Result<bool, Box<dyn std::error::Error>> {
+        let rules = scope.rules();
         let mut reused = false;
         // Limit search and expensive refills separately across all open nets.
         let (mut budget, mut checks, max_span) = match pass {
@@ -257,7 +258,7 @@ impl Candidate {
                         }
                         budget -= 1;
                         if guide.is_none() {
-                            guide = self.guide_solver(rules, net);
+                            guide = self.guide_solver(scope, net);
                         }
                         let Some(solver) = guide.as_mut() else { break };
                         let shoulder = if matches!(pass, Pass::RebuildCorridor) {
@@ -287,7 +288,7 @@ impl Candidate {
                     }
                     budget -= 1;
                     let Some((mut board, summary, nets, shared_barrel)) =
-                        self.window(rules, gap, margin, rounds.min(160), mode, pass)
+                        self.window(scope, gap, margin, rounds.min(160), mode, pass)
                     else {
                         continue;
                     };
@@ -339,10 +340,10 @@ impl Candidate {
 
     // A guide can cross existing tracks at a price. It only selects the
     // editable cells; the real solve starts over against fixed obstacles.
-    fn guide_solver<'a>(&'a self, rules: &'a Rules, net: u32) -> Option<Solver<'a>> {
-        let mut solver = Solver::new(&self.board, rules)?;
+    fn guide_solver<'a>(&'a self, scope: &'a RoutingScope, net: u32) -> Option<Solver<'a>> {
+        let mut solver = Solver::new_in(&self.board, scope, None)?;
         let grid = &mut solver.grid;
-        grid.freeze_repairs(rules, &self.repairs);
+        grid.freeze_repairs(scope.rules(), &self.repairs);
         for n in &self.nets {
             if n.id == net {
                 islands::reserve(grid, n.id, n.route.used());
@@ -393,7 +394,7 @@ impl Candidate {
 
     fn window(
         &self,
-        rules: &Rules,
+        scope: &RoutingScope,
         gap: &Gap,
         margin: f64,
         rounds: usize,
@@ -401,7 +402,8 @@ impl Candidate {
         pass: Pass,
     ) -> Option<(Board, OceanSummary, Vec<Net>, bool)> {
         let start = Instant::now();
-        let mut solver = Solver::new(&self.board, rules)?;
+        let rules = scope.rules();
+        let mut solver = Solver::new_in(&self.board, scope, None)?;
         let grid = &mut solver.grid;
         grid.freeze_repairs(rules, &self.repairs);
         gap.region.restrict(grid, gap, margin);
@@ -673,7 +675,8 @@ fn a_local_branch_can_cross_a_fixed_barrel_without_redrilling() {
     // both to the plane. Then freeze the first path and revisit the span.
     board.pours.clear();
     let rules = Rules::for_project(&board, &Knobs::default(), &file, 0.1, false).unwrap();
-    let mut solver = Solver::new(&board, &rules).unwrap();
+    let scope = RoutingScope::full(&board, rules.clone());
+    let mut solver = Solver::new_in(&board, &scope, None).unwrap();
     let mut net = requests(&solver.grid, &board, &rules).pop().unwrap();
     net.route = solver.propose(&net, Mode::Legal, false);
     assert_eq!(net.route.paths[0].drills.len(), 1);

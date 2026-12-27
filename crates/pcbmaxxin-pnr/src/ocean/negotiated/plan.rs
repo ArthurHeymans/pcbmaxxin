@@ -374,7 +374,7 @@ pub struct Blocked {
 impl Blocked {
     fn new(n: &Net, group: &[Net], solver: Solver<'_>, task: Option<&Task>) -> Self {
         let board = solver.board;
-        let rules = solver.rules;
+        let scope = solver.scope;
         // The copper this net tried, with its class dimensions.
         let own = solver.grid.for_net(n.id).profile;
         let mut failure = Self {
@@ -405,7 +405,7 @@ impl Blocked {
                 }
             }
             drop(solver);
-            failure.probe = explain::failure(&context, rules, task, n);
+            failure.probe = explain::failure(&context, scope, task, n);
         }
         failure
     }
@@ -469,6 +469,29 @@ enum Mode {
     Remainder,
 }
 
+fn check_class_widths(
+    board: &Board,
+    grid: &super::Grid,
+    rules: &Rules,
+    ids: impl IntoIterator<Item = u32>,
+) -> Result<()> {
+    let Some(classes) = &rules.classes else {
+        return Ok(());
+    };
+    for id in ids {
+        let requested = classes.exception(id).unwrap_or(classes.normal).width;
+        let actual = grid.for_net(id).profile.width;
+        if actual != requested {
+            return Err(format!(
+                "{}: grid budget would change class width from {requested} to {actual} mm",
+                board.net_name_by_id[&id]
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
 fn group(
     board: &mut Board,
     rules: &Rules,
@@ -481,9 +504,38 @@ fn group(
         Attempt::First | Attempt::ReverseRemainder => tune::Placement::First,
         Attempt::Retune => tune::Placement::Opposite,
     };
+    if let Some(t) = task
+        && let Some([x0, y0, x1, y1]) = t.corridor_mm
+    {
+        if x0 >= x1 || y0 >= y1 {
+            return Err("corridor_mm needs [left, top, right, bottom] with positive area".into());
+        }
+        if matches!(t.route, Route::Pair { .. }) || plan.guide != guide::Guide::Direct {
+            return Err("corridor_mm needs direct guidance and a non-pair task".into());
+        }
+    }
     let build = Instant::now();
-    let mut solver =
-        Solver::new(board, rules).ok_or("unsupported layer stack or grid too large")?;
+    let scope = if let Some(t) = task {
+        let extra = t
+            .corridor_mm
+            .map(|[x0, y0, x1, y1]| pcbmaxxin_core::Rect { x0, y0, x1, y1 });
+        super::RoutingScope::for_task(board, rules, ids.clone(), extra)
+    } else {
+        // Remainder groups keep the full-board pitch and lead_phase whenever
+        // the board fits MAX_HOLES, matching whole-board class merging.
+        super::RoutingScope::for_board(board, rules).or_else(|| {
+            let active: HashSet<u32> = board
+                .nets
+                .iter()
+                .filter_map(|n| (n.id != 0 && !ids.contains(&n.id)).then_some(n.id))
+                .collect();
+            super::RoutingScope::for_task(board, rules, active, None)
+        })
+    }
+    .ok_or("unsupported layer stack or grid too large")?;
+    let rules = scope.rules();
+    let mut solver = Solver::new_in(board, &scope, None)
+        .ok_or("unsupported layer stack or grid too large")?;
     let layers = task.map_or(&[][..], |t| &t.layers[..]);
     for layer in layers {
         if !solver.grid.layers.contains(layer) {
@@ -498,16 +550,6 @@ fn group(
             if !solver.grid.layers.contains(name) || (!layers.is_empty() && !layers.contains(name))
             {
                 return Err(format!("unavailable preferred layer {name}").into());
-            }
-        }
-        if let Some([x0, y0, x1, y1]) = t.corridor_mm {
-            if x0 >= x1 || y0 >= y1 {
-                return Err(
-                    "corridor_mm needs [left, top, right, bottom] with positive area".into(),
-                );
-            }
-            if matches!(t.route, Route::Pair { .. }) || plan.guide != guide::Guide::Direct {
-                return Err("corridor_mm needs direct guidance and a non-pair task".into());
             }
         }
         solver.grid.prefer(&t.prefer_layers, t.corridor_mm);
@@ -533,17 +575,8 @@ fn group(
                 .collect();
             return Err(format!("{missing:?}: no routable terminal pair").into());
         }
+        check_class_widths(board, &solver.grid, rules, nets.iter().map(|n| n.id))?;
         for n in &nets {
-            if let Some(classes) = &rules.classes {
-                let requested = classes.exception(n.id).unwrap_or(classes.normal).width;
-                let actual = solver.grid.for_net(n.id).profile.width;
-                if actual != requested {
-                    return Err(format!(
-                        "{}: grid budget would change class width from {requested} to {actual} mm",
-                        board.net_name_by_id[&n.id]
-                    ).into());
-                }
-            }
             if !matches!(t.route, Route::Power { .. })
                 && n.tasks.iter().any(|j| matches!(j.goal, Goal::Plane))
             {

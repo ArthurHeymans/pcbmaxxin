@@ -128,7 +128,7 @@ fn job(grid: &Grid, pads: &HashMap<PinKey, Pin>, edge: &Pin2Pin) -> Job {
 struct Site<'a> {
     board: &'a Board,
     grid: Grid,
-    rules: Rules,
+    scope: super::super::RoutingScope,
     region: Rect,
     target: u32,
     deadline: Instant,
@@ -138,7 +138,7 @@ struct Site<'a> {
 struct Window<'a> {
     original: &'a Board,
     base: &'a Grid,
-    rules: Rules,
+    scope: super::super::RoutingScope,
     region: Rect,
     target: u32,
     movable: HashSet<u32>,
@@ -204,7 +204,36 @@ impl Repair {
         let mut knobs = Knobs::default();
         knobs.infer_from_board(board, input);
         let rules = Rules::for_routed(board, &knobs, input)?;
-        let grid = Grid::routing_until(board, &rules, Some(deadline)).ok_or_else(|| {
+        let mut active = HashSet::from([target]);
+        for name in &self.movable_nets {
+            if let Ok(id) = resolve(board, name) {
+                active.insert(id);
+            }
+        }
+        for s in &board.segments {
+            if s.net_id != 0
+                && s.x0.max(s.x1) >= region.x0
+                && s.x0.min(s.x1) <= region.x1
+                && s.y0.max(s.y1) >= region.y0
+                && s.y0.min(s.y1) <= region.y1
+            {
+                active.insert(s.net_id);
+            }
+        }
+        for v in &board.vias {
+            let r = v.size * 0.5;
+            if v.net_id != 0
+                && v.x + r >= region.x0
+                && v.x - r <= region.x1
+                && v.y + r >= region.y0
+                && v.y - r <= region.y1
+            {
+                active.insert(v.net_id);
+            }
+        }
+        let scope = super::super::RoutingScope::for_region(board, &rules, region, active)
+            .ok_or("unsupported layer stack or grid too large")?;
+        let grid = Grid::routing_in(board, &scope, Some(deadline)).ok_or_else(|| {
             if Instant::now() >= deadline {
                 "repair budget exhausted"
             } else {
@@ -214,7 +243,7 @@ impl Repair {
         Ok(Site {
             board,
             grid,
-            rules,
+            scope,
             region,
             target,
             deadline,
@@ -237,14 +266,23 @@ impl Site<'_> {
         if movable.len() > 32 {
             return Err("at most 32 movable neighbors".into());
         }
-        let mut rules = self.rules.clone();
-        if let Some(cost) = request.via_cost {
+        let scope = if let Some(cost) = request.via_cost {
             if !(1..=10000).contains(&cost) {
                 return Err("via_cost must be 1..10000".into());
             }
-            rules.via_cost = super::super::ViaCost::Length(f64::from(cost) * rules.pitch / 10.);
-        }
-        let requests = selected_requests(&self.grid, board, &rules, |n| {
+            self.scope.with_via_cost(super::super::ViaCost::Length(
+                f64::from(cost) * self.scope.rules().pitch / 10.,
+            ))
+        } else {
+            self.scope.clone()
+        };
+        super::check_class_widths(
+            board,
+            &self.grid,
+            scope.rules(),
+            std::iter::once(target).chain(movable.iter().copied()),
+        )?;
+        let requests = selected_requests(&self.grid, board, scope.rules(), |n| {
             n == target || movable.contains(&n)
         });
         if requests.len() != movable.len() + 1 {
@@ -278,7 +316,7 @@ impl Site<'_> {
         Ok(Window {
             original: board,
             base: &self.grid,
-            rules,
+            scope,
             region: self.region,
             target,
             movable,
@@ -301,7 +339,7 @@ impl Window<'_> {
     fn solver<'a>(&'a self, board: &'a Board) -> Result<Solver<'a>> {
         self.time()?;
         let mut grid = self.base.clone();
-        if !grid.freeze_region(board, &self.rules, self.region, self.deadline) {
+        if !grid.freeze_region(board, self.scope.rules(), self.region, self.deadline) {
             return Err("repair budget exhausted".into());
         }
         let mut search = Search::new(&grid);
@@ -320,17 +358,12 @@ impl Window<'_> {
         for (net, centers) in by_net {
             search.fixed_centers_mut().set(net, centers);
         }
-        Ok(Solver {
-            grid,
-            search,
-            board,
-            rules: &self.rules,
-        })
+        Ok(Solver::from_parts(grid, search, board, &self.scope))
     }
 
     fn available(&self, p: Point) -> bool {
         let cell = self.base.at(p);
-        let margin = self.rules.width / 2.;
+        let margin = self.scope.rules().width / 2.;
         inside(self.region, p, margin)
             && !self.base.solid[cell]
             && inside(self.region, self.base.xy(cell), margin)
@@ -338,6 +371,7 @@ impl Window<'_> {
 
     fn eligible(&self, include: impl Fn(u32) -> bool) -> Result<CopperSelection> {
         let board = self.original;
+        let rules = self.scope.rules();
         let layers = &self.base.layers;
         let locked = board.locked_segments();
         let locked_vias = board.locked_vias();
@@ -346,7 +380,7 @@ impl Window<'_> {
             if include(s.net_id)
                 && !locked.contains(&i)
                 && contained(self.region, s)
-                && (s.width - self.rules.width).abs() < 1e-6
+                && (s.width - rules.width).abs() < 1e-6
                 && layers.contains(&s.layer)
             {
                 cut.segments.insert(i);
@@ -357,8 +391,8 @@ impl Window<'_> {
             if include(v.net_id)
                 && !locked_vias.contains(&i)
                 && inside(self.region, (v.x, v.y), v.size / 2.)
-                && (v.size - self.rules.diameter).abs() < 1e-6
-                && (v.drill - self.rules.drill).abs() < 1e-6
+                && (v.size - rules.diameter).abs() < 1e-6
+                && (v.drill - rules.drill).abs() < 1e-6
                 && !board.segments.iter().any(|s| {
                     s.net_id == v.net_id
                         && !layers.contains(&s.layer)
@@ -380,7 +414,7 @@ impl Window<'_> {
         let layers: Vec<_> = Grid::routing_layers(fixed)
             .map(|i| fixed.copper_layers[i].name.clone())
             .collect();
-        let circuit = Circuit::for_preview(fixed, &layers, &self.goals, &self.rules);
+        let circuit = Circuit::for_preview(fixed, &layers, &self.goals, self.scope.rules());
         let before = circuit.measure(&fixed.segments, &fixed.vias);
         let available = |p| self.available(p);
         let gaps = before.region_links(available, self.deadline);
@@ -490,7 +524,7 @@ impl Window<'_> {
                 missing: after.target_gaps(),
                 patch: Patch {
                     region: self.region,
-                    rules: self.rules.clone(),
+                    rules: self.scope.rules().clone(),
                     goals: self.goals.clone(),
                     retained_tracks: keep,
                     retained_vias: keep_vias,
@@ -544,7 +578,7 @@ impl Window<'_> {
         for edge in gaps {
             self.time()?;
             let task = job(grid, &self.pads, edge);
-            if let Some(path) = search.route(grid, board, &self.rules, &task, mode, false) {
+            if let Some(path) = search.route(grid, board, self.scope.rules(), &task, mode, false) {
                 used.extend(path.resources(grid).filter(|&r| probe.contains(r)));
             }
         }
@@ -573,11 +607,11 @@ impl Window<'_> {
         const CHUNK: usize = 64;
         for chunk in segs.chunks(CHUNK) {
             self.time()?;
-            grid.visit_copper(&self.rules, chunk, &[], |res, _| probe.mark(res));
+            grid.visit_copper(self.scope.rules(), chunk, &[], |res, _| probe.mark(res));
         }
         for chunk in vias.chunks(CHUNK) {
             self.time()?;
-            grid.visit_copper(&self.rules, &[], chunk, |res, _| probe.mark(res));
+            grid.visit_copper(self.scope.rules(), &[], chunk, |res, _| probe.mark(res));
         }
         let used = self.guide(grid, &mut solver.search, &board, gaps, &probe)?;
         let mut segments = HashSet::new();
@@ -586,7 +620,7 @@ impl Window<'_> {
             for (offset, chunk) in segs.chunks(CHUNK).enumerate() {
                 self.time()?;
                 let base = offset * CHUNK;
-                grid.visit_copper(&self.rules, chunk, &[], |res, copper| {
+                grid.visit_copper(self.scope.rules(), chunk, &[], |res, copper| {
                     if used.contains(&res)
                         && let CopperRef::Segment(local) = copper
                     {
@@ -597,7 +631,7 @@ impl Window<'_> {
             for (offset, chunk) in vias.chunks(CHUNK).enumerate() {
                 self.time()?;
                 let base = offset * CHUNK;
-                grid.visit_copper(&self.rules, &[], chunk, |res, copper| {
+                grid.visit_copper(self.scope.rules(), &[], chunk, |res, copper| {
                     if used.contains(&res)
                         && let CopperRef::Via(local) = copper
                     {
