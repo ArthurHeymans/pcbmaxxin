@@ -135,7 +135,7 @@ pub(super) fn seed(solver: &mut Solver<'_>, nets: &mut [Net], backend: Guide) ->
         nx: nx as u32,
         ny: ny as u32,
         nlayers: g.layers.len() as u32,
-        via_cost: solver.rules.via_steps.div_ceil(TILE as u32).max(10),
+        via_cost: solver.rules.via_steps().div_ceil(TILE as u32).max(10),
         cell_cost: cost,
         src_cells: vec![],
         dst_cells: vec![],

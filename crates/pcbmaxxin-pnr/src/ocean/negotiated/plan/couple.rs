@@ -236,6 +236,7 @@ fn propose(
             attempt: Attempt::First,
             stages: &mut Stages::default(),
             mode: Mode::Complete,
+            polish: true,
             necks: &[],
         },
         None,
@@ -439,6 +440,7 @@ fn pairs_first(input: &Input, project: &Path, rounds: usize) -> Result<Option<Ca
         attempt: Attempt::First,
         stages: &mut stages,
         mode: Mode::LayPair,
+        polish: false,
         necks: &[],
     };
     let mut laid = lay(&prepared, &pairs, &mut pass);

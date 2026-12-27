@@ -51,6 +51,12 @@ pub(super) struct Spacing {
     pairs: BTreeMap<u32, u32>,
 }
 
+impl Spacing {
+    pub(super) fn is_empty(&self) -> bool {
+        self.rules.is_empty()
+    }
+}
+
 enum Selector {
     Between(Nets, Nets),
     UncoupledTracks(Nets, Layers),

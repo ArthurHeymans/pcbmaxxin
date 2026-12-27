@@ -132,7 +132,7 @@ fn potential(g: &Grid, r: &Rules, net: u32, dst: Pin, src: Pin) -> Option<Vec<u3
         if c.demand == 0 && (c.owner == 0 || c.owner == net) {
             for l in 0..g.layers.len() {
                 if l != layer {
-                    relax(l * g.area + xy, r.via_steps);
+                    relax(l * g.area + xy, r.via_steps());
                 }
             }
         }
@@ -199,7 +199,7 @@ fn search(
         }
         d as u32 * 3 / 2
             + if layers & (1 << (tips[0] / g.area)) == 0 {
-                2 * r.via_steps
+                2 * r.via_steps()
             } else {
                 0
             }
@@ -343,7 +343,7 @@ fn search(
                 }
                 let next = tips.map(|t| l * g.area + t % g.area);
                 if (0..2).all(|i| g.free_for_wire(next[i], ids[i])) {
-                    push(next, 2 * r.via_steps + necks, true);
+                    push(next, 2 * r.via_steps() + necks, true);
                 }
             }
         }

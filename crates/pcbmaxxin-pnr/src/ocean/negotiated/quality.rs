@@ -6,7 +6,7 @@ use std::path::Path as File;
 use std::time::Duration;
 
 mod access;
-mod polish;
+pub(super) mod polish;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -70,11 +70,17 @@ fn length(tracks: &[TrackSegment]) -> f64 {
 
 // A higher via price can still add transitions to an individual clock or
 // pair. Name matching is a conservative fallback, not an electrical model.
-fn watched(board: &Board, protect: &[String]) -> HashSet<u32> {
-    let mut ids = HashSet::new();
-    for (a, b) in differential_pairs(board) {
-        ids.extend([a, b]);
-    }
+pub(super) fn pair_nets(board: &Board, rules: &Rules) -> HashSet<u32> {
+    let mut ids: HashSet<u32> = differential_pairs(board)
+        .into_iter()
+        .flat_map(|(a, b)| [a, b])
+        .collect();
+    ids.extend(rules.pairs.keys().copied());
+    ids
+}
+
+pub(super) fn watched(board: &Board, rules: &Rules, protect: &[String]) -> HashSet<u32> {
+    let mut ids = pair_nets(board, rules);
     for (&id, name) in &board.net_name_by_id {
         let upper = name.to_ascii_uppercase();
         if protect.contains(name)
@@ -198,12 +204,9 @@ impl Trials<'_> {
             }
             eprintln!("[quality] {attempt:?} pitch {:.4} mm", rules.pitch);
         }
-        // Via cost is counted in grid steps. Keep its length when the
-        // aligned grid changes pitch.
-        rules.via_steps = match attempt.via_mm() {
-            Some(mm) => (10. * mm / rules.pitch).round() as u32,
-            None => (f64::from(base.via_steps) * base.pitch / rules.pitch).round() as u32,
-        };
+        // Via cost is stored as physical length, so pitch alignment keeps the
+        // same mm penalty automatically.
+        rules.via_cost = attempt.via_mm().map_or(base.via_cost, ViaCost::Length);
         let Some(mut solver) = Solver::new_until(self.input, &rules, Some(self.deadline)) else {
             return Ok(None);
         };
@@ -248,7 +251,14 @@ impl Trials<'_> {
         ) && !self.expired()
         {
             let limit = baseline.map(|old| old.mm);
-            polish::optimize(&mut solver, &mut nets, &self.watched, limit);
+            polish::optimize(
+                &mut solver,
+                &mut nets,
+                &self.watched,
+                polish::Scope::SignalsOnly,
+                polish::Topology::ExportOnly,
+                polish::Policy::WholeBoard { limit },
+            );
         }
         self.finish(solver, nets, leads, attempt, baseline, started)
     }
@@ -275,7 +285,16 @@ impl Trials<'_> {
             n.route = solver.stamp_paths(n.id, std::mem::take(&mut n.route.paths));
             n.route.occupy(&mut solver.grid, true);
         }
-        polish::optimize(&mut solver, &mut nets, &self.watched, Some(baseline.mm));
+        polish::optimize(
+            &mut solver,
+            &mut nets,
+            &self.watched,
+            polish::Scope::SignalsOnly,
+            polish::Topology::ExportOnly,
+            polish::Policy::WholeBoard {
+                limit: Some(baseline.mm),
+            },
+        );
         self.finish(
             solver,
             nets,
@@ -373,7 +392,7 @@ pub fn route(
         start,
         deadline: start + Duration::from_secs(90),
         rounds: rounds.clamp(1, 1000),
-        watched: watched(board, protect),
+        watched: watched(board, rules, protect),
     };
     let (summary, nets) = solve(
         &mut original,

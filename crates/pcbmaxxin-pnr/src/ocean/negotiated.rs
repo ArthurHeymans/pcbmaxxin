@@ -444,6 +444,15 @@ const DETOURS: &[Detour] = &[
     },
 ];
 
+/// How a layer change is priced in search. `Default` prices a via as 2 mm of
+/// wire travel and permits post-route via reduction; `Length` honors an
+/// explicit via price without running via-reduction polish.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum ViaCost {
+    Default,
+    Length(f64),
+}
+
 #[derive(Clone, Debug)]
 pub struct Rules {
     search: SearchCosts,
@@ -461,8 +470,8 @@ pub struct Rules {
     edge: f64,
     pub(super) hole_clearance: f64,
     drill_spacing: f64,
-    pitch: f64,
-    via_steps: u32,
+    pub(super) pitch: f64,
+    pub(super) via_cost: ViaCost,
     expansions: usize,
     /// How far short of its clearance a track may pass retained copper.
     pub(super) tolerance: f64,
@@ -645,7 +654,6 @@ impl Rules {
             let limit = (width + gap) * 0.999;
             if rules.pitch > limit {
                 rules.pitch = limit;
-                rules.via_steps = (20. / limit).round() as u32;
                 rules.lead_phase = [None; 2];
             }
         }
@@ -1043,7 +1051,7 @@ impl Rules {
                 via_pressure: 10,
                 blocked_layers: 0,
             },
-            via_steps: (20. / pitch).round() as u32,
+            via_cost: ViaCost::Default,
             expansions: 400_000,
             tolerance: 1e-7,
         }, targets))
@@ -1075,6 +1083,15 @@ impl Rules {
             .max(0.5 * (self.diameter + self.drill) + self.hole_clearance)
             .max(self.drill + self.drill_spacing)
     }
+
+    pub(super) fn via_steps(&self) -> u32 {
+        let mm = match self.via_cost {
+            ViaCost::Default => 2.0,
+            ViaCost::Length(mm) => mm,
+        };
+        (10. * mm / self.pitch).round().max(1.) as u32
+    }
+
     fn in_plane(&self, board: &Board, net: u32, (x, y): Point) -> bool {
         let Some(pours) = board.pours.get(&net) else {
             return false;
@@ -2991,7 +3008,7 @@ impl<'a> Solver<'a> {
                     via_pressure: pass.via_pressure,
                     blocked_layers,
                 };
-                rules.via_steps = (10. * pass.via_mm / rules.pitch).round().max(1.) as u32;
+                rules.via_cost = ViaCost::Length(pass.via_mm);
                 rules.expansions = pass.expansions[0];
                 blocker = rules.clone();
                 blocker.search.weight = pass.neighbor_weight;
@@ -3557,6 +3574,24 @@ fn solve(
         .any(|n| n.conflicts(&solver.grid).next().is_some())
     {
         return None;
+    }
+    if matches!(run, Run::Board(_, _))
+        && rules.via_cost == ViaCost::Default
+        && custom.is_empty()
+        && nets.iter().all(|n| n.route.paths.len() == n.routable.len())
+    {
+        let watched = quality::watched(board, rules, &[]);
+        quality::polish::optimize(
+            &mut solver,
+            &mut nets,
+            &watched,
+            quality::polish::Scope::SignalsOnly,
+            quality::polish::Topology::BranchIndependent,
+            quality::polish::Policy::PerVia {
+                mm_per_via: 12.,
+                via_mm: 20.,
+            },
+        );
     }
     let checks = custom.legalize(&mut solver, &mut nets);
     // Automatic refill trials share a seed and already run a separate
