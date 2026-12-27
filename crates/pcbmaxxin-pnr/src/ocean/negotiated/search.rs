@@ -866,7 +866,12 @@ mod tests {
         let file = std::path::Path::new("tests/fixtures/rectangle.kicad_pcb");
         let board = Board::load(file).unwrap();
         let rules = Rules::for_project(&board, &Knobs::default(), file, 0.08, false).unwrap();
-        let grid = Grid::routing_until(&board, &rules, None).unwrap();
+        let grid = Grid::routing_in(
+            &board,
+            &super::super::RoutingScope::full(&board, rules.clone()),
+            None,
+        )
+        .unwrap();
         let mut search = Search::new(&grid);
         let (ox, oy) = grid.xy(0);
         let c0 = grid.at((ox + 1.6, oy + 1.6));

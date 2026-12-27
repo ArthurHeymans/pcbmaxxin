@@ -566,7 +566,7 @@ pub(super) fn necks<'a>(
     let mut fine = rules.clone();
     fine.pitch = fine.pitch.min(0.1);
     fine.lead_phase = [None; 2];
-    let Some(mut grid) = Grid::physical(fixed, &fine) else {
+    let Some(mut grid) = Grid::physical_fitting(fixed, &fine) else {
         return Vec::new();
     };
     grid.freeze_repairs(&fine, &Bridge { tracks: fixed.segments.clone(), vias: fixed.vias.clone() });
@@ -684,7 +684,7 @@ pub(in crate::ocean) fn floating_vias<'a>(
     }
     const MAX_VIAS: usize = 32;
     const MAX_SAMPLES: usize = 4096;
-    let Some(mut grid) = Grid::refill(board, rules) else {
+    let Some(mut grid) = Grid::refill_fitting(board, rules) else {
         return vec![];
     };
     grid.freeze(board, rules, &[]);
@@ -802,7 +802,7 @@ pub(in crate::ocean) fn stitch(
     if nets.is_empty() {
         return vec![];
     }
-    let Some(mut grid) = Grid::refill(board, rules) else {
+    let Some(mut grid) = Grid::refill_fitting(board, rules) else {
         return vec![];
     };
     for s in &board.segments {

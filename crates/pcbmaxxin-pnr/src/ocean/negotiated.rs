@@ -17,11 +17,11 @@ use super::{Board, Circuit, Knobs, OceanSummary, Pin2Pin, TrackSegment, Via};
 pub use escape::shift_passives;
 use grid::{CopperRef, Grid, Resource, Step};
 use pcbmaxxin_core::{
-    Side,
+    Rect, Side,
     metrics::{PairMetrics, differential_pairs},
 };
 use search::{Mode, ProbeCosts, ProbePolicy, RouteFailure, Search};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::Instant;
 
 type Point = (f64, f64);
@@ -192,9 +192,35 @@ impl NetClasses {
     }
 
     fn view_count(&self) -> usize {
+        self.views_for(None)
+    }
+
+    /// If every active net shares one profile, return it so a single view
+    /// suffices without widening. Returns `None` for full-board (`None`) or
+    /// multi-profile active sets.
+    pub(super) fn single_profile(&self, active_nets: Option<&HashSet<u32>>) -> Option<Profile> {
+        let set = active_nets?;
+        let mut single: Option<Profile> = None;
+        for &id in set {
+            let p = self.exception(id).unwrap_or(self.normal);
+            match single {
+                None => single = Some(p),
+                Some(prev) if prev == p => {}
+                Some(_) => return None,
+            }
+        }
+        Some(single.unwrap_or(self.normal))
+    }
+
+    /// Number of routing views required to give every active class profile its
+    /// own unmerged view.
+    pub(super) fn views_for(&self, active_nets: Option<&HashSet<u32>>) -> usize {
+        if self.single_profile(active_nets).is_some() {
+            return 1;
+        }
         let mut distinct = Vec::new();
-        for (_, profile) in self.assigned() {
-            if !distinct.contains(&profile) {
+        for (id, profile) in self.assigned() {
+            if active_nets.is_none_or(|set| set.contains(&id)) && !distinct.contains(&profile) {
                 distinct.push(profile);
             }
         }
@@ -915,35 +941,28 @@ impl Rules {
             && !dense
             && let Some(c) = classes.as_ref()
         {
-            let desired_views = c.view_count().min(3) as f64;
-            let max_view_cells = 16_000_000. / desired_views;
-            let routing_layers = Grid::routing_layers(board).count().max(1) as f64;
-            let view_cells = |p: f64| {
-                ((board.outline.width() / p).ceil() + 1.)
-                    * ((board.outline.height() / p).ceil() + 1.)
-                    * routing_layers
-            };
+            let routing_layers = Grid::routing_layers(board).count();
             let max_pitch = pitch_limit.min(diameter / 3.5);
-            if view_cells(pitch) > max_view_cells && max_pitch > pitch {
-                let needed = (board.outline.width() * board.outline.height() * routing_layers
-                    / (max_view_cells * 0.92))
-                    .sqrt();
-                let coarse = ((needed * 1e6).ceil() / 1e6).clamp(pitch, max_pitch);
-                // Re-snap to an integer divisor of Default track spacing when
-                // that keeps the grid inside the multi-view cell budget.
-                let divs = (spacing / coarse + 1e-9).floor().max(1.);
-                let snapped = ((spacing / divs) * 1e6).ceil() / 1e6;
-                if snapped >= coarse
-                    && snapped <= max_pitch
-                    && view_cells(snapped) <= max_view_cells
-                {
-                    snapped
-                } else {
-                    coarse
+            let desired = c.view_count().min(3);
+            let mut chosen = pitch;
+            for views in (2..=desired).rev() {
+                let budget = grid::MAX_HOLES / views;
+                if Grid::fits_region(board.outline, routing_layers, pitch, budget) {
+                    break;
                 }
-            } else {
-                pitch
+                if let Some(coarse) = coarsen_pitch(
+                    board.outline,
+                    routing_layers,
+                    pitch,
+                    spacing,
+                    max_pitch,
+                    budget,
+                ) {
+                    chosen = coarse;
+                    break;
+                }
             }
+            chosen
         } else {
             pitch
         };
@@ -1077,6 +1096,35 @@ impl Rules {
     fn trace_via(&self) -> f64 {
         self.width * 0.5
             + (self.diameter * 0.5 + self.clearance).max(self.drill * 0.5 + self.hole_clearance)
+    }
+
+    /// Coarsen pitch within legal spacing limits so `views` views of `region`
+    /// fit inside the grid cell budget.
+    pub(super) fn fit_budget(&self, board: &Board, region: Rect, views: usize) -> Option<Self> {
+        let region = region.intersect(board.outline)?;
+        let layers = Grid::routing_layers(board).count();
+        let (min_spacing, normal_spacing) = self.classes.as_ref().map_or(
+            (self.width + self.clearance, self.width + self.clearance),
+            |c| {
+                let normal = c.normal.width + c.normal.gap;
+                let min = c.assigned().map(|(_, p)| p.width + p.gap).fold(normal, f64::min);
+                (min, normal)
+            },
+        );
+        let max_pitch = (min_spacing * 0.999).min(self.diameter / 3.5);
+        let pitch = coarsen_pitch(
+            region,
+            layers,
+            self.pitch,
+            normal_spacing,
+            max_pitch,
+            grid::MAX_HOLES / views.max(1),
+        )?;
+        Some(Self {
+            pitch,
+            lead_phase: [None; 2],
+            ..self.clone()
+        })
     }
     fn via_via(&self) -> f64 {
         (self.diameter + self.clearance)
@@ -1886,6 +1934,197 @@ struct Solver<'a> {
     search: Search,
     board: &'a Board,
     rules: &'a Rules,
+    scope: &'a RoutingScope,
+}
+
+/// Resolved grid region, pitch-adjusted rules, and active routed nets shared
+/// across solver construction, retries, and failure diagnostics.
+#[derive(Clone)]
+pub(super) struct RoutingScope {
+    bounds: Rect,
+    rules: Rules,
+    /// When set, class views are built only for exception profiles used by
+    /// these routed nets. Fixed-obstacle clearances still read `rules.classes`.
+    active_nets: Option<HashSet<u32>>,
+}
+
+/// Coarsen `current` within `max_pitch` so `region` with `layers` fits within
+/// `max_holes`, snapping to an integer divisor of `normal_spacing` when valid.
+fn coarsen_pitch(
+    region: Rect,
+    layers: usize,
+    current: f64,
+    normal_spacing: f64,
+    max_pitch: f64,
+    max_holes: usize,
+) -> Option<f64> {
+    let needed = Grid::min_pitch(region, layers, max_holes)?;
+    if needed <= current || needed > max_pitch {
+        return None;
+    }
+    let divs = (normal_spacing / needed + 1e-9).floor().max(1.);
+    let snapped = ((normal_spacing / divs) * 1e6).ceil() / 1e6;
+    if snapped >= needed
+        && snapped <= max_pitch
+        && Grid::fits_region(region, layers, snapped, max_holes)
+    {
+        Some(snapped)
+    } else {
+        Some(needed)
+    }
+}
+
+impl RoutingScope {
+    pub(super) fn bounds(&self) -> Rect {
+        self.bounds
+    }
+
+    pub(super) fn rules(&self) -> &Rules {
+        &self.rules
+    }
+
+    pub(super) fn active_nets(&self) -> Option<&HashSet<u32>> {
+        self.active_nets.as_ref()
+    }
+
+    pub(super) fn with_via_cost(&self, via_cost: ViaCost) -> Self {
+        let mut next = self.clone();
+        next.rules.via_cost = via_cost;
+        next
+    }
+
+    pub(super) fn full(board: &Board, rules: Rules) -> Self {
+        Self {
+            bounds: board.outline,
+            rules,
+            active_nets: None,
+        }
+    }
+
+    /// Full-board scope that keeps the resolved pitch and `lead_phase`
+    /// whenever the board already fits `MAX_HOLES`, coarsening only when needed.
+    pub(super) fn for_board(board: &Board, rules: &Rules) -> Option<Self> {
+        if Grid::window_holes(board, rules.pitch, board.outline).is_some() {
+            return Some(Self::full(board, rules.clone()));
+        }
+        Some(Self::full(board, rules.fit_budget(board, board.outline, 1)?))
+    }
+
+    /// Selective task scope bounded by the active nets' pads (and optional
+    /// corridor), preferring unmerged class views over wider windows.
+    pub(super) fn for_task(
+        board: &Board,
+        rules: &Rules,
+        active_nets: HashSet<u32>,
+        corridor: Option<Rect>,
+    ) -> Option<Self> {
+        let mut pads_by_net: HashMap<u32, Vec<Rect>> = HashMap::new();
+        for fp in &board.footprints {
+            for pad in &fp.pads {
+                if pad.net_id == 0 || !active_nets.contains(&pad.net_id) {
+                    continue;
+                }
+                let (x, y) = fp.pad_world_pos(pad);
+                let (w, h) = pad.world_size();
+                let hx = (w * 0.5).max(pad.polygon_half_size[0]);
+                let hy = (h * 0.5).max(pad.polygon_half_size[1]);
+                pads_by_net.entry(pad.net_id).or_default().push(Rect {
+                    x0: x - hx,
+                    y0: y - hy,
+                    x1: x + hx,
+                    y1: y + hy,
+                });
+            }
+        }
+        let mut bbox = corridor;
+        for pads in pads_by_net.values() {
+            if pads.len() < 2 {
+                continue;
+            }
+            for &r in pads {
+                bbox = Some(bbox.map_or(r, |acc| acc.union(r)));
+            }
+        }
+        Self::for_bbox(board, rules, active_nets, bbox)
+    }
+
+    /// Region-anchored scope (e.g. local repair) where `region` bounds the
+    /// window independently of `active_nets` used for class-view selection.
+    pub(super) fn for_region(
+        board: &Board,
+        rules: &Rules,
+        region: Rect,
+        active_nets: HashSet<u32>,
+    ) -> Option<Self> {
+        Self::for_bbox(board, rules, active_nets, Some(region))
+    }
+
+    fn for_bbox(
+        board: &Board,
+        rules: &Rules,
+        active_nets: HashSet<u32>,
+        bbox: Option<Rect>,
+    ) -> Option<Self> {
+        let needed = rules
+            .classes
+            .as_ref()
+            .map_or(1, |c| c.views_for(Some(&active_nets)));
+        let fits = |r: &Rules, rect: Rect, views: usize| {
+            Grid::window_holes(board, r.pitch, rect)
+                .is_some_and(|h| h <= grid::MAX_HOLES / views.max(1))
+        };
+        const MARGINS_MM: [f64; 7] = [40., 25., 18., 12., 8., 5., 3.];
+        let pad = |r: Rect, m: f64| Rect {
+            x0: r.x0 - m,
+            y0: r.y0 - m,
+            x1: r.x1 + m,
+            y1: r.y1 + m,
+        };
+        let pick_window = |r: &Rules, views: usize| -> Option<Rect> {
+            let b = bbox?;
+            MARGINS_MM
+                .iter()
+                .filter_map(|&m| pad(b, m).intersect(board.outline))
+                .find(|&rect| fits(r, rect, views))
+        };
+        for views in (1..=needed).rev() {
+            if fits(rules, board.outline, views) {
+                return Some(Self {
+                    bounds: board.outline,
+                    rules: rules.clone(),
+                    active_nets: Some(active_nets),
+                });
+            }
+            if let Some(window) = pick_window(rules, views) {
+                return Some(Self {
+                    bounds: window,
+                    rules: rules.clone(),
+                    active_nets: Some(active_nets),
+                });
+            }
+            let coarsened = bbox
+                .and_then(|b| pad(b, 3.).intersect(board.outline))
+                .and_then(|rect| rules.fit_budget(board, rect, views))
+                .or_else(|| rules.fit_budget(board, board.outline, views));
+            if let Some(coarsened) = coarsened {
+                if fits(&coarsened, board.outline, views) {
+                    return Some(Self {
+                        bounds: board.outline,
+                        rules: coarsened,
+                        active_nets: Some(active_nets),
+                    });
+                }
+                if let Some(window) = pick_window(&coarsened, views) {
+                    return Some(Self {
+                        bounds: window,
+                        rules: coarsened,
+                        active_nets: Some(active_nets),
+                    });
+                }
+            }
+        }
+        None
+    }
 }
 
 // Local to a single fixed-placement solve. Never reuse resource indices
@@ -1896,20 +2135,25 @@ struct Seed {
 }
 
 impl<'a> Solver<'a> {
-    fn new(board: &'a Board, rules: &'a Rules) -> Option<Self> {
-        Self::new_until(board, rules, None)
-    }
-
-    fn new_until(board: &'a Board, rules: &'a Rules, deadline: Option<Instant>) -> Option<Self> {
-        let grid = Grid::routing_until(board, rules, deadline)?;
-        let mut search = Search::new(&grid);
-        search.deadline = deadline;
-        Some(Self {
+    fn from_parts(grid: Grid, search: Search, board: &'a Board, scope: &'a RoutingScope) -> Self {
+        Self {
             search,
             grid,
             board,
-            rules,
-        })
+            rules: scope.rules(),
+            scope,
+        }
+    }
+
+    fn new_in(
+        board: &'a Board,
+        scope: &'a RoutingScope,
+        deadline: Option<Instant>,
+    ) -> Option<Self> {
+        let grid = Grid::routing_in(board, scope, deadline)?;
+        let mut search = Search::new(&grid);
+        search.deadline = deadline;
+        Some(Self::from_parts(grid, search, board, scope))
     }
 
     fn propose(&mut self, net: &Net, mode: Mode, reverse: bool) -> NetRoute {
@@ -2500,10 +2744,10 @@ impl<'a> Solver<'a> {
 
     fn compete(&mut self, nets: &mut [Net], rounds: usize, mut phase: Phase) -> Vec<NetRoute> {
         let mut order: Vec<usize> = (0..nets.len()).collect();
-        // A stronger goal bias helps long signals cross multilayer boards,
-        // but can make a congested two-layer board harder to escape. Keep
-        // it local to the nets where a capped search actually improves.
-        let directed = matches!(phase, Phase::Quality).then(|| {
+        // A stronger goal bias helps long signals cross quality boards and
+        // deep (> 8) layer stacks where 400k expansions otherwise cap out,
+        // without changing search behavior on congested 2..=8 layer boards.
+        let directed = (matches!(phase, Phase::Quality) || self.grid.layers.len() > 8).then(|| {
             let mut rules = self.rules.clone();
             // 1.7 times the octile distance, versus the usual 1.2.
             rules.search.weight = 17;
@@ -2674,12 +2918,12 @@ impl<'a> Solver<'a> {
             .par_iter()
             .enumerate()
             .map(|(index, order)| {
-                let mut worker = Solver {
-                    grid: self.grid.clone(),
-                    search: self.search.fork(&self.grid),
-                    board: self.board,
-                    rules: self.rules,
-                };
+                let mut worker = Solver::from_parts(
+                    self.grid.clone(),
+                    self.search.fork(&self.grid),
+                    self.board,
+                    self.scope,
+                );
                 let mut trial = nets.to_vec();
                 worker.legalize(&mut trial, order);
                 let count = trial.iter().map(|n| n.route.paths.len()).sum::<usize>();
@@ -3220,16 +3464,33 @@ impl<'a> Solver<'a> {
             net.route = self.propose_with_rules(net, Mode::Legal, false, &legal_rules);
             net.route.occupy(&mut self.grid, true);
         }
+        let attempts: &[(bool, u32)] = if self.grid.layers.len() > 8 {
+            &[
+                (true, legal_rules.search.weight),
+                (false, legal_rules.search.weight),
+                (true, 20),
+                (false, 20),
+            ]
+        } else {
+            &[(true, legal_rules.search.weight)]
+        };
         for net in nets
             .iter_mut()
             .filter(|n| n.routable.len() != n.route.paths.len())
         {
-            net.route.occupy(&mut self.grid, false);
-            let trial = self.propose_with_rules(net, Mode::Legal, true, &legal_rules);
-            if trial.paths.len() > net.route.paths.len() {
-                net.route = trial;
+            for &(reverse, weight) in attempts {
+                if net.routable.len() == net.route.paths.len() {
+                    break;
+                }
+                let mut attempt = legal_rules.clone();
+                attempt.search.weight = weight;
+                net.route.occupy(&mut self.grid, false);
+                let trial = self.propose_with_rules(net, Mode::Legal, reverse, &attempt);
+                if trial.paths.len() > net.route.paths.len() {
+                    net.route = trial;
+                }
+                net.route.occupy(&mut self.grid, true);
             }
-            net.route.occupy(&mut self.grid, true);
         }
     }
 }
@@ -3397,10 +3658,13 @@ pub fn route_automatic(
         *board = output;
         summary
     };
+    let scope = RoutingScope::for_board(board, rules)
+        .ok_or("unsupported layer stack or grid too large")?;
+    let rules = scope.rules();
     let mut verification_ms = 0.;
     let seed = {
         let mut initial =
-            Solver::new(board, rules).ok_or("unsupported layer stack or grid too large")?;
+            Solver::new_in(board, &scope, None).ok_or("unsupported layer stack or grid too large")?;
         let mut nets = requests(&initial.grid, board, rules);
         let mut routes = initial.compete(&mut nets, rounds.min(RESTART), Phase::Initial);
         if rounds > RESTART && nets.iter().any(|n| n.contested != 0) {
@@ -3498,7 +3762,7 @@ pub fn route_automatic(
     }
     drop(seed);
     let mut best = best.ok_or("no legal routing candidate")?;
-    best.repair(rules, project, rounds, &mut routing_ms)?;
+    best.repair(&scope, project, rounds, &mut routing_ms)?;
     Ok(publish(board, best.board, best.summary, routing_ms))
 }
 
@@ -3547,7 +3811,9 @@ fn solve(
     custom: &custom::Spacing,
 ) -> Option<(OceanSummary, Vec<Net>)> {
     let start = Instant::now();
-    let mut solver = Solver::new(board, rules)?;
+    let scope = RoutingScope::for_board(board, rules)?;
+    let rules = scope.rules();
+    let mut solver = Solver::new_in(board, &scope, None)?;
     let mut nets = requests(&solver.grid, board, rules);
     let rounds = rounds.clamp(1, 1000);
     match run {
@@ -3737,7 +4003,8 @@ fn tiny_tapeout_full_width_pad_access() {
     let mut knobs = Knobs::default();
     knobs.infer_from_board(&board, &input);
     let rules = Rules::for_project(&board, &knobs, &input, 0.4, false).unwrap();
-    let mut solver = Solver::new(&board, &rules).unwrap();
+    let scope = RoutingScope::full(&board, rules.clone());
+    let mut solver = Solver::new_in(&board, &scope, None).unwrap();
     let mut nets = requests(&solver.grid, &board, &rules);
     // Negotiation can move other nets, but cannot undo a static pad trap.
     let trapped: usize = nets.iter().map(|n| n.tasks.len() - n.routable.len()).sum();

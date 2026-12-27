@@ -159,7 +159,7 @@ impl Trials<'_> {
         attempt: Attempt,
     ) -> Result<Option<Layout>> {
         let timeout = if matches!(attempt, Attempt::Original) {
-            Duration::from_secs(90)
+            crate::drc::default_timeout(self.project)
         } else {
             self.deadline
                 .saturating_duration_since(Instant::now())
@@ -207,17 +207,21 @@ impl Trials<'_> {
         // Via cost is stored as physical length, so pitch alignment keeps the
         // same mm penalty automatically.
         rules.via_cost = attempt.via_mm().map_or(base.via_cost, ViaCost::Length);
-        let Some(mut solver) = Solver::new_until(self.input, &rules, Some(self.deadline)) else {
+        let Some(scope) = RoutingScope::for_board(self.input, &rules) else {
             return Ok(None);
         };
-        let mut nets = requests(&solver.grid, self.input, &rules);
+        let rules = scope.rules();
+        let Some(mut solver) = Solver::new_in(self.input, &scope, Some(self.deadline)) else {
+            return Ok(None);
+        };
+        let mut nets = requests(&solver.grid, self.input, rules);
         let leads = if matches!(attempt, Attempt::PadEnds | Attempt::PadEndsOrdinary) {
             let leads = access::leads(&solver, &mut nets);
             if leads.is_empty() {
                 eprintln!("[quality] skipped {attempt:?}: no land needs a lead");
                 return Ok(None);
             }
-            solver.grid.freeze_leads(&rules, &leads);
+            solver.grid.freeze_leads(rules, &leads);
             leads
         } else {
             Vec::new()
@@ -275,7 +279,10 @@ impl Trials<'_> {
             return Ok(None);
         }
         let started = Instant::now();
-        let Some(mut solver) = Solver::new_until(self.input, rules, Some(self.deadline)) else {
+        let Some(scope) = RoutingScope::for_board(self.input, rules) else {
+            return Ok(None);
+        };
+        let Some(mut solver) = Solver::new_in(self.input, &scope, Some(self.deadline)) else {
             return Ok(None);
         };
         for n in &mut nets {
@@ -385,12 +392,13 @@ pub fn route(
     // Keep total quality-mode optimization and retries bounded. A verified
     // clean baseline is always returned even if optional optimization expires.
     let mut original = board.clone();
+    let timeout = crate::drc::default_timeout(project);
     let trials = Trials {
-        unrouted: check(&mut original, project, Duration::from_secs(90))?,
+        unrouted: check(&mut original, project, timeout)?,
         input: board,
         project,
         start,
-        deadline: start + Duration::from_secs(90),
+        deadline: start + timeout,
         rounds: rounds.clamp(1, 1000),
         watched: watched(board, rules, protect),
     };

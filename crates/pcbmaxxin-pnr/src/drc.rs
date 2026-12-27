@@ -335,7 +335,7 @@ fn isolated_check(path: &Path, all_tracks: bool) -> Result<Checked, PnrError> {
             std::fs::copy(rules, copy.with_extension(ext)).map_err(io)?;
         }
     }
-    run_check_with_timeout(&copy, Refill::ReportOnly, all_tracks, Duration::from_secs(90))
+    run_check_with_timeout(&copy, Refill::ReportOnly, all_tracks, default_timeout(&copy))
 }
 
 pub fn score_report(board: &Path) -> Result<serde_json::Value, PnrError> {
@@ -364,9 +364,25 @@ pub fn compare(before: &Path, after: &Path) -> Result<serde_json::Value, PnrErro
         "new_blocking":extra(&b.blocking,&a.blocking)}))
 }
 
+pub(crate) fn default_timeout(board_path: &Path) -> Duration {
+    const BASE_SECS: u64 = 90;
+    const MAX_SECS: u64 = 420;
+    const BYTES_PER_EXTRA_SEC: u64 = 400_000;
+    let extra = std::fs::metadata(board_path)
+        .map(|m| m.len() / BYTES_PER_EXTRA_SEC)
+        .unwrap_or(0);
+    Duration::from_secs(BASE_SECS.saturating_add(extra).min(MAX_SECS))
+}
+
 /// Run `kicad-cli pcb drc --format json` and parse violation counts.
 pub fn run_kicad_drc(board_path: &Path) -> Result<DrcReport, PnrError> {
-    Ok(run_check_with_timeout(board_path, Refill::ReportOnly, false, Duration::from_secs(90))?.report)
+    Ok(run_check_with_timeout(
+        board_path,
+        Refill::ReportOnly,
+        false,
+        default_timeout(board_path),
+    )?
+    .report)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -379,11 +395,11 @@ pub(crate) enum Refill {
 // By default KiCad names one error per track, and not always the same one.
 // Another error of a retained track would then look new, so compare them all.
 pub(crate) fn refill_copy(path: &Path) -> Result<Checked, PnrError> {
-    run_check_with_timeout(path, Refill::SaveBoard, true, Duration::from_secs(90))
+    run_check_with_timeout(path, Refill::SaveBoard, true, default_timeout(path))
 }
 
 pub(crate) fn check(board_path: &Path) -> Result<Checked, PnrError> {
-    run_check_with_timeout(board_path, Refill::ReportOnly, true, Duration::from_secs(90))
+    run_check_with_timeout(board_path, Refill::ReportOnly, true, default_timeout(board_path))
 }
 
 pub(crate) fn check_routes_until(
