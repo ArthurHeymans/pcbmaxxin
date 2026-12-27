@@ -6,6 +6,10 @@ use pcbmaxxin_core::{Board, Rect, Side};
 use std::sync::Arc;
 
 pub(super) const WALL: u32 = u32::MAX;
+/// The most that repeated conflicts can add to the price of a cell.
+pub(super) const MAX_HISTORY: u16 = 2000;
+/// A via enters a neck in one cell, a track in about ten.
+const NECK_VIA_PRICE: u16 = 10 * MAX_HISTORY;
 const _: () = assert!(pcbmaxxin_core::board::MAX_NET_ID < WALL);
 
 #[derive(Default, Clone, Copy)]
@@ -405,6 +409,7 @@ pub(super) struct Grid {
     // from the base search lattice, which otherwise changes congestion in
     // unrelated areas. Restricted repairs mark them to avoid reusing them.
     forbidden_steps: Arc<std::collections::HashSet<Step>>,
+    reserved: std::collections::HashSet<usize>,
     // What this grid's own copper reserves, and what copper routed on
     // each view reserves here, indexed like views().
     stencil: Stencil,
@@ -658,11 +663,16 @@ impl Grid {
         Self::build(board, rules, None, layers, None)
     }
 
+    /// Every copper layer, dedicated inner planes included.
+    pub(super) fn physical(board: &Board, rules: &Rules) -> Option<Self> {
+        let layers = board.copper_layers.iter().map(|l| l.name.clone()).collect();
+        Self::build(board, rules, None, layers, None)
+    }
+
     pub fn refill(board: &Board, rules: &Rules) -> Option<Self> {
         // Flood existing fills across *all* layers. Mark dedicated inner
         // planes unavailable for new wire, not absent from connectivity.
-        let layers = board.copper_layers.iter().map(|l| l.name.clone()).collect();
-        let mut grid = Self::build(board, rules, None, layers, None)?;
+        let mut grid = Self::physical(board, rules)?;
         for (i, layer) in board.copper_layers.iter().enumerate() {
             if layer.kind == "power" && i > 0 && i + 1 < grid.layers.len() {
                 for cell in &mut grid.cells[i * grid.area..(i + 1) * grid.area] {
@@ -758,6 +768,7 @@ impl Grid {
             solid: vec![],
             steps: Arc::default(),
             forbidden_steps: Arc::default(),
+            reserved: Default::default(),
             stencil: Stencil::default(),
             sources: Vec::new(),
         };
@@ -1168,6 +1179,39 @@ impl Grid {
         }
     }
 
+    /// Price tracks out of a neck on every class view. Crossing it stays
+    /// possible, because a pin may have no other way out.
+    pub(super) fn reserve_neck(&mut self, neck: &super::islands::Neck) {
+        // No track can enter a dedicated plane, but every via cuts it.
+        let layer = self.layers.iter().position(|name| *name == neck.layer);
+        // The neck is wide enough for a track. A via has another radius and
+        // takes the pour's room on every layer.
+        let wire = neck.radius;
+        let drill = wire + (self.profile.diameter - self.profile.width) / 2.;
+        let reach = wire.max(drill);
+        let mut near = Vec::new();
+        for &p in &neck.points {
+            self.visit(p, (reach, reach), |id, q| {
+                let d = (p.0 - q.0).hypot(p.1 - q.1);
+                near.extend(layer.filter(|_| d <= wire).map(|l| l * self.area + id));
+                near.extend((d <= drill).then_some(self.holes + id));
+            });
+        }
+        for id in near {
+            self.cells[id].history = if id < self.holes { MAX_HISTORY } else { NECK_VIA_PRICE };
+            self.reserved.insert(id);
+        }
+        for grid in &mut self.wider {
+            grid.reserve_neck(neck);
+        }
+    }
+
+    /// Whether a cell belongs to a neck. Edits after the search ignore its
+    /// price, so they must ask.
+    pub(super) fn is_reserved(&self, id: usize) -> bool {
+        self.reserved.contains(&id)
+    }
+
     pub(super) fn restrict_layers(&mut self, allowed: &[String]) {
         for (i, layer) in self.layers.iter().enumerate() {
             if !allowed.is_empty() && !allowed.contains(layer) {
@@ -1302,7 +1346,7 @@ impl Grid {
             self.visit_band((s.x0, s.y0), (s.x1, s.y1), r, |i, (x, y)| {
                 let d = pt_seg_dist((x, y), (s.x0, s.y0), (s.x1, s.y1));
                 if let Some(l) = layer {
-                    if d < wire - 1e-7 {
+                    if d < wire - rules.tolerance {
                         mark(Resource::Wire(l * area + i), item);
                     } else if d < step_r {
                         let (col, row) = ((i % self.nx) as isize, (i / self.nx) as isize);
@@ -1314,9 +1358,9 @@ impl Grid {
                             }
                             let (ux, uy) = dir.offset();
                             let to = (x + ux * pitch, y + uy * pitch);
-                            if pt_seg_dist(to, (s.x0, s.y0), (s.x1, s.y1)) >= wire - 1e-7
+                            if pt_seg_dist(to, (s.x0, s.y0), (s.x1, s.y1)) >= wire - rules.tolerance
                                 && seg_seg_dist((x, y), to, (s.x0, s.y0), (s.x1, s.y1))
-                                    < wire - 1e-7
+                                    < wire - rules.tolerance
                             {
                                 mark(
                                     Resource::Step(Step {
@@ -1329,7 +1373,7 @@ impl Grid {
                         }
                     }
                 }
-                if d < hole - 1e-7 {
+                if d < hole - rules.tolerance {
                     mark(Resource::Drill(self.holes + i), item);
                 }
             });
@@ -1347,7 +1391,7 @@ impl Grid {
             let item = CopperRef::Via(idx);
             self.visit((v.x, v.y), (r, r), |i, (x, y)| {
                 let d = (x - v.x).hypot(y - v.y);
-                if d < wire - 1e-7 {
+                if d < wire - rules.tolerance {
                     for l in 0..self.layers.len() {
                         mark(Resource::Wire(l * area + i), item);
                     }
@@ -1361,8 +1405,8 @@ impl Grid {
                         }
                         let (ux, uy) = dir.offset();
                         let to = (x + ux * pitch, y + uy * pitch);
-                        if (to.0 - v.x).hypot(to.1 - v.y) >= wire - 1e-7
-                            && pt_seg_dist((v.x, v.y), (x, y), to) < wire - 1e-7
+                        if (to.0 - v.x).hypot(to.1 - v.y) >= wire - rules.tolerance
+                            && pt_seg_dist((v.x, v.y), (x, y), to) < wire - rules.tolerance
                         {
                             for l in 0..self.layers.len() {
                                 mark(
@@ -1376,7 +1420,7 @@ impl Grid {
                         }
                     }
                 }
-                if d < hole - 1e-7 {
+                if d < hole - rules.tolerance {
                     mark(Resource::Drill(self.holes + i), item);
                 }
             });
@@ -1406,7 +1450,9 @@ impl Grid {
                         .into_iter()
                         .all(|col| {
                             let xy = row * self.nx + col;
-                            !self.solid[xy] && self.cells[layer * self.area + xy].owner == 0
+                            !self.solid[xy]
+                                && self.cells[layer * self.area + xy].owner == 0
+                                && !self.is_reserved(layer * self.area + xy)
                         })
                 })
         })

@@ -13,8 +13,7 @@ use std::path::{Path, PathBuf};
 
 // DRC descriptions can use KiCad's display name, but saved polygons and
 // emitted tracks use the canonical layer name. Never rewrite DRC findings.
-fn refill_copy(copy: &Path, board: &Board) -> Result<Checked, crate::PnrError> {
-    let mut checked = crate::drc::refill_copy(copy)?;
+pub(super) fn canonical_layers(mut checked: Checked, board: &Board) -> Checked {
     for layer in checked.repair_layers() {
         let mut matches = board.doc.ast().layers.iter().filter(|l| {
             l.user_name.as_deref() == Some(layer.as_str())
@@ -27,7 +26,11 @@ fn refill_copy(copy: &Path, board: &Board) -> Result<Checked, crate::PnrError> {
             layer.clone_from(name);
         }
     }
-    Ok(checked)
+    checked
+}
+
+pub(super) fn refill_copy(copy: &Path, board: &Board) -> Result<Checked, crate::PnrError> {
+    Ok(canonical_layers(crate::drc::refill_copy(copy)?, board))
 }
 
 fn clear_keepouts(board: &Board, s: &TrackSegment) -> bool {

@@ -432,12 +432,17 @@ enum Attempt {
     ReverseRemainder,
 }
 
+/// Rejected refills that may each reserve more necks for cut pours.
+const POUR_RETRIES: usize = 8;
+
 struct Pass<'a> {
     rounds: usize,
     plan: &'a Plan,
     attempt: Attempt,
     stages: &'a mut Stages,
     mode: Mode,
+    /// Kept clear for pours that earlier attempts cut apart.
+    necks: &'a [super::islands::Neck],
 }
 
 /// What routing one group achieved.
@@ -503,6 +508,9 @@ fn group(
         }
         solver.grid.prefer(&t.prefer_layers, t.corridor_mm);
     }
+    for neck in pass.necks.iter().filter(|n| n.held) {
+        solver.grid.reserve_neck(neck);
+    }
     pass.stages.freeze += freeze.elapsed().as_secs_f64();
     let search = Instant::now();
     let mut nets = selected_requests(&solver.grid, board, rules, |id| {
@@ -550,6 +558,10 @@ fn group(
     {
         pair::route(&mut solver, &mut nets, *gap_mm)?;
     } else {
+        // Necks are priced before the search and must survive a retry.
+        let prices = (plan.guide != guide::Guide::Direct).then(|| {
+            solver.grid.banks_mut().map(|cells| cells.iter().map(|c| c.history).collect()).collect::<Vec<Vec<_>>>()
+        });
         seeded = guide::seed(&mut solver, &mut nets, plan.guide)?;
         solver.negotiate(&mut nets, rounds, &PlaneFeedback::default(), None);
         if seeded > 0 && nets.iter().any(|n| n.tasks.len() != n.route.paths.len()) {
@@ -558,10 +570,10 @@ fn group(
             );
             // No topology, history or demand from the guided attempt may
             // affect the control. Static copper and pad access are identical.
-            for cells in solver.grid.banks_mut() {
-                for c in cells {
+            for (cells, prices) in solver.grid.banks_mut().zip(prices.iter().flatten()) {
+                for (c, &price) in cells.iter_mut().zip(prices) {
                     c.demand = 0;
-                    c.history = 0;
+                    c.history = price;
                 }
             }
             for n in &mut nets {
@@ -689,6 +701,36 @@ fn group(
     }
     pass.stages.local_check += check.elapsed().as_secs_f64();
     Ok(Routed { seeded, connected, missing })
+}
+
+/// Route a named task, looking between the usual grid lines when its nets
+/// find no way through, or when they only did by cutting off a pour.
+fn named(
+    board: &mut Board,
+    rules: &Rules,
+    task: &Task,
+    ids: &HashSet<u32>,
+    pass: &mut Pass<'_>,
+) -> Result<Routed> {
+    let lanes = |board: &mut Board, pass: &mut Pass<'_>| {
+        super::escape::align_lanes(board, rules, ids, &task.layers).iter().find_map(|rules| {
+            // A constraint can fail after the copper is on the board.
+            let mut trial = board.clone();
+            let routed = group(&mut trial, rules, Some(task), ids, pass).ok()?;
+            *board = trial;
+            Some(routed)
+        })
+    };
+    let cut = pass.necks.iter().any(|n| !n.held);
+    if cut && let Some(routed) = lanes(board, pass) {
+        return Ok(routed);
+    }
+    match group(board, rules, Some(task), ids, pass) {
+        Err(blocked) if !cut && (blocked.is::<Blocked>() || blocked.is::<pair::NoJointPath>()) => {
+            lanes(board, pass).ok_or(blocked)
+        }
+        result => result,
+    }
 }
 
 struct Prepared<'a> {
@@ -909,7 +951,7 @@ impl Prepared<'_> {
                 continue;
             }
             let (s, v) = (board.segments.len(), board.vias.len());
-            let count = group(board, rules, Some(task), ids, pass)?.seeded;
+            let count = named(board, rules, task, ids, pass)?.seeded;
             seeded += count;
             if let Some(ref mut c) = cache {
                 c.push(std::sync::Arc::new(session::Delta {
@@ -956,6 +998,7 @@ fn local(
             attempt: Attempt::First,
             stages: &mut stages,
             mode: Mode::Complete,
+            necks: &[],
         },
         cache,
     )?;
@@ -967,6 +1010,18 @@ fn local(
     Ok(
         json!({"verified":false,"preserved_nets":plan.remaining.preserved(),"reused_groups":reused,"tasks":tasks,"guided_routes":seeded,"stages_seconds":stages,"preview_seconds":start.elapsed().as_secs_f64()}),
     )
+}
+
+/// One routed candidate with KiCad's view of exactly this board.
+struct Candidate {
+    board: Board,
+    seeded: usize,
+    route_seconds: f64,
+    stitches: usize,
+    checked: crate::drc::Checked,
+    judged: Result<Vec<Value>>,
+    /// Room that its pours still need, if it was rejected.
+    wanted: Vec<super::islands::Neck>,
 }
 
 /// The caller supplies a private sibling project for refill, never the input.
@@ -985,28 +1040,33 @@ pub fn run(input: &Path, spec: &Path, scratch: &Path, rounds: usize) -> Result<(
         .collect::<Vec<_>>();
     // Defer baseline DRC until local geometry accepts a candidate.
     let mut before = None;
-    let mut route = |prepared: &mut Prepared<'_>, attempt| -> Result<_> {
+    // Leaves `prepared` as it was, whether or not a route is found.
+    let mut route = |prepared: &mut Prepared<'_>, attempt, necks: &[super::islands::Neck]| -> Result<Candidate> {
         let mut stitches = 0;
+        let fixed = prepared.board.clone();
         let routing = Instant::now();
-        let seeded = prepared.route(
+        let routed = prepared.route(
             &mut Pass {
                 rounds,
                 plan: &plan,
                 attempt,
                 stages: &mut stages,
                 mode: Mode::Complete,
+                necks,
             },
             None,
-        )?;
+        );
+        let mut candidate = std::mem::replace(&mut prepared.board, fixed);
+        let seeded = routed?;
         let route_seconds = routing.elapsed().as_secs_f64();
-        let board = &mut prepared.board;
+        let board = &mut candidate;
         let check = Instant::now();
         if before.is_none() {
             fs::copy(input, scratch)?;
-            before = Some(crate::drc::check(scratch)?);
+            before = Some(super::super::planes::canonical_layers(crate::drc::check(scratch)?, board));
         }
         board.save(scratch)?;
-        let mut checked = crate::drc::refill_copy(scratch)?;
+        let mut checked = super::super::planes::refill_copy(scratch, board)?;
         stages.kicad += check.elapsed().as_secs_f64();
         // Never allow plane repair to touch preserved copper or a named net.
         if plan.remaining == Remaining::Route
@@ -1016,9 +1076,10 @@ pub fn run(input: &Path, spec: &Path, scratch: &Path, rounds: usize) -> Result<(
             let repair = Instant::now();
             super::super::planes::repair_checked(board, input, &prepared.knobs)?;
             board.save(scratch)?;
-            checked = crate::drc::refill_copy(scratch)?;
+            checked = super::super::planes::refill_copy(scratch, board)?;
             stages.repair += repair.elapsed().as_secs_f64();
         }
+        let mut stitched = None;
         if !plan.stitch_nets.is_empty()
             && checked.report.unconnected_count == 0
             && checked.report.by_type.contains_key("isolated_copper")
@@ -1034,11 +1095,13 @@ pub fn run(input: &Path, spec: &Path, scratch: &Path, rounds: usize) -> Result<(
             state.stitch_selected(board, input, &prepared.knobs, &plan.stitch_nets)?;
             stitches = board.vias.len() - initial;
             checked = state.checked;
+            stitched = Some(state.fills);
             // Stitch trials already verified the exact export. Only named
             // tasks need another saved snapshot for post-stitch measurements.
             if stitches != 0 && !prepared.groups.is_empty() {
                 board.save(scratch)?;
-                checked = crate::drc::refill_copy(scratch)?;
+                checked = super::super::planes::refill_copy(scratch, board)?;
+                stitched = None;
             }
             stages.repair += repair.elapsed().as_secs_f64();
         }
@@ -1056,47 +1119,71 @@ pub fn run(input: &Path, spec: &Path, scratch: &Path, rounds: usize) -> Result<(
             plan.tasks.iter().map(|t| t.measure(&refilled)).collect()
         };
         let judged = judge();
-        Ok((seeded, route_seconds, stitches, checked, judged))
+        let mut wanted = Vec::new();
+        // On a whole board most pours are cut in many places, and rerouting
+        // everything for each refill has not closed them.
+        if judged.is_err() && plan.remaining != Remaining::Route {
+            wanted = super::islands::spoke_room(board, checked.newly_starved(reference), necks);
+            let broken = checked.broken_pours(reference);
+            if !broken.is_empty() {
+                let fills = match stitched {
+                    Some(fills) => fills,
+                    None => Board::load(scratch)?.saved_fills(),
+                };
+                wanted.extend(super::islands::necks(
+                    board, &fills, &prepared.board, &prepared.base, broken.into_iter(), necks,
+                ));
+            }
+        }
+        Ok(Candidate { board: candidate, seeded, route_seconds, stitches, checked, judged, wanted })
     };
-    let mut attempt = |prepared: &mut Prepared<'_>| -> Result<_> {
-        let next = if plan.remaining != Remaining::Keep {
+    let mut attempt = |prepared: &mut Prepared<'_>| -> Result<Candidate> {
+        let tuned = |t: &Task| matches!(t.route, Route::Pair { .. } | Route::Bus { .. });
+        let mut best = route(prepared, Attempt::First, &[])?;
+        // Tuning elsewhere only helps against opens.
+        let fallback = if plan.remaining != Remaining::Keep {
             Some(Attempt::ReverseRemainder)
         } else {
-            let tuned = |t: &Task| matches!(t.route, Route::Pair { .. } | Route::Bus { .. });
-            plan.tasks.iter().any(tuned).then_some(Attempt::Retune)
+            (best.checked.report.unconnected_count > 0 && plan.tasks.iter().any(tuned)).then_some(Attempt::Retune)
         };
-        let retry = next.map(|next| (next, prepared.board.clone()));
-        let (mut seeded, mut route_seconds, mut stitches, mut checked, mut judged) =
-            route(prepared, Attempt::First)?;
-        let opens = checked.report.unconnected_count;
-        let rejected = |next| match next {
-            Attempt::First => false,
-            Attempt::Retune => opens > 0,
-            Attempt::ReverseRemainder => judged.is_err(),
-        };
-        if let Some((next, other)) = retry.filter(|&(next, _)| rejected(next)) {
-            match (&judged, next) {
-                (Err(reason), Attempt::ReverseRemainder) => {
-                    eprintln!("[plan] {reason}, trying the unlisted nets in reverse order");
-                }
-                _ => eprintln!("[plan] {opens} opens after refill, trying alternate tuning locations"),
+        let mut necks: Vec<super::islands::Neck> = Vec::new();
+        for _ in 0..POUR_RETRIES {
+            let (Err(reason), false) = (&best.judged, best.wanted.is_empty()) else { break };
+            eprintln!("[plan] {reason}, reserving {} necks", best.wanted.len());
+            let tracks = &best.board.segments[prepared.board.segments.len()..];
+            let vias = &best.board.vias[prepared.board.vias.len()..];
+            for neck in &mut necks {
+                neck.held &= !neck.crossed(tracks, vias);
             }
-            prepared.board = other;
-            let (count, elapsed, added, report, result) = route(prepared, next)?;
-            stitches = added;
-            judged = result;
-            route_seconds += elapsed;
-            seeded = count;
-            checked = report;
+            necks.append(&mut best.wanted);
+            match route(prepared, Attempt::First, &necks) {
+                Ok(next) => best = Candidate { route_seconds: best.route_seconds + next.route_seconds, ..next },
+                Err(error) => {
+                    eprintln!("[plan] {error}");
+                    break;
+                }
+            }
         }
-        let tasks = judged?;
-        Ok((seeded, route_seconds, stitches, checked.report, tasks))
+        if let (Err(reason), Some(next)) = (&best.judged, fallback) {
+            let how = match next {
+                Attempt::Retune => "alternate tuning locations",
+                _ => "the unlisted nets in reverse order",
+            };
+            eprintln!("[plan] {reason}, trying {how}");
+            // This worked without necks before. Do not make it depend on them.
+            let other = route(prepared, next, &[])?;
+            best = Candidate { route_seconds: best.route_seconds + other.route_seconds, ..other };
+        }
+        match best.judged {
+            Ok(_) => Ok(best),
+            Err(reason) => Err(reason),
+        }
     };
     // Try fixed placement first. Never reuse old routes or search indices
     // after moving pads. An already verified solution needs no displacement.
     let retry = plan.shift_mm.map(|mm| (mm, prepared.board.clone()));
-    let (seeded, route_seconds, stitches, drc, tasks) = match attempt(&mut prepared) {
-        Ok(report) => report,
+    let accepted = match attempt(&mut prepared) {
+        Ok(candidate) => candidate,
         Err(first) => {
             let Some((mm, mut trial)) = retry else {
                 return Err(first);
@@ -1115,7 +1202,8 @@ pub fn run(input: &Path, spec: &Path, scratch: &Path, rounds: usize) -> Result<(
             attempt(&mut prepared)?
         }
     };
-    let board = prepared.board;
+    let Candidate { board, seeded, route_seconds, stitches, checked, judged, .. } = accepted;
+    let tasks = judged?;
     let moved: Vec<_> = board
         .footprints
         .iter()
@@ -1123,6 +1211,6 @@ pub fn run(input: &Path, spec: &Path, scratch: &Path, rounds: usize) -> Result<(
         .filter(|(fp, old)| (fp.x, fp.y) != *old)
         .map(|(fp, old)| json!({"ref":fp.refdes,"before":old,"after":[fp.x,fp.y]}))
         .collect();
-    let report = json!({"verified":true,"preserved_nets":plan.remaining.preserved(),"stitch_vias":stitches,"stages_seconds":stages,"guided_routes":seeded,"tasks":tasks,"moved":moved,"drc":drc,"routing_seconds":route_seconds,"verified_seconds":start.elapsed().as_secs_f64()});
+    let report = json!({"verified":true,"preserved_nets":plan.remaining.preserved(),"stitch_vias":stitches,"stages_seconds":stages,"guided_routes":seeded,"tasks":tasks,"moved":moved,"drc":checked.report,"routing_seconds":route_seconds,"verified_seconds":start.elapsed().as_secs_f64()});
     Ok((board, report))
 }

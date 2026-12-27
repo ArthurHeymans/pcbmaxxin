@@ -334,13 +334,16 @@ fn search(
             let c = g.cells[g.holes + tips[i] % g.area];
             c.demand == 0 && (c.owner == 0 || c.owner == ids[i])
         }) {
+            // The step below charges the landing cells, not the drills.
+            let necks = tips.iter().map(|t| g.holes + t % g.area).filter(|&hole| g.is_reserved(hole))
+                .map(|hole| u32::from(g.cells[hole].history)).sum::<u32>();
             for l in 0..g.layers.len() {
                 if l == layer {
                     continue;
                 }
                 let next = tips.map(|t| l * g.area + t % g.area);
                 if (0..2).all(|i| g.free_for_wire(next[i], ids[i])) {
-                    push(next, 2 * r.via_steps, true);
+                    push(next, 2 * r.via_steps + necks, true);
                 }
             }
         }
@@ -436,6 +439,10 @@ pub(super) fn negotiate(
         n.route.occupy(&mut solver.grid, true);
     }
 }
+
+#[derive(Debug, thiserror::Error)]
+#[error("no joint path for {0} and {1}")]
+pub(super) struct NoJointPath(String, String);
 
 pub(super) fn route(solver: &mut Solver<'_>, nets: &mut [Net], gap: f64) -> Result<()> {
     let floor = solver.rules.coupled_floor(nets[0].id, nets[1].id);
@@ -553,9 +560,6 @@ pub(super) fn route(solver: &mut Solver<'_>, nets: &mut [Net], gap: f64) -> Resu
             n.route.occupy(&mut solver.grid, false);
         }
     }
-    Err(format!(
-        "no joint path for {} and {}",
-        solver.board.net_name_by_id[&ids[0]], solver.board.net_name_by_id[&ids[1]]
-    )
-    .into())
+    let [a, b] = ids.map(|id| solver.board.net_name_by_id[&id].clone());
+    Err(NoJointPath(a, b).into())
 }

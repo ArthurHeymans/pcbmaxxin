@@ -181,6 +181,27 @@ impl Checked {
         })
     }
 
+    fn more_opens<'a>(&'a self, before: &'a Self) -> impl Iterator<Item = &'a str> {
+        self.open_items.iter().filter(|(net, pairs)| {
+            pairs.len() > before.open_items.get(*net).map_or(0, Vec::len)
+        }).map(|(net, _)| net.as_str())
+    }
+
+    /// Nets whose poured copper this refill left open or in more pieces.
+    pub(crate) fn broken_pours<'a>(&'a self, before: &'a Self) -> std::collections::BTreeSet<&'a str> {
+        self.more_opens(before)
+            .chain(self.new_islands(before).map(|island| island.net.as_str()))
+            .collect()
+    }
+
+    /// Pads that only this refill left with too few thermal spokes. Both
+    /// reports must use the same layer names.
+    pub(crate) fn newly_starved<'a>(&'a self, before: &'a Self) -> impl Iterator<Item = &'a Thermal> {
+        self.thermals.iter().filter(|t| {
+            !before.thermals.iter().any(|b| (&b.layer, b.center, &b.item) == (&t.layer, t.center, &t.item))
+        })
+    }
+
     pub(crate) fn validate_against(&self, before: &Self) -> Result<(), PnrError> {
         if self.report.unconnected_count != 0 {
             return Err(PnrError::Drc(format!("{} open connections after refill: {:?}",
@@ -210,10 +231,7 @@ impl Checked {
     /// The first open or blocking finding that `before` did not have.
     /// Unlike `validate_against`, this tolerates opens already there.
     pub(crate) fn new_blocking(&self, before: &Self) -> Option<String> {
-        let open = self.open_items.iter().find(|(net, pairs)| {
-            before.open_items.get(*net).is_none_or(|prior| pairs.len() > prior.len())
-        });
-        if let Some((net, _)) = open {
+        if let Some(net) = self.more_opens(before).next() {
             return Some(format!("new open on {net}"));
         }
         self.blocking.iter().find_map(|(item, n)| {
@@ -306,7 +324,7 @@ impl Checked {
 
 // KiCad can create .kicad_prl next to the file it checks. Keep analysis
 // commands read-only and preserve the board stem for project resolution.
-fn isolated_check(path: &Path) -> Result<Checked, PnrError> {
+fn isolated_check(path: &Path, all_tracks: bool) -> Result<Checked, PnrError> {
     let io = |e: std::io::Error| PnrError::Drc(e.to_string());
     let dir = tempfile::tempdir().map_err(io)?;
     let copy = dir.path().join(path.file_name().ok_or_else(|| PnrError::Drc("missing board name".into()))?);
@@ -317,11 +335,11 @@ fn isolated_check(path: &Path) -> Result<Checked, PnrError> {
             std::fs::copy(rules, copy.with_extension(ext)).map_err(io)?;
         }
     }
-    check(&copy)
+    run_check_with_timeout(&copy, Refill::ReportOnly, all_tracks, Duration::from_secs(90))
 }
 
 pub fn score_report(board: &Path) -> Result<serde_json::Value, PnrError> {
-    let checked = isolated_check(board)?;
+    let checked = isolated_check(board, false)?;
     let mut report = serde_json::to_value(&checked.report).map_err(|e| PnrError::Drc(e.to_string()))?;
     report["opens_by_net"] = serde_json::json!(checked.open_items.iter()
         .map(|(name, pairs)| (name, pairs.len())).collect::<BTreeMap<_,_>>());
@@ -337,8 +355,8 @@ pub fn compare(before: &Path, after: &Path) -> Result<serde_json::Value, PnrErro
             (count > 0).then(|| json!({"kind":key.0,"items":key.1,"count":count}))
         }).collect()
     }
-    let a = isolated_check(before)?;
-    let b = isolated_check(after)?;
+    let a = isolated_check(before, true)?;
+    let b = isolated_check(after, true)?;
     let opens = |report: &Checked| report.open_items.iter()
         .map(|(name, pairs)| (name.clone(), pairs.len())).collect::<BTreeMap<_,_>>();
     Ok(json!({"before":a.report,"after":b.report,"opens_before":opens(&a),"opens_after":opens(&b),
@@ -348,7 +366,7 @@ pub fn compare(before: &Path, after: &Path) -> Result<serde_json::Value, PnrErro
 
 /// Run `kicad-cli pcb drc --format json` and parse violation counts.
 pub fn run_kicad_drc(board_path: &Path) -> Result<DrcReport, PnrError> {
-    Ok(check(board_path)?.report)
+    Ok(run_check_with_timeout(board_path, Refill::ReportOnly, false, Duration::from_secs(90))?.report)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -358,12 +376,14 @@ pub(crate) enum Refill {
     SaveBoard,
 }
 
+// By default KiCad names one error per track, and not always the same one.
+// Another error of a retained track would then look new, so compare them all.
 pub(crate) fn refill_copy(path: &Path) -> Result<Checked, PnrError> {
-    run_check_with_timeout(path, Refill::SaveBoard, false, Duration::from_secs(90))
+    run_check_with_timeout(path, Refill::SaveBoard, true, Duration::from_secs(90))
 }
 
 pub(crate) fn check(board_path: &Path) -> Result<Checked, PnrError> {
-    run_check_with_timeout(board_path, Refill::ReportOnly, false, Duration::from_secs(90))
+    run_check_with_timeout(board_path, Refill::ReportOnly, true, Duration::from_secs(90))
 }
 
 pub(crate) fn check_routes_until(
@@ -629,7 +649,7 @@ fn bare_input_cannot_grandfather_isolated_copper() {
     let input = std::path::PathBuf::from(std::env::var_os("DEMOS").expect("DEMOS"))
         .join("cm5_minima/CM5_MINIMA_3.kicad_pcb");
     let board = Board::load(&input).unwrap();
-    let routed = isolated_check(&input).unwrap();
+    let routed = isolated_check(&input, true).unwrap();
     assert_eq!(routed.report.unconnected_count, 0);
     assert!(routed.islands.values().any(|island| island.net == "GND"));
     assert!(routed.validate_plan(&routed, PlanInput::from(&board)).is_ok());

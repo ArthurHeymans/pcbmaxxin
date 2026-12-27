@@ -334,6 +334,8 @@ pub(super) struct Circuit<'a> {
     gaps: HashMap<u32, f64>,
     /// Tracks of these two nets may run this close together.
     coupled: Option<([u32; 2], f64)>,
+    /// How far short of a gap copper may fall before it counts as a conflict.
+    tolerance: f64,
     hole_clearance: f64,
 }
 
@@ -550,6 +552,7 @@ impl<'a> Circuit<'a> {
             clearance,
             gaps,
             coupled: None,
+            tolerance: rules.map_or(0., |r| r.tolerance).max(0.000001),
             hole_clearance: rules.map_or(0., |r| r.hole_clearance),
         };
         for fp in &board.footprints {
@@ -878,7 +881,7 @@ impl<'a> Circuit<'a> {
                     }
                 } else if i >= self.fixed.len() {
                     let gap = body.gap(other);
-                    if gap < self.required_gap(body, other) - 0.000001 {
+                    if gap < self.required_gap(body, other) - self.tolerance {
                         let key = (body.net.min(other.net), body.net.max(other.net));
                         let prior = conflicts.entry(key).or_insert(gap);
                         *prior = prior.min(gap);

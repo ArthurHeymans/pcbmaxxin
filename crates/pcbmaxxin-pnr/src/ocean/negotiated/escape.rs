@@ -2,7 +2,7 @@
 //! of routed nets. Only explicitly opted-in, unlocked passives can move.
 use super::{Grid, NetClasses, Rules};
 use pcbmaxxin_core::{Board, Footprint, Knobs, Pad, Side};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 fn nm(x: f64) -> i64 {
     (x * 1e6).round() as i64
@@ -194,6 +194,155 @@ pub(super) fn align_leads(
     }
     best.map(|fit| (fit.pitch, fit.phase))
 }
+
+/// A gap between retained copper that a track fits through with less than
+/// one grid step to spare.
+struct Lane {
+    /// Position across the lane, on one of `LANE_AXES`.
+    at: f64,
+    /// Down to `-LANE_TOLERANCE`.
+    slack: f64,
+    length: f64,
+}
+
+/// Unit normals of the four track directions. A lattice line normal to a
+/// diagonal lies at a multiple of pitch / sqrt(2).
+const LANE_AXES: [super::Point; 4] = {
+    const D: f64 = std::f64::consts::FRAC_1_SQRT_2;
+    [(1., 0.), (0., 1.), (D, -D), (D, D)]
+};
+
+/// Retained tracks need not lie on any pad row, so a lane between two of
+/// them can miss every line of the ordinary lattice. Return lattices that
+/// reach the most such length on `layers`, or on all if empty, coarsest first.
+pub(super) fn align_lanes(board: &Board, rules: &Rules, nets: &HashSet<u32>, layers: &[String]) -> Vec<Rules> {
+    struct Wall {
+        at: f64,
+        span: [f64; 2],
+        reach: f64,
+        track: bool,
+    }
+    const MIN_LANE_MM: f64 = 0.2;
+    // Nets of one class need its lanes. A mixed group gets the Default ones.
+    let (width, gap) = rules.classes.as_ref().map_or((rules.width, rules.clearance), |c| {
+        let mut own = nets.iter().map(|&n| c.exception(n).unwrap_or(c.normal));
+        let first = own.next().unwrap_or(c.normal);
+        let p = if own.all(|p| p == first) { first } else { c.normal };
+        (p.width, p.gap)
+    });
+    let reach = |net: u32, half: f64| half + rules.net_gap(net).max(gap) + width / 2.;
+    let dot = |a: super::Point, b: super::Point| a.0 * b.0 + a.1 * b.1;
+    let mut lanes = [const { Vec::<Lane>::new() }; 4];
+    let allowed = |l: &&String| layers.is_empty() || layers.contains(l);
+    for layer in Grid::routing_layers(board).map(|i| &board.copper_layers[i].name).filter(allowed) {
+        for (axis, &normal) in LANE_AXES.iter().enumerate() {
+            let along = (-normal.1, normal.0);
+            let tracks = board.segments.iter().filter(|s| s.layer == *layer).filter_map(|s| {
+                let (a, b) = ((s.x0, s.y0), (s.x1, s.y1));
+                let (p, q) = (dot(a, normal), dot(b, normal));
+                let (u, v) = (dot(a, along), dot(b, along));
+                // Coordinates are whole nanometres at best and often microns.
+                ((p - q).abs() < 0.002 && (u - v).abs() > MIN_LANE_MM).then(|| Wall {
+                    at: (p + q) / 2., span: [u.min(v), u.max(v)], reach: reach(s.net_id, s.width / 2.), track: true,
+                })
+            });
+            let vias = board.vias.iter().map(|v| {
+                let (p, u) = (dot((v.x, v.y), normal), dot((v.x, v.y), along));
+                Wall { at: p, span: [u, u], reach: reach(v.net_id, v.size / 2.), track: false }
+            });
+            let mut walls: Vec<_> = tracks.chain(vias).collect();
+            walls.sort_by(|a, b| a.at.total_cmp(&b.at));
+            let widest = walls.iter().map(|w| w.reach).fold(0., f64::max);
+            for (i, a) in walls.iter().enumerate() {
+                for b in walls[i + 1..].iter().take_while(|b| b.at - a.at < 2. * widest + rules.pitch) {
+                    let (lo, hi) = (a.at + a.reach, b.at - b.reach);
+                    let slack = hi - lo;
+                    let span = [a.span[0].max(b.span[0]), a.span[1].min(b.span[1])];
+                    if !(a.track || b.track) || slack < -LANE_TOLERANCE || slack >= rules.pitch || span[1] < span[0] {
+                        continue;
+                    }
+                    let at = (lo + hi) / 2.;
+                    // Something else may already run down the middle.
+                    let near = walls.partition_point(|w| w.at < at - widest);
+                    let taken = walls[near..].iter().take_while(|w| w.at <= at + widest).any(|w| {
+                        (w.at - at).abs() < w.reach - slack.max(0.) / 2. - LANE_TOLERANCE
+                            && w.span[0] <= span[1] && w.span[1] >= span[0]
+                    });
+                    if !taken {
+                        lanes[axis].push(Lane { at, slack, length: (span[1] - span[0]).max(MIN_LANE_MM) });
+                    }
+                }
+            }
+        }
+    }
+    if lanes.iter().all(Vec::is_empty) {
+        return Vec::new();
+    }
+    let hit = |lane: &Lane, pitch: f64, phase: f64| {
+        let d = (lane.at - phase).rem_euclid(pitch);
+        d.min(pitch - d) <= lane.slack / 2. + LANE_TOLERANCE
+    };
+    let fit = |pitch: f64| {
+        let pads = Grid::pad_phase(board, pitch);
+        let fine = pitch * std::f64::consts::FRAC_1_SQRT_2;
+        let score = |x: f64, y: f64| {
+            let phases = [(x, pitch), (y, pitch), (dot((x, y), LANE_AXES[2]), fine), (dot((x, y), LANE_AXES[3]), fine)];
+            lanes.iter().zip(phases).flat_map(|(lanes, (phase, pitch))| {
+                lanes.iter().filter(move |l| hit(l, pitch, phase)).map(|l| l.length)
+            }).sum::<f64>()
+        };
+        // Lanes drawn as a bundle share a phase. Try each one once.
+        let distinct = |at: &mut dyn Iterator<Item = f64>| {
+            let mut phases: Vec<_> = at.map(|p| p.rem_euclid(pitch)).collect();
+            phases.sort_by(f64::total_cmp);
+            phases.dedup_by(|a, b| *a - *b < LANE_TOLERANCE);
+            phases
+        };
+        let mut best = (0., [0.; 2]);
+        for x in distinct(&mut lanes[0].iter().map(|l| l.at).chain([pads[0]])) {
+            // A diagonal lane fixes y once x is chosen.
+            let ys = lanes[1].iter().map(|l| l.at).chain([pads[1]])
+                .chain(lanes[2].iter().map(|l| x - l.at * std::f64::consts::SQRT_2))
+                .chain(lanes[3].iter().map(|l| l.at * std::f64::consts::SQRT_2 - x));
+            for y in distinct(&mut { ys }) {
+                let s = score(x, y);
+                if s > best.0 {
+                    best = (s, [x, y]);
+                }
+            }
+        }
+        best
+    };
+    let mut found = Vec::new();
+    let mut reached = 0.;
+    for steps in 1..=4 {
+        let pitch = rules.pitch / f64::from(steps);
+        // Finer lattices cost time on every retry. Stop once two class views
+        // no longer fit.
+        let fits = Grid::view_capacity(board, pitch) >= 2
+            && Grid::keeps_classes(board, rules.classes.as_ref(), pitch, rules.pitch);
+        if pitch < 0.018 || (steps > 1 && !fits) {
+            break;
+        }
+        let (length, phase) = fit(pitch);
+        if length > reached {
+            reached = length;
+            eprintln!("[lanes] pitch {pitch:.4} reaches {length:.2} mm of tight lanes");
+            found.push(Rules {
+                pitch,
+                lead_phase: phase.map(Some),
+                via_steps: (20. / pitch).round() as u32,
+                tolerance: LANE_TOLERANCE,
+                ..rules.clone()
+            });
+        }
+    }
+    found
+}
+
+/// KiCad 10.0.8 accepts a gap up to 0.0005 mm short of the rule. Drawn 45
+/// degree bundles rely on it: micron endpoints leave their gap 0.0002 short.
+const LANE_TOLERANCE: f64 = 0.0004;
 
 // A closed pocket without a drill site can only connect to a pin in
 // the same pocket. Ignore all dynamic demand: a negative result must
