@@ -120,6 +120,8 @@ def main():
                 require('GND' in changed and result['stitch_vias'] > 0, 'missing GND repair with retained arcs')
             print(sum(len(before[n]) for n in keep), 'retained records,', len(changed), 'changed nets,',
                   result['stitch_vias'], 'ground stitches', flush=True)
+        # Two retained tracks leave this net a diagonal lane with no slack.
+        run('StickHub', 'lane', {'remaining': 'keep', 'tasks': [{'route': {'kind': 'signal', 'net': 'Net-(D16-1)'}}]})
         if args.preserve_only:
             return
 

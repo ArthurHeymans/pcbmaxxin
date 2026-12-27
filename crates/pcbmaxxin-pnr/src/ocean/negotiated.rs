@@ -464,6 +464,8 @@ pub struct Rules {
     pitch: f64,
     via_steps: u32,
     expansions: usize,
+    /// How far short of its clearance a track may pass retained copper.
+    pub(super) tolerance: f64,
 }
 
 /// Where trace and via dimensions come from.
@@ -1043,6 +1045,7 @@ impl Rules {
             },
             via_steps: (20. / pitch).round() as u32,
             expansions: 400_000,
+            tolerance: 1e-7,
         }, targets))
     }
     pub(super) fn for_repair(

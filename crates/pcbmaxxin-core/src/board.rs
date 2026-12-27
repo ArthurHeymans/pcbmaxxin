@@ -620,8 +620,8 @@ impl Board {
                 let rim = (u, v);
                 let opposite = (2. * cx - u, 2. * cy - v);
                 let quarter = |s: f64| (cx - s * (v - cy), cy + s * (u - cx));
-                append_edge_arc(&mut edge_cuts, rim, quarter(1.), opposite);
-                append_edge_arc(&mut edge_cuts, opposite, quarter(-1.), rim);
+                append_arc(&mut edge_cuts, EDGE_SAGITTA_MM, rim, quarter(1.), opposite);
+                append_arc(&mut edge_cuts, EDGE_SAGITTA_MM, opposite, quarter(-1.), rim);
                 continue;
             }
             let (Some([x, y]), Some([u, v])) = (g.start, g.end) else {
@@ -685,7 +685,7 @@ impl Board {
                 };
                 if let (Some(a), Some(b)) = (point("start"), point("end")) {
                     if let Some(m) = point("mid") {
-                        append_edge_arc(&mut edge_cuts, a, m, b);
+                        append_arc(&mut edge_cuts, EDGE_SAGITTA_MM, a, m, b);
                     } else {
                         edge_cuts.push((a.0, a.1, b.0, b.1));
                     }
@@ -891,7 +891,7 @@ impl Board {
                     {
                         if let Some(mid) = point("mid") {
                             let mut chords = Vec::new();
-                            append_edge_arc(&mut chords, start, mid, end);
+                            append_arc(&mut chords, EDGE_SAGITTA_MM, start, mid, end);
                             for (x, y, u, v) in chords {
                                 aperture((x, y), (u, v), half + 0.001);
                             }
@@ -1325,7 +1325,7 @@ impl Board {
                             .ok_or_else(mismatch)?;
                         let layer = field("layer").and_then(atom_str).ok_or_else(mismatch)?;
                         let mut chords = Vec::new();
-                        append_edge_arc(&mut chords, point("start")?, point("mid")?, point("end")?);
+                        append_arc(&mut chords, COPPER_SAGITTA_MM, point("start")?, point("mid")?, point("end")?);
                         // Inflate by the chord error on both sides. These are
                         // search obstacles only; save keeps the original arc.
                         arc_obstacles.extend(chords.into_iter().map(|(x0, y0, x1, y1)| {
@@ -1334,7 +1334,7 @@ impl Board {
                                 y0,
                                 x1,
                                 y1,
-                                width: width + 0.002,
+                                width: width + 2. * COPPER_SAGITTA_MM,
                                 layer: layer.into(),
                                 net_id: id,
                             }
@@ -2267,10 +2267,16 @@ fn pad_half_extents(pads: &[Pad]) -> (f64, f64) {
     (mx, my)
 }
 
-/// Approximate a three-point cut with a target sagitta of 1 µm.
+const EDGE_SAGITTA_MM: f64 = 0.001;
+/// Retained copper can leave a lane with no room to spare, so its chords
+/// must stay well inside KiCad's 0.0005 mm clearance tolerance.
+const COPPER_SAGITTA_MM: f64 = 0.0001;
+
+/// Approximate a three-point arc by chords with about this sagitta.
 /// Preserve exact endpoints so closed-contour parity still works.
-fn append_edge_arc(
+fn append_arc(
     cuts: &mut Vec<(f64, f64, f64, f64)>,
+    sagitta: f64,
     a: (f64, f64),
     m: (f64, f64),
     b: (f64, f64),
@@ -2293,7 +2299,7 @@ fn append_edge_arc(
         sweep -= TAU;
     }
     // r * (1 - cos(theta/2)) <= r * theta² / 8.
-    let steps = ((sweep.abs() * (radius / 0.008).sqrt()).ceil() as usize).clamp(2, 8192);
+    let steps = ((sweep.abs() * (radius / (8. * sagitta)).sqrt()).ceil() as usize).clamp(2, 8192);
     let mut prev = a;
     for i in 1..=steps {
         let angle = start + sweep * i as f64 / steps as f64;

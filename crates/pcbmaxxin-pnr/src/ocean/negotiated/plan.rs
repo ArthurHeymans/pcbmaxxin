@@ -691,6 +691,29 @@ fn group(
     Ok(Routed { seeded, connected, missing })
 }
 
+/// Route a named task, looking between the usual grid lines when its nets
+/// find no way through.
+fn named(
+    board: &mut Board,
+    rules: &Rules,
+    task: &Task,
+    ids: &HashSet<u32>,
+    pass: &mut Pass<'_>,
+) -> Result<Routed> {
+    match group(board, rules, Some(task), ids, pass) {
+        Err(blocked) if blocked.is::<Blocked>() => {
+            super::escape::align_lanes(board, rules, ids, &task.layers).iter().find_map(|rules| {
+                // A constraint can fail after the copper is on the board.
+                let mut trial = board.clone();
+                let routed = group(&mut trial, rules, Some(task), ids, pass).ok()?;
+                *board = trial;
+                Some(routed)
+            }).ok_or(blocked)
+        }
+        result => result,
+    }
+}
+
 struct Prepared<'a> {
     board: Board,
     knobs: Knobs,
@@ -909,7 +932,7 @@ impl Prepared<'_> {
                 continue;
             }
             let (s, v) = (board.segments.len(), board.vias.len());
-            let count = group(board, rules, Some(task), ids, pass)?.seeded;
+            let count = named(board, rules, task, ids, pass)?.seeded;
             seeded += count;
             if let Some(ref mut c) = cache {
                 c.push(std::sync::Arc::new(session::Delta {

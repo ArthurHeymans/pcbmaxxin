@@ -1302,7 +1302,7 @@ impl Grid {
             self.visit_band((s.x0, s.y0), (s.x1, s.y1), r, |i, (x, y)| {
                 let d = pt_seg_dist((x, y), (s.x0, s.y0), (s.x1, s.y1));
                 if let Some(l) = layer {
-                    if d < wire - 1e-7 {
+                    if d < wire - rules.tolerance {
                         mark(Resource::Wire(l * area + i), item);
                     } else if d < step_r {
                         let (col, row) = ((i % self.nx) as isize, (i / self.nx) as isize);
@@ -1314,9 +1314,9 @@ impl Grid {
                             }
                             let (ux, uy) = dir.offset();
                             let to = (x + ux * pitch, y + uy * pitch);
-                            if pt_seg_dist(to, (s.x0, s.y0), (s.x1, s.y1)) >= wire - 1e-7
+                            if pt_seg_dist(to, (s.x0, s.y0), (s.x1, s.y1)) >= wire - rules.tolerance
                                 && seg_seg_dist((x, y), to, (s.x0, s.y0), (s.x1, s.y1))
-                                    < wire - 1e-7
+                                    < wire - rules.tolerance
                             {
                                 mark(
                                     Resource::Step(Step {
@@ -1329,7 +1329,7 @@ impl Grid {
                         }
                     }
                 }
-                if d < hole - 1e-7 {
+                if d < hole - rules.tolerance {
                     mark(Resource::Drill(self.holes + i), item);
                 }
             });
@@ -1347,7 +1347,7 @@ impl Grid {
             let item = CopperRef::Via(idx);
             self.visit((v.x, v.y), (r, r), |i, (x, y)| {
                 let d = (x - v.x).hypot(y - v.y);
-                if d < wire - 1e-7 {
+                if d < wire - rules.tolerance {
                     for l in 0..self.layers.len() {
                         mark(Resource::Wire(l * area + i), item);
                     }
@@ -1361,8 +1361,8 @@ impl Grid {
                         }
                         let (ux, uy) = dir.offset();
                         let to = (x + ux * pitch, y + uy * pitch);
-                        if (to.0 - v.x).hypot(to.1 - v.y) >= wire - 1e-7
-                            && pt_seg_dist((v.x, v.y), (x, y), to) < wire - 1e-7
+                        if (to.0 - v.x).hypot(to.1 - v.y) >= wire - rules.tolerance
+                            && pt_seg_dist((v.x, v.y), (x, y), to) < wire - rules.tolerance
                         {
                             for l in 0..self.layers.len() {
                                 mark(
@@ -1376,7 +1376,7 @@ impl Grid {
                         }
                     }
                 }
-                if d < hole - 1e-7 {
+                if d < hole - rules.tolerance {
                     mark(Resource::Drill(self.holes + i), item);
                 }
             });
