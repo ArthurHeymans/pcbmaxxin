@@ -174,10 +174,19 @@ impl Checked {
         counts
     }
 
-    pub(crate) fn new_islands(&self, before: &Self) -> impl Iterator<Item = &Island> {
-        self.islands.iter().filter_map(|(objects, island)| {
-            let key = ("isolated_copper".to_owned(), objects.clone());
-            (self.violations.get(&key) > before.violations.get(&key)).then_some(island)
+    pub(crate) fn islands_above<'a>(
+        &'a self,
+        before: Option<&'a Self>,
+    ) -> impl Iterator<Item = &'a Island> {
+        self.islands.iter().filter_map(move |(objects, island)| {
+            let keep = match before {
+                Some(prev) => {
+                    let key = ("isolated_copper".to_owned(), objects.clone());
+                    self.violations.get(&key) > prev.violations.get(&key)
+                }
+                None => true,
+            };
+            keep.then_some(island)
         })
     }
 
@@ -190,7 +199,7 @@ impl Checked {
     /// Nets whose poured copper this refill left open or in more pieces.
     pub(crate) fn broken_pours<'a>(&'a self, before: &'a Self) -> std::collections::BTreeSet<&'a str> {
         self.more_opens(before)
-            .chain(self.new_islands(before).map(|island| island.net.as_str()))
+            .chain(self.islands_above(Some(before)).map(|island| island.net.as_str()))
             .collect()
     }
 

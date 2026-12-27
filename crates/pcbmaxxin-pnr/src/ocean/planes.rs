@@ -103,6 +103,39 @@ pub(super) fn through_vias(board: &Board) -> bool {
     })
 }
 
+#[derive(Default, Clone, Copy)]
+pub(in crate::ocean) struct CleanupSummary {
+    pub stitches: usize,
+    pub signal_via_delta: isize,
+}
+
+struct Refills<'a> {
+    rules_path: &'a Path,
+    remaining: usize,
+}
+
+impl Refills<'_> {
+    fn exhausted(&self) -> bool {
+        self.remaining == 0
+    }
+
+    fn try_accept(
+        &mut self,
+        current: &CheckedPlanes,
+        candidate: &Board,
+    ) -> Result<Option<CheckedPlanes>, Box<dyn std::error::Error>> {
+        if self.remaining == 0 {
+            return Ok(None);
+        }
+        self.remaining -= 1;
+        let after = verify_local(candidate, self.rules_path)?;
+        let clean = after.checked.validate_against(&current.checked).is_ok()
+            && after.checked.new_findings(&current.checked).next().is_none()
+            && split_or_lost(&current.fills, &after.fills).is_none();
+        Ok(clean.then_some(after))
+    }
+}
+
 impl CheckedPlanes {
     /// Callers must reserve retained arcs as chord obstacles.
     /// Keep the last accepted refill alongside its exact board, including on no-op.
@@ -112,6 +145,22 @@ impl CheckedPlanes {
         rules_path: &Path,
         knobs: &Knobs,
         stitch_nets: &[String],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut refills = Refills {
+            rules_path,
+            remaining: 16,
+        };
+        let mut added = 0;
+        self.stitch_with_budget(board, knobs, stitch_nets, &mut refills, &mut added)
+    }
+
+    fn stitch_with_budget(
+        &mut self,
+        board: &mut Board,
+        knobs: &Knobs,
+        stitch_nets: &[String],
+        refills: &mut Refills<'_>,
+        added: &mut usize,
     ) -> Result<(), Box<dyn std::error::Error>> {
         if !through_vias(board) {
             eprintln!("[repair] skipped floating fill: requires through vias");
@@ -134,56 +183,276 @@ impl CheckedPlanes {
             eprintln!("[repair] skipped floating fill: need distinct filled zone identities");
             return Ok(());
         }
-        let rules = Rules::for_repair(board, knobs, rules_path)?;
-        let vias = super::negotiated::islands::floating_vias(
-            board, &rules, &self.fills, islands.into_keys(),
-        );
-        // A refill can increase the polygon count even on the stitched net.
-        // Retry smaller batches against the last accepted refill.
-        let mut pending: Vec<_> = vias.chunk_by(|a, b| a.net_id == b.net_id).collect();
-        pending.sort_by_key(|slice| slice.len());
-        let mut trials = 0;
-        while let Some(batch) = pending.pop() {
-            if trials == 8 {
+        let rules = Rules::for_repair(board, knobs, refills.rules_path)?;
+        let mut rejected = Vec::<super::negotiated::islands::RejectedSite>::new();
+        // First stitch with board-wide clearance so spacious islands accept in
+        // one clean batch; only then relax to each net's own class clearance
+        // for narrow strips (still enforcing full class gap against wider nets).
+        for clearance in [
+            super::negotiated::islands::StitchClearance::BoardWide,
+            super::negotiated::islands::StitchClearance::NetClass,
+        ] {
+            for _ in 0..3 {
+                if refills.exhausted() {
+                    return Ok(());
+                }
+                let mut islands = self.checked.island_counts();
+                islands.retain(|net, _| stitch_nets.iter().any(|name| name == net));
+                if islands.is_empty() {
+                    break;
+                }
+                let vias = super::negotiated::islands::floating_vias(
+                    board,
+                    &rules,
+                    &self.fills,
+                    islands.into_keys(),
+                    &rejected,
+                    clearance,
+                );
+                if vias.is_empty() {
+                    break;
+                }
+                // A refill can increase the polygon count even on the stitched net.
+                // Retry smaller batches against the last accepted refill.
+                let mut pending: Vec<_> = vias.chunk_by(|a, b| a.net_id == b.net_id).collect();
+                pending.sort_by_key(|slice| slice.len());
+                let mut trials = 0;
+                let mut accepted_any = false;
+                while let Some(batch) = pending.pop() {
+                    if trials == 8 || refills.exhausted() {
+                        break;
+                    }
+                    let net_id = batch[0].net_id;
+                    let name = &board.net_name_by_id[&net_id];
+                    let count = batch.len();
+                    let remaining = |checked: &Checked| {
+                        checked
+                            .island_counts()
+                            .get(name.as_str())
+                            .copied()
+                            .unwrap_or(0)
+                    };
+                    let before = remaining(&self.checked);
+                    if before == 0 {
+                        continue;
+                    }
+                    trials += 1;
+                    let mut candidate = board.clone();
+                    candidate.append_routes(vec![], batch.to_vec());
+                    let accepted = refills.try_accept(self, &candidate)?.filter(|after| {
+                        let removed = before.saturating_sub(remaining(&after.checked));
+                        removed >= count
+                            && batch.iter().all(|via| {
+                                let mut contacts = after.fills.iter().filter(|(net, fill)| {
+                                    net == name && fill.contains_disk(via.x, via.y, via.size / 2.)
+                                });
+                                contacts.next().is_some_and(|(_, first)| {
+                                    contacts.any(|(_, other)| first.layer != other.layer)
+                                })
+                            })
+                    });
+                    if let Some(after) = accepted {
+                        let removed = before.saturating_sub(remaining(&after.checked));
+                        eprintln!(
+                            "[repair] {name}: {removed} fewer islands with {count} through vias"
+                        );
+                        *board = candidate;
+                        *self = after;
+                        *added += count;
+                        accepted_any = true;
+                    } else {
+                        eprintln!("[repair] {name}: rejected batch of {count} stitches");
+                        if count > 1 {
+                            let (left, right) = batch.split_at(count / 2);
+                            pending.extend([left, right]);
+                            pending.sort_by_key(|slice| slice.len());
+                        } else {
+                            rejected.push(super::negotiated::islands::RejectedSite {
+                                net: net_id,
+                                clearance,
+                                x: batch[0].x,
+                                y: batch[0].y,
+                            });
+                        }
+                    }
+                }
+                if !accepted_any {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Connect floating fill islands on poured nets of a whole-board route,
+    /// using one shared refill budget across stitching, planar bridges and
+    /// single-signal unblocking. Keeps the last accepted state on error.
+    pub(super) fn clean_floating_islands(
+        &mut self,
+        board: &mut Board,
+        rules: &Rules,
+        rules_path: &Path,
+        knobs: &Knobs,
+        baseline: Option<&Checked>,
+    ) -> CleanupSummary {
+        let mut summary = CleanupSummary::default();
+        if let Err(error) =
+            self.clean_floating_islands_inner(board, rules, rules_path, knobs, baseline, &mut summary)
+        {
+            eprintln!("[repair] floating-fill cleanup stopped early: {error}");
+        }
+        summary
+    }
+
+    fn clean_floating_islands_inner(
+        &mut self,
+        board: &mut Board,
+        rules: &Rules,
+        rules_path: &Path,
+        knobs: &Knobs,
+        baseline: Option<&Checked>,
+        summary: &mut CleanupSummary,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        if self.checked.report.unconnected_count != 0
+            || !self.checked.report.by_type.contains_key("isolated_copper")
+        {
+            return Ok(());
+        }
+        let base_counts = baseline.map(Checked::island_counts).unwrap_or_default();
+        let nets: Vec<String> = self
+            .checked
+            .island_counts()
+            .into_iter()
+            .filter(|&(net, count)| {
+                count > base_counts.get(net).copied().unwrap_or(0)
+                    && board
+                        .nets
+                        .iter()
+                        .any(|n| n.name == net && board.pours.contains_key(&n.id))
+            })
+            .map(|(net, _)| net.to_owned())
+            .collect();
+        if nets.is_empty() {
+            return Ok(());
+        }
+        let mut refills = Refills {
+            rules_path,
+            remaining: 16,
+        };
+        self.stitch_with_budget(board, knobs, &nets, &mut refills, &mut summary.stitches)?;
+        let excess = |checked: &Checked| -> usize {
+            let counts = checked.island_counts();
+            nets.iter()
+                .map(|net| {
+                    counts
+                        .get(net.as_str())
+                        .copied()
+                        .unwrap_or(0)
+                        .saturating_sub(base_counts.get(net.as_str()).copied().unwrap_or(0))
+                })
+                .sum()
+        };
+        for _ in 0..3 {
+            let before_excess = excess(&self.checked);
+            if before_excess == 0 || refills.exhausted() {
                 break;
             }
-            let name = &board.net_name_by_id[&batch[0].net_id];
-            let count = batch.len();
-            let remaining = |checked: &Checked| {
-                checked.island_counts().get(name.as_str()).copied().unwrap_or(0)
-            };
-            let before = remaining(&self.checked);
-            if before == 0 {
+            let tracks = reconnect_islands(board, self, baseline, rules.clearance, 8);
+            if tracks.is_empty() {
+                break;
+            }
+            let mut trial = board.clone();
+            trial.append_routes(tracks.clone(), vec![]);
+            if let Some(after) = refills
+                .try_accept(self, &trial)?
+                .filter(|after| excess(&after.checked) < before_excess)
+            {
+                let after_excess = excess(&after.checked);
+                eprintln!(
+                    "[repair] planar island bridges: {before_excess} -> {after_excess} islands with {} tracks",
+                    tracks.len()
+                );
+                *board = trial;
+                *self = after;
                 continue;
             }
-            trials += 1;
-            let mut candidate = board.clone();
-            candidate.append_routes(vec![], batch.to_vec());
-            let after = verify_local(&candidate, rules_path)?;
-            let removed = before.saturating_sub(remaining(&after.checked));
-            if removed >= count
-                && after.checked.validate_against(&self.checked).is_ok()
-                && after.checked.new_findings(&self.checked).next().is_none()
-                && split_or_lost(&self.fills, &after.fills).is_none()
-                && batch.iter().all(|via| {
-                    let mut contacts = after.fills.iter().filter(|(net, fill)| {
-                        net == name && fill.contains_disk(via.x, via.y, via.size / 2.)
-                    });
-                    contacts.next().is_some_and(|(_, first)| {
-                        contacts.any(|(_, other)| first.layer != other.layer)
-                    })
-                })
-            {
-                eprintln!("[repair] {name}: {removed} fewer islands with {count} through vias");
-                *board = candidate;
-                *self = after;
-            } else {
-                eprintln!("[repair] {name}: rejected batch of {count} stitches");
-                if count > 1 {
-                    let (left, right) = batch.split_at(count / 2);
-                    pending.extend([left, right]);
-                    pending.sort_by_key(|slice| slice.len());
+            // If a combined batch fails, try individual bridges within the budget.
+            let mut accepted_single = false;
+            if tracks.len() > 1 {
+                for track in tracks {
+                    let cur = excess(&self.checked);
+                    if cur == 0 || refills.exhausted() {
+                        break;
+                    }
+                    let mut single = board.clone();
+                    single.append_routes(vec![track], vec![]);
+                    if let Some(after) = refills
+                        .try_accept(self, &single)?
+                        .filter(|after| excess(&after.checked) < cur)
+                    {
+                        let after_excess = excess(&after.checked);
+                        eprintln!(
+                            "[repair] planar island bridge: {cur} -> {after_excess} islands"
+                        );
+                        *board = single;
+                        *self = after;
+                        accepted_single = true;
+                    }
                 }
+            }
+            if !accepted_single {
+                break;
+            }
+        }
+        // Any remaining outer-layer island too narrow for a via may be trapped
+        // between two routed signals. Try rerouting a single bordering signal.
+        for _ in 0..2 {
+            let before_excess = excess(&self.checked);
+            if before_excess == 0 || refills.exhausted() {
+                break;
+            }
+            let candidates = super::negotiated::islands::unblock_island_candidates(
+                board,
+                rules,
+                &self.fills,
+                &nets,
+                4,
+            );
+            let mut improved = false;
+            for (moved_net, mut candidate, via_delta) in candidates {
+                let Some(mut after) = refills.try_accept(self, &candidate)? else {
+                    continue;
+                };
+                if after.checked.report.unconnected_count != 0 {
+                    continue;
+                }
+                let mut added_stitches = 0;
+                after.stitch_with_budget(
+                    &mut candidate,
+                    knobs,
+                    &nets,
+                    &mut refills,
+                    &mut added_stitches,
+                )?;
+                let after_excess = excess(&after.checked);
+                if after_excess < before_excess
+                    && after.checked.validate_against(&self.checked).is_ok()
+                    && after.checked.new_findings(&self.checked).next().is_none()
+                    && split_or_lost(&self.fills, &after.fills).is_none()
+                {
+                    eprintln!(
+                        "[repair] unblocked island via {moved_net}: {before_excess} -> {after_excess} islands (+{added_stitches} vias)"
+                    );
+                    summary.stitches += added_stitches;
+                    summary.signal_via_delta += via_delta;
+                    *board = candidate;
+                    *self = after;
+                    improved = true;
+                    break;
+                }
+            }
+            if !improved {
+                break;
             }
         }
         Ok(())
@@ -272,8 +541,9 @@ pub(super) fn verify_local(
 pub(super) fn reconnect_islands(
     board: &Board,
     state: &CheckedPlanes,
-    before: &Checked,
+    before: Option<&Checked>,
     clearance: f64,
+    limit: usize,
 ) -> Vec<TrackSegment> {
     let layers: Vec<_> = board.copper_layers.iter().map(|l| l.name.clone()).collect();
     if layers.is_empty() || layers.len() > 31 {
@@ -283,7 +553,13 @@ pub(super) fn reconnect_islands(
     guard.lock(&board.segments, &board.vias);
     guard.set_clearance(clearance);
     let mut bridges = Vec::new();
-    for island in state.checked.new_islands(before).take(4) {
+    let targets: Vec<_> = state
+        .checked
+        .islands_above(before)
+        .take(limit)
+        .cloned()
+        .collect();
+    for island in &targets {
         let (x, y) = island.anchor;
         let Some(net) = board
             .nets
@@ -512,8 +788,9 @@ fn stitch_isolated_thermal(
             continue;
         };
         let name = &board.net_name_by_id[&pad.net_id];
-        let radius = rules.diameter / 2.;
-        let reach = pad.size_x.max(pad.size_y) / 2. + radius + rules.clearance;
+        let profile = rules.net_profile(pad.net_id);
+        let radius = profile.diameter / 2.;
+        let reach = pad.size_x.max(pad.size_y) / 2. + radius + profile.gap;
         let d = std::f64::consts::FRAC_1_SQRT_2;
         for (dx, dy) in [
             (0., -1.),
@@ -533,7 +810,7 @@ fn stitch_isolated_thermal(
                     y0: y,
                     x1: u,
                     y1: v,
-                    width: rules.width,
+                    width: profile.width,
                     layer: other.to_owned(),
                     net_id: pad.net_id,
                 };
@@ -544,8 +821,8 @@ fn stitch_isolated_thermal(
                     x: u,
                     y: v,
                     net_id: pad.net_id,
-                    size: rules.diameter,
-                    drill: rules.drill,
+                    size: profile.diameter,
+                    drill: profile.drill,
                 };
                 if circuit.blocks_stitch(&via)
                     || !state.fills.iter().any(|(n, p)| {

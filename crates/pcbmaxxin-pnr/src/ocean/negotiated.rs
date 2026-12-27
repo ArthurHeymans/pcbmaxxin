@@ -195,6 +195,10 @@ impl NetClasses {
         self.views_for(None)
     }
 
+    pub(super) fn profile(&self, net: u32) -> Profile {
+        self.exception(net).unwrap_or(self.normal)
+    }
+
     /// If every active net shares one profile, return it so a single view
     /// suffices without widening. Returns `None` for full-board (`None`) or
     /// multi-profile active sets.
@@ -202,7 +206,7 @@ impl NetClasses {
         let set = active_nets?;
         let mut single: Option<Profile> = None;
         for &id in set {
-            let p = self.exception(id).unwrap_or(self.normal);
+            let p = self.profile(id);
             match single {
                 None => single = Some(p),
                 Some(prev) if prev == p => {}
@@ -377,6 +381,23 @@ enum Channels {
     AvoidLargePlanes,
 }
 
+// Share coarse pour coverage between layer pricing and detour selection.
+fn layer_pour_coverage(board: &Board, layer: &str) -> f64 {
+    let span = board.outline.width().max(board.outline.height());
+    if span <= 0. {
+        return 0.;
+    }
+    let pitch = span / 64.;
+    let width = (board.outline.width() / pitch).ceil().max(1.) as usize;
+    let height = (board.outline.height() / pitch).ceil().max(1.) as usize;
+    let origin = (board.outline.x0 + pitch / 2., board.outline.y0 + pitch / 2.);
+    let mut cells = vec![false; width * height];
+    for pour in board.pours.values().flatten().filter(|p| p.layer == layer) {
+        pour.rasterize(origin, pitch, width, &mut cells);
+    }
+    cells.iter().filter(|&&b| b).count() as f64 / cells.len() as f64
+}
+
 // A small local pour does not turn an otherwise usable signal layer into
 // a plane. Sample the outline at coarse pitch only to choose search lanes;
 // the ordinary grid still decides whether each step and drill is legal.
@@ -399,18 +420,8 @@ fn detour_channels(grid: &Grid, board: &Board) -> Option<(u32, u32)> {
             free = true;
         } else if owners.next().is_some() {
             split |= 1 << i;
-        } else {
-            let pitch = board.outline.width().max(board.outline.height()) / 64.;
-            let width = (board.outline.width() / pitch).ceil() as usize;
-            let height = (board.outline.height() / pitch).ceil() as usize;
-            let origin = (board.outline.x0 + pitch / 2., board.outline.y0 + pitch / 2.);
-            let mut cells = vec![false; width * height];
-            for pour in board.pours.values().flatten().filter(|p| p.layer == *layer) {
-                pour.rasterize(origin, pitch, width, &mut cells);
-            }
-            if cells.iter().filter(|&&b| b).count() * 2 >= cells.len() {
-                large |= 1 << i;
-            }
+        } else if layer_pour_coverage(board, layer) >= 0.5 {
+            large |= 1 << i;
         }
     }
     (free && split != 0).then_some((split, split | large))
@@ -479,6 +490,15 @@ pub(super) enum ViaCost {
     Length(f64),
 }
 
+/// Whether poured inner layers carry the strong plane surcharge (`Strict`,
+/// keeping signals off planes) or the legacy low surcharge (`Relaxed`, used as
+/// a completion fallback when `Strict` leaves opens on congested boards).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PlanePolicy {
+    Strict,
+    Relaxed,
+}
+
 #[derive(Clone, Debug)]
 pub struct Rules {
     search: SearchCosts,
@@ -489,6 +509,7 @@ pub struct Rules {
     order: SearchOrder,
     pair_gap: Option<f64>,
     annulus: Annulus,
+    pub(super) plane_policy: PlanePolicy,
     pub(super) width: f64,
     pub(super) clearance: f64,
     pub(super) diameter: f64,
@@ -592,7 +613,7 @@ impl Rules {
     }
 
     fn net_gap(&self, net: u32) -> f64 {
-        self.classes.as_ref().map_or(self.clearance, |c| c.exception(net).unwrap_or(c.normal).gap)
+        self.classes.as_ref().map_or(self.clearance, |c| c.profile(net).gap)
     }
 
     /// The clearance most nets keep, and the nets that keep another one.
@@ -800,10 +821,10 @@ impl Rules {
             }
         };
         let (resolved, pairs, targets) = match source {
-            Dimensions::FromBoard | Dimensions::Declared => {
+            Dimensions::FromBoard | Dimensions::Declared | Dimensions::Repair => {
                 NetClasses::resolve(board, &json["net_settings"], normal, class, taper)
             }
-            _ => None,
+            Dimensions::Explicit => None,
         }
         .map_or_else(Default::default, |r| (Some(r.classes), r.pairs, r.targets));
         for name in taper {
@@ -825,13 +846,18 @@ impl Rules {
             Some(c) if c.exceptions.is_empty() => (normal, None),
             Some(classes) => {
                 let shared = classes.assigned().fold(normal, |p, (_, e)| p.max(e));
-                (
+                // Plane repair uses the shared profile for board-wide passes;
+                // keep the widest assigned class dimensions there so a power
+                // net never shrinks to Default.
+                let profile = if source == Dimensions::Repair {
+                    shared
+                } else {
                     Profile {
                         gap: shared.gap,
                         ..normal
-                    },
-                    Some(classes),
-                )
+                    }
+                };
+                (profile, Some(classes))
             }
             // Plane repair bridges any net with one width, so it takes the
             // largest too. Only a class some selector names can be assigned.
@@ -937,8 +963,10 @@ impl Rules {
         // On large multi-class boards, gently coarsen pitch within legal
         // spacing bounds so at least 2-3 views fit inside the 16M cell budget
         // instead of collapsing Default signals into the widest power class.
+        // Repair grids only build one physical view at a time, so keep fine pitch.
         let pitch = if inferred
             && !dense
+            && source != Dimensions::Repair
             && let Some(c) = classes.as_ref()
         {
             let routing_layers = Grid::routing_layers(board).count();
@@ -1055,6 +1083,7 @@ impl Rules {
             } else {
                 Annulus::Separate
             },
+            plane_policy: PlanePolicy::Strict,
             width,
             clearance,
             diameter,
@@ -1126,10 +1155,75 @@ impl Rules {
             ..self.clone()
         })
     }
+    pub(super) fn via_sep(&self, p: Profile) -> f64 {
+        (p.diameter + p.gap)
+            .max(0.5 * (p.diameter + p.drill) + self.hole_clearance)
+            .max(p.drill + self.drill_spacing)
+    }
+
     fn via_via(&self) -> f64 {
-        (self.diameter + self.clearance)
-            .max(0.5 * (self.diameter + self.drill) + self.hole_clearance)
-            .max(self.drill + self.drill_spacing)
+        self.via_sep(Profile {
+            width: self.width,
+            diameter: self.diameter,
+            drill: self.drill,
+            gap: self.clearance,
+        })
+    }
+
+    pub(in crate::ocean) fn net_profile(&self, net_id: u32) -> Profile {
+        self.classes
+            .as_ref()
+            .map(|c| c.profile(net_id))
+            .unwrap_or(Profile {
+                width: self.width,
+                diameter: self.diameter,
+                drill: self.drill,
+                gap: self.clearance,
+            })
+    }
+
+    pub(super) fn layer_plane_cost(&self, board: &Board, name: &str) -> u32 {
+        if !name.starts_with("In") {
+            return 0;
+        }
+        // Keep signals off poured inner planes unless outer/signal layers are
+        // blocked; a detour across a split supply layer is even more likely to
+        // sever a narrow neck. Small local pours do not turn a signal layer
+        // into a plane.
+        let (single, split) = match self.plane_policy {
+            PlanePolicy::Strict => (30, 50),
+            PlanePolicy::Relaxed => (4, 9),
+        };
+        let owners = board
+            .zone_layers_by_net
+            .values()
+            .filter(|ls| ls.iter().any(|l| l == name))
+            .count();
+        match owners {
+            0 => 0,
+            1 => {
+                if layer_pour_coverage(board, name) >= 0.5 {
+                    single
+                } else {
+                    4
+                }
+            }
+            _ => {
+                if layer_pour_coverage(board, name) >= 0.25 {
+                    split
+                } else {
+                    9
+                }
+            }
+        }
+    }
+
+    pub(super) fn has_high_plane_cost(&self, board: &Board) -> bool {
+        self.plane_policy == PlanePolicy::Strict
+            && board
+                .copper_layers
+                .iter()
+                .any(|l| self.layer_plane_cost(board, &l.name) > 9)
     }
 
     pub(super) fn via_steps(&self) -> u32 {
@@ -2134,6 +2228,44 @@ struct Seed {
     history: Vec<u16>,
 }
 
+/// Register existing same-net PTH pads inside inner planes so Goal::Plane
+/// fanouts can share them instead of drilling a fresh via.
+fn register_plane_anchors(
+    board: &Board,
+    rules: &Rules,
+    bounds: Rect,
+    grid: &Grid,
+    search: &mut Search,
+) {
+    let mut anchors: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+    for fp in &board.footprints {
+        for p in &fp.pads {
+            if !p.thru_hole || p.net_id == 0 {
+                continue;
+            }
+            if !board
+                .pours
+                .get(&p.net_id)
+                .is_some_and(|zones| zones.iter().any(|z| z.layer.starts_with("In")))
+            {
+                continue;
+            }
+            let pos = fp.pad_world_pos(p);
+            if pos.0 < bounds.x0 || pos.0 > bounds.x1 || pos.1 < bounds.y0 || pos.1 > bounds.y1 {
+                continue;
+            }
+            let g = grid.for_net(p.net_id);
+            let xy = g.at(pos);
+            if rules.in_plane(board, p.net_id, g.xy(xy)) {
+                anchors.entry(p.net_id).or_default().push(xy);
+            }
+        }
+    }
+    for (net, centers) in anchors {
+        search.plane_anchors_mut().set(net, centers);
+    }
+}
+
 impl<'a> Solver<'a> {
     fn from_parts(grid: Grid, search: Search, board: &'a Board, scope: &'a RoutingScope) -> Self {
         Self {
@@ -2153,6 +2285,7 @@ impl<'a> Solver<'a> {
         let grid = Grid::routing_in(board, scope, deadline)?;
         let mut search = Search::new(&grid);
         search.deadline = deadline;
+        register_plane_anchors(board, scope.rules(), scope.bounds(), &grid, &mut search);
         Some(Self::from_parts(grid, search, board, scope))
     }
 
@@ -3646,25 +3779,89 @@ pub fn route_automatic(
     project: &std::path::Path,
     knobs: &Knobs,
 ) -> Result<OceanSummary, Box<dyn std::error::Error>> {
-    use super::planes::repair_checked;
     let custom = custom::Spacing::load(board, project)?;
     let start = Instant::now();
     let rounds = rounds.clamp(1, 1000);
     let publish = |board: &mut Board, output: Board, mut summary: OceanSummary, routing_ms: f64| {
-        summary.power_vias = output.vias.len() - summary.signal_vias;
+        summary.power_vias = output.vias.len().saturating_sub(summary.signal_vias);
         summary.total_segments = output.segments.len();
         summary.stage2_ms = routing_ms;
         summary.total_ms = start.elapsed().as_secs_f64() * 1000.;
         *board = output;
         summary
     };
+    let strict = route_automatic_pass(board, rules, rounds, project, knobs, &custom);
+    // Completion outranks plane integrity: if strict inner-plane surcharges
+    // failed or left opens on a congested board, retry with relaxed costs.
+    let needs_relaxed = match &strict {
+        Err(_) => rules.has_high_plane_cost(board),
+        Ok((best, _, high)) => *high && best.state.checked.report.unconnected_count > 0,
+    };
+    let (mut best, routing_ms) = if needs_relaxed {
+        let mut relaxed_rules = rules.clone();
+        relaxed_rules.plane_policy = PlanePolicy::Relaxed;
+        match &strict {
+            Ok((best, _, _)) => eprintln!(
+                "[cycle] {} opens under strict plane costs; retrying with relaxed inner-plane costs",
+                best.state.checked.report.unconnected_count
+            ),
+            Err(err) => eprintln!(
+                "[cycle] strict plane costs failed ({err}); retrying with relaxed inner-plane costs"
+            ),
+        }
+        match (
+            strict,
+            route_automatic_pass(board, &relaxed_rules, rounds, project, knobs, &custom),
+        ) {
+            (Ok((b, ms, _)), Ok((r, extra_ms, _))) => {
+                let b_opens = b.state.checked.report.unconnected_count;
+                let r_opens = r.state.checked.report.unconnected_count;
+                if r_opens < b_opens
+                    || (r_opens == b_opens && r.state.checked.improves(&b.state.checked))
+                {
+                    (r, ms + extra_ms)
+                } else {
+                    (b, ms + extra_ms)
+                }
+            }
+            (Err(_), Ok((r, extra_ms, _))) => (r, extra_ms),
+            (Ok((b, ms, _)), Err(_)) => (b, ms),
+            (Err(err), Err(_)) => return Err(err),
+        }
+    } else {
+        let (b, ms, _) = strict?;
+        (b, ms)
+    };
+    if best.state.checked.report.unconnected_count == 0 {
+        let cleanup = best
+            .state
+            .clean_floating_islands(&mut best.board, rules, project, knobs, None);
+        best.summary.signal_vias = best
+            .summary
+            .signal_vias
+            .saturating_add_signed(cleanup.signal_via_delta);
+    }
+    Ok(publish(board, best.board, best.summary, routing_ms))
+}
+
+fn route_automatic_pass(
+    board: &Board,
+    rules: &Rules,
+    rounds: usize,
+    project: &std::path::Path,
+    knobs: &Knobs,
+    custom: &custom::Spacing,
+) -> Result<(local::Candidate, f64, bool), Box<dyn std::error::Error>> {
+    use super::planes::repair_checked;
+    let start = Instant::now();
     let scope = RoutingScope::for_board(board, rules)
         .ok_or("unsupported layer stack or grid too large")?;
     let rules = scope.rules();
     let mut verification_ms = 0.;
-    let seed = {
+    let (seed, high_plane_cost) = {
         let mut initial =
             Solver::new_in(board, &scope, None).ok_or("unsupported layer stack or grid too large")?;
+        let high_plane_cost = initial.grid.has_high_plane_cost();
         let mut nets = requests(&initial.grid, board, rules);
         let mut routes = initial.compete(&mut nets, rounds.min(RESTART), Phase::Initial);
         if rounds > RESTART && nets.iter().any(|n| n.contested != 0) {
@@ -3680,21 +3877,36 @@ pub fn route_automatic(
                     history: initial.grid.cells.iter().map(|c| c.history).collect(),
                 };
                 let mut trial = board.clone();
-                if let Some((summary, _)) = solve(
+                if let Some((summary, nets)) = solve(
                     &mut trial,
                     rules,
                     RESTART,
                     Run::Board(&PlaneFeedback::default(), Some(&early)),
-                    &custom,
+                    custom,
                 ) {
                     let verify = Instant::now();
+                    let original = (trial.segments.len(), trial.vias.len());
                     let state = repair_checked(&mut trial, project, knobs)?;
-                    verification_ms = verify.elapsed().as_secs_f64() * 1000.;
                     let opens = state.checked.report.unconnected_count;
                     eprintln!("[cycle] before restart: {opens} opens");
+                    verification_ms = verify.elapsed().as_secs_f64() * 1000.;
                     if opens == 0 {
+                        let repairs = islands::Bridge {
+                            tracks: trial.segments[original.0..].to_vec(),
+                            vias: trial.vias[original.1..].to_vec(),
+                        };
                         let routing_ms = start.elapsed().as_secs_f64() * 1000. - verification_ms;
-                        return Ok(publish(board, trial, summary, routing_ms));
+                        return Ok((
+                            local::Candidate {
+                                repairs,
+                                board: trial,
+                                summary,
+                                state,
+                                nets,
+                            },
+                            routing_ms,
+                            high_plane_cost,
+                        ));
                     }
                 }
                 routes = early.routes;
@@ -3702,7 +3914,7 @@ pub fn route_automatic(
             routes = initial.compete(&mut nets, rounds, Phase::Resume(routes));
         }
         let history = initial.grid.cells.iter().map(|c| c.history).collect();
-        Seed { routes, history }
+        (Seed { routes, history }, high_plane_cost)
     };
     let mut routing_ms = start.elapsed().as_secs_f64() * 1000. - verification_ms;
     let mut feedback = PlaneFeedback::default();
@@ -3710,7 +3922,7 @@ pub fn route_automatic(
     for pass in 0..3 {
         let mut trial = board.clone();
         let Some((summary, nets)) =
-            solve(&mut trial, rules, rounds, Run::Board(&feedback, Some(&seed)), &custom)
+            solve(&mut trial, rules, rounds, Run::Board(&feedback, Some(&seed)), custom)
         else {
             break;
         };
@@ -3763,7 +3975,7 @@ pub fn route_automatic(
     drop(seed);
     let mut best = best.ok_or("no legal routing candidate")?;
     best.repair(&scope, project, rounds, &mut routing_ms)?;
-    Ok(publish(board, best.board, best.summary, routing_ms))
+    Ok((best, routing_ms, high_plane_cost))
 }
 
 pub fn route(board: &mut Board, rules: &Rules, rounds: usize) -> Option<OceanSummary> {
@@ -3798,12 +4010,49 @@ pub fn route_project(
     Ok(solve(board, rules, rounds, Run::Board(feedback, None), &custom).map(|(summary, _)| summary))
 }
 
+#[derive(Clone, Copy)]
 enum Run<'a> {
     Board(&'a PlaneFeedback, Option<&'a Seed>),
     Quality,
 }
 
 fn solve(
+    board: &mut Board,
+    rules: &Rules,
+    rounds: usize,
+    run: Run<'_>,
+    custom: &custom::Spacing,
+) -> Option<(OceanSummary, Vec<Net>)> {
+    if matches!(run, Run::Board(_, Some(_))) || !rules.has_high_plane_cost(board) {
+        return solve_once(board, rules, rounds, run, custom);
+    }
+    let mut strict_board = board.clone();
+    let strict = solve_once(&mut strict_board, rules, rounds, run, custom);
+    let needs_relaxed = match &strict {
+        None => true,
+        Some((_, nets)) => nets.iter().any(|n| n.route.paths.len() < n.routable.len()),
+    };
+    if needs_relaxed {
+        let mut relaxed_rules = rules.clone();
+        relaxed_rules.plane_policy = PlanePolicy::Relaxed;
+        let mut relaxed_board = board.clone();
+        if let Some((relaxed_summary, relaxed_nets)) =
+            solve_once(&mut relaxed_board, &relaxed_rules, rounds, run, custom)
+        {
+            let strict_routed = strict.as_ref().map_or(0, |(s, _)| s.routed_connections);
+            if strict.is_none() || relaxed_summary.routed_connections > strict_routed {
+                *board = relaxed_board;
+                return Some((relaxed_summary, relaxed_nets));
+            }
+        }
+    }
+    if strict.is_some() {
+        *board = strict_board;
+    }
+    strict
+}
+
+fn solve_once(
     board: &mut Board,
     rules: &Rules,
     rounds: usize,

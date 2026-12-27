@@ -566,7 +566,7 @@ pub(super) fn necks<'a>(
     let mut fine = rules.clone();
     fine.pitch = fine.pitch.min(0.1);
     fine.lead_phase = [None; 2];
-    let Some(mut grid) = Grid::physical_fitting(fixed, &fine) else {
+    let Some(mut grid) = Grid::physical_fitting(fixed, &fine, None) else {
         return Vec::new();
     };
     grid.freeze_repairs(&fine, &Bridge { tracks: fixed.segments.clone(), vias: fixed.vias.clone() });
@@ -670,6 +670,51 @@ fn neck(
     })
 }
 
+struct RepairGrids<'a> {
+    board: &'a Board,
+    rules: &'a Rules,
+    owner: super::grid::FreezeOwner,
+    cached: Option<(Option<super::Profile>, Grid)>,
+}
+
+impl<'a> RepairGrids<'a> {
+    fn new(board: &'a Board, rules: &'a Rules, owner: super::grid::FreezeOwner) -> Self {
+        Self {
+            board,
+            rules,
+            owner,
+            cached: None,
+        }
+    }
+
+    fn for_profile(&mut self, profile: Option<super::Profile>, prior: &[Bridge]) -> Option<&mut Grid> {
+        let rebuild = self.cached.as_ref().is_none_or(|(p, _)| *p != profile);
+        if rebuild {
+            let mut g = Grid::refill_fitting(self.board, self.rules, profile)?;
+            g.freeze_board(self.board, self.rules, self.owner);
+            for bridge in prior {
+                g.freeze_bridge(self.rules, bridge, self.owner);
+            }
+            self.cached = Some((profile, g));
+        }
+        self.cached.as_mut().map(|(_, g)| g)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::ocean) enum StitchClearance {
+    BoardWide,
+    NetClass,
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::ocean) struct RejectedSite {
+    pub net: u32,
+    pub clearance: StitchClearance,
+    pub x: f64,
+    pub y: f64,
+}
+
 /// Find through holes that fit completely inside two real fills. A zone
 /// outline corner in a DRC report need not be anywhere near the island.
 pub(in crate::ocean) fn floating_vias<'a>(
@@ -677,19 +722,20 @@ pub(in crate::ocean) fn floating_vias<'a>(
     rules: &Rules,
     fills: &[(String, Pour)],
     nets: impl Iterator<Item = &'a str>,
+    excluded: &[RejectedSite],
+    clearance: StitchClearance,
 ) -> Vec<Via> {
     struct Stitch {
         via: Via,
         covers: BTreeSet<u32>,
     }
+    if clearance == StitchClearance::NetClass && rules.classes.is_none() {
+        return vec![];
+    }
     const MAX_VIAS: usize = 32;
     const MAX_SAMPLES: usize = 4096;
-    let Some(mut grid) = Grid::refill_fitting(board, rules) else {
-        return vec![];
-    };
-    grid.freeze(board, rules, &[]);
+    let mut grids = RepairGrids::new(board, rules, super::grid::FreezeOwner::Wall);
     let mut vias = Vec::<Via>::new();
-    let radius = rules.diameter * 0.5;
     let mut remaining = 128;
     for name in nets.take(16) {
         if remaining == 0 || vias.len() == MAX_VIAS {
@@ -698,12 +744,23 @@ pub(in crate::ocean) fn floating_vias<'a>(
         let Some(net) = board.nets.iter().find(|n| n.name == name && n.id != 0) else {
             continue;
         };
+        let profile = match clearance {
+            StitchClearance::BoardWide => None,
+            StitchClearance::NetClass => Some(rules.net_profile(net.id)),
+        };
+        let Some(grid) = grids.for_profile(profile, &[]) else {
+            continue;
+        };
+        let dia = grid.profile.diameter;
+        let drill = grid.profile.drill;
+        let radius = dia * 0.5;
+        let via_sep = rules.via_sep(grid.profile);
         // A via between two floating pieces isn't an anchor. Flood from pad
         // bodies first, including copper reached through thermal spokes.
-        let copper = Copper::new(&grid, board, net.id, fills);
+        let copper = Copper::new(grid, board, net.id, fills);
         let mut regions = vec![0; grid.holes];
         let pads = copper.contacts[copper.first_pad..].iter().copied();
-        if copper.flood(&grid, &mut regions, pads, |_, _| {}) == 0 {
+        if copper.flood(grid, &mut regions, pads, |_, _| {}) == 0 {
             continue;
         }
         const ANCHORED: u32 = u32::MAX;
@@ -712,7 +769,7 @@ pub(in crate::ocean) fn floating_vias<'a>(
                 *region = ANCHORED;
             }
         }
-        copper.flood(&grid, &mut regions, 0..grid.holes, |_, _| {});
+        copper.flood(grid, &mut regions, 0..grid.holes, |_, _| {});
         let column = |xy| regions.chunks_exact(grid.area).map(move |layer| layer[xy]);
         let mut sites = BTreeMap::<u32, Vec<usize>>::new();
         for xy in 0..grid.area {
@@ -753,7 +810,12 @@ pub(in crate::ocean) fn floating_vias<'a>(
                         regions[l * grid.area + xy] == r && p.contains_disk(x, y, margin)
                     });
                     vias.iter().chain(proposed.iter().map(|s| &s.via))
-                        .all(|v| (v.x - x).hypot(v.y - y) >= rules.via_via())
+                        .all(|v| (v.x - x).hypot(v.y - y) >= via_sep)
+                        && excluded.iter().all(|site| {
+                            site.net != net.id
+                                || site.clearance != clearance
+                                || (site.x - x).hypot(site.y - y) >= via_sep
+                        })
                         && fits(component) && fits(ANCHORED)
                 }) else { continue };
                 let (x, y) = grid.xy(xy);
@@ -764,7 +826,7 @@ pub(in crate::ocean) fn floating_vias<'a>(
                     (r != 0 && r != ANCHORED && fill.contains_disk(x, y, radius)).then_some(r)
                 }).collect();
                 proposed.push(Stitch {
-                    via: Via { x, y, size: rules.diameter, drill: rules.drill, net_id: net.id },
+                    via: Via { x, y, size: dia, drill, net_id: net.id },
                     covers,
                 });
                 break;
@@ -802,31 +864,276 @@ pub(in crate::ocean) fn stitch(
     if nets.is_empty() {
         return vec![];
     }
-    let Some(mut grid) = Grid::refill_fitting(board, rules) else {
-        return vec![];
-    };
-    for s in &board.segments {
-        let nodes = samples(&grid, s);
-        reserve(&mut grid, s.net_id, nodes.into_iter());
-    }
-    for via in &board.vias {
-        let id = grid.holes + grid.at((via.x, via.y));
-        reserve(&mut grid, via.net_id, std::iter::once(id));
-    }
     let mut bridges = Vec::new();
+    let mut grids = RepairGrids::new(board, rules, super::grid::FreezeOwner::OwnedTrackDrills);
     for net in nets {
-        let copper = Copper::new(&grid, board, net, fills);
+        let profile = rules.classes.as_ref().map(|_| rules.net_profile(net));
+        let Some(grid) = grids.for_profile(profile, &bridges) else {
+            continue;
+        };
+        let copper = Copper::new(grid, board, net, fills);
         let split_pour = opens[&board.net_name_by_id[&net]]
             .iter()
             .any(|pair| matches!(pair, [Endpoint::Zone, Endpoint::Zone]));
         // Two separate pours can be farther apart than local fanouts.
         // Both fronts pay for detours and layer changes before they meet.
-        bridges.extend(copper.label(&grid, net).connect(
-            &mut grid,
+        bridges.extend(copper.label(grid, net).connect(
+            grid,
             &copper,
             net,
             if split_pour { 80. } else { 30. },
         ));
     }
     bridges
+}
+
+fn outer_floating_islands(
+    board: &Board,
+    fills: &[(String, Pour)],
+    nets: &[String],
+) -> Vec<(f64, u32, Pour)> {
+    let layers: Vec<_> = board.copper_layers.iter().map(|l| l.name.clone()).collect();
+    if layers.is_empty() || layers.len() > 31 {
+        return vec![];
+    }
+    let mut guard = crate::ocean::Circuit::new(board, &layers, &[]);
+    guard.lock(&board.segments, &board.vias);
+    let mut islands = Vec::new();
+    for name in nets {
+        let Some(net) = board.nets.iter().find(|n| n.id != 0 && n.name == *name) else {
+            continue;
+        };
+        let pours: Vec<_> = fills
+            .iter()
+            .filter(|(n, _)| n == name)
+            .map(|(_, p)| p.clone())
+            .collect();
+        let (anchored, _) = guard.anchored(board, net.id, &pours);
+        for (fill, connected) in pours.into_iter().zip(anchored) {
+            if connected || !matches!(fill.layer.as_str(), "F.Cu" | "B.Cu") {
+                continue;
+            }
+            let area = fill.area();
+            if area >= 1.0 {
+                islands.push((area, net.id, fill));
+            }
+        }
+    }
+    islands.sort_by(|a, b| b.0.total_cmp(&a.0));
+    islands
+}
+
+fn contour_dist(fill: &Pour, dist: impl Fn((f64, f64), (f64, f64)) -> f64) -> f64 {
+    let mut best = f64::INFINITY;
+    for pts in fill.contours() {
+        if pts.len() < 2 {
+            continue;
+        }
+        for (&a, &b) in pts.iter().zip(pts.iter().cycle().skip(1)) {
+            best = best.min(dist(a, b));
+        }
+    }
+    best
+}
+
+fn bordering_signals(
+    board: &Board,
+    pour_net: u32,
+    fill: &Pour,
+    protected: &std::collections::HashSet<u32>,
+    bbox: pcbmaxxin_core::Rect,
+) -> Vec<u32> {
+    let margin = 0.6;
+    let mut border_len: BTreeMap<u32, f64> = BTreeMap::new();
+    for s in &board.segments {
+        if s.net_id == 0
+            || s.net_id == pour_net
+            || s.layer != fill.layer
+            || protected.contains(&s.net_id)
+            || board.pours.contains_key(&s.net_id)
+        {
+            continue;
+        }
+        if s.x0.max(s.x1) < bbox.x0 - margin
+            || s.x0.min(s.x1) > bbox.x1 + margin
+            || s.y0.max(s.y1) < bbox.y0 - margin
+            || s.y0.min(s.y1) > bbox.y1 + margin
+        {
+            continue;
+        }
+        if contour_dist(fill, |p0, p1| {
+            crate::ocean::seg_seg_dist((s.x0, s.y0), (s.x1, s.y1), p0, p1)
+        }) <= margin
+        {
+            *border_len.entry(s.net_id).or_default() += (s.x1 - s.x0).hypot(s.y1 - s.y0);
+        }
+    }
+    let mut ranked: Vec<_> = border_len.into_iter().collect();
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+    ranked.into_iter().take(2).map(|(id, _)| id).collect()
+}
+
+fn reroute_around_island(
+    board: &Board,
+    rules: &Rules,
+    sig_id: u32,
+    fill: &Pour,
+    bbox: pcbmaxxin_core::Rect,
+) -> Option<(Board, isize)> {
+    let old_vias = board.vias.iter().filter(|v| v.net_id == sig_id).count();
+    let mut trial = board.clone();
+    if !trial.strip_appended_net(sig_id) {
+        return None;
+    }
+    let scope = super::RoutingScope::for_task(
+        &trial,
+        rules,
+        std::collections::HashSet::from([sig_id]),
+        None,
+    )?;
+    let mut solver = super::Solver::new_in(&trial, &scope, None)?;
+    solver.grid.freeze(&trial, scope.rules(), &[]);
+    let mut pad_xy = Vec::new();
+    for fp in &trial.footprints {
+        for p in &fp.pads {
+            if p.net_id == sig_id {
+                pad_xy.push(fp.pad_world_pos(p));
+            }
+        }
+    }
+    if let Some(layer_idx) = solver.grid.layers.iter().position(|l| *l == fill.layer) {
+        let area = solver.grid.area;
+        let view = solver.grid.for_net(sig_id);
+        let mut flagged = Vec::new();
+        view.visit(
+            ((bbox.x0 + bbox.x1) * 0.5, (bbox.y0 + bbox.y1) * 0.5),
+            ((bbox.x1 - bbox.x0) * 0.5 + 0.4, (bbox.y1 - bbox.y0) * 0.5 + 0.4),
+            |xy, (x, y)| {
+                if pad_xy.iter().all(|&(px, py)| (px - x).hypot(py - y) > 0.8)
+                    && (fill.contains_disk(x, y, 0.0)
+                        || contour_dist(fill, |p0, p1| crate::ocean::pt_seg_dist((x, y), p0, p1))
+                            <= 0.4)
+                {
+                    flagged.push(layer_idx * area + xy);
+                }
+            },
+        );
+        for cells in solver.grid.banks_mut() {
+            for &cell in &flagged {
+                cells[cell].owner = super::grid::WALL;
+            }
+        }
+    }
+    let mut work = super::selected_requests(&solver.grid, &trial, scope.rules(), |id| id == sig_id);
+    let net = work.first_mut()?;
+    if net.routable.len() != net.tasks.len() {
+        return None;
+    }
+    net.route = solver.propose(net, super::Mode::Legal, false);
+    if net.route.paths.len() != net.tasks.len() || net.conflicts(&solver.grid).next().is_some() {
+        return None;
+    }
+    // Occupy the proposed route before straightening so demand decrements match.
+    net.route.occupy(&mut solver.grid, true);
+    solver.straighten(&mut work);
+    solver.repair_forbidden_steps(&mut work, None);
+    if work[0].route.paths.len() != work[0].tasks.len()
+        || work[0].conflicts(&solver.grid).next().is_some()
+    {
+        return None;
+    }
+    let mut tracks = Vec::new();
+    let mut vias = Vec::new();
+    let mut edges = Edges::new(&work[0].route.paths);
+    for path in &work[0].route.paths {
+        path.emit(sig_id, &solver.grid, &mut tracks, &mut vias, &mut edges);
+    }
+    let delta = vias.len() as isize - old_vias as isize;
+    trial.append_routes(tracks, vias);
+    Some((trial, delta))
+}
+
+/// Try rerouting one non-protected signal net that borders an unanchored
+/// outer-layer pour island, blocking the island footprint on that layer
+/// so the track either shifts away or opens the pocket to the main pour.
+pub(in crate::ocean) fn unblock_island_candidates(
+    board: &Board,
+    rules: &Rules,
+    fills: &[(String, Pour)],
+    nets: &[String],
+    limit: usize,
+) -> Vec<(String, Board, isize)> {
+    let protected = super::quality::watched(board, rules, &[]);
+    let mut seen_nets = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for (_, pour_net, fill) in outer_floating_islands(board, fills, nets) {
+        if out.len() >= limit {
+            break;
+        }
+        let Some(bbox) = fill.bounds() else {
+            continue;
+        };
+        for sig_id in bordering_signals(board, pour_net, &fill, &protected, bbox) {
+            if out.len() >= limit || !seen_nets.insert(sig_id) {
+                continue;
+            }
+            if let Some((trial, delta)) = reroute_around_island(board, rules, sig_id, &fill, bbox) {
+                out.push((board.net_name_by_id[&sig_id].clone(), trial, delta));
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pcbmaxxin_core::Knobs;
+    use std::path::Path;
+
+    #[test]
+    fn stitch_can_start_from_and_drill_beside_own_fanout_track() {
+        let file = Path::new("tests/fixtures/ulx3s-plane.kicad_pcb");
+        let mut board = Board::load(file).unwrap();
+        let rules = Rules::for_repair(&board, &Knobs::default(), file).unwrap();
+        // Cover C59's GND pad on F.Cu with a same-net fanout stub so only
+        // same-net copper remains around the pad; stitch must still bridge it
+        // to the inner GND pour.
+        let c59 = board
+            .footprints
+            .iter()
+            .find(|fp| fp.side == Side::Front)
+            .unwrap();
+        let pad = c59.pads.iter().find(|p| p.net_id == 1).unwrap();
+        let (px, py) = c59.pad_world_pos(pad);
+        board.append_routes(
+            vec![TrackSegment {
+                x0: px,
+                y0: py - 0.5,
+                x1: px,
+                y1: py + 1.5,
+                width: 0.9,
+                layer: "F.Cu".into(),
+                net_id: 1,
+            }],
+            vec![],
+        );
+        let fills: Vec<(String, Pour)> = board
+            .pours
+            .get(&1)
+            .unwrap()
+            .iter()
+            .map(|p| ("GND".into(), p.clone()))
+            .collect();
+        let mut opens = BTreeMap::new();
+        opens.insert(
+            "GND".into(),
+            vec![[Endpoint::Contact(px, py), Endpoint::Zone]],
+        );
+        let bridges = stitch(&board, &rules, &fills, &opens);
+        assert!(
+            !bridges.is_empty() && bridges.iter().any(|b| !b.vias.is_empty()),
+            "stitch must bridge a pad covered by its own net's fanout track"
+        );
+    }
 }

@@ -101,6 +101,17 @@ pub(super) enum CopperRef {
     Via(usize),
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum FreezeOwner {
+    /// Block every net, including the copper's own net.
+    Wall,
+    /// Keep wire and step ownership by net; drills stay walled.
+    WireOnly,
+    /// Tracks keep ownership on wire, step, and drill cells so plane bridges
+    /// can drill beside same-net traces; vias still wall drills.
+    OwnedTrackDrills,
+}
+
 #[inline]
 fn block_owner(slot: &mut u32, net: u32) {
     *slot = if net != 0 && (*slot == 0 || *slot == net) {
@@ -740,16 +751,21 @@ impl Grid {
 
     /// Physical grid, coarsening pitch (up to `rules.diameter`) only if
     /// `rules.pitch` exceeds `MAX_HOLES`. Safe only when cell IDs stay local.
-    pub(super) fn physical_fitting(board: &Board, rules: &Rules) -> Option<Self> {
-        Self::physical(board, rules).or_else(|| {
-            let pitch = Self::min_pitch(board.outline, board.copper_layers.len(), MAX_HOLES)?;
+    pub(super) fn physical_fitting(
+        board: &Board,
+        rules: &Rules,
+        class: Option<Profile>,
+    ) -> Option<Self> {
+        let layers: Vec<_> = board.copper_layers.iter().map(|l| l.name.clone()).collect();
+        Self::build(board, rules, class, layers.clone(), board.outline, None).or_else(|| {
+            let pitch = Self::min_pitch(board.outline, layers.len(), MAX_HOLES)?;
             if pitch > rules.diameter {
                 return None;
             }
             let mut coarse = rules.clone();
             coarse.pitch = pitch;
             coarse.lead_phase = [None; 2];
-            Self::physical(board, &coarse)
+            Self::build(board, &coarse, class, layers, board.outline, None)
         })
     }
 
@@ -773,8 +789,12 @@ impl Grid {
     }
 
     /// Refill grid that may coarsen pitch for self-contained island passes.
-    pub(super) fn refill_fitting(board: &Board, rules: &Rules) -> Option<Self> {
-        let mut grid = Self::physical_fitting(board, rules)?;
+    pub(super) fn refill_fitting(
+        board: &Board,
+        rules: &Rules,
+        class: Option<Profile>,
+    ) -> Option<Self> {
+        let mut grid = Self::physical_fitting(board, rules, class)?;
         Self::mask_inner_planes(board, &mut grid);
         Some(grid)
     }
@@ -831,23 +851,7 @@ impl Grid {
         };
         let plane_cost = layers
             .iter()
-            .map(|name| {
-                if !name.starts_with("In") {
-                    return 0;
-                }
-                // A detour across a split supply layer is more likely to
-                // sever a narrow neck than one across a continuous plane.
-                match board
-                    .zone_layers_by_net
-                    .values()
-                    .filter(|ls| ls.contains(name))
-                    .count()
-                {
-                    0 => 0,
-                    1 => 4,
-                    _ => 9,
-                }
-            })
+            .map(|name| rules.layer_plane_cost(board, name))
             .collect();
         let mut cells = vec![Cell::default(); holes + area];
         let mut solid = vec![false; area];
@@ -907,7 +911,7 @@ impl Grid {
                 // keeps the larger of its own gap and the pad's class gap.
                 let clr = match &rules.classes {
                     Some(c) if class.is_some() && pad.net_id != 0 => {
-                        let owner = c.exception(pad.net_id).unwrap_or(c.normal);
+                        let owner = c.profile(pad.net_id);
                         profile.gap.max(owner.gap)
                     }
                     _ => clr,
@@ -1248,10 +1252,27 @@ impl Grid {
     /// Through drills see obstacles on every layer.
     pub(super) fn freeze(&mut self, board: &Board, rules: &Rules, allowed: &[String]) {
         self.restrict_layers(allowed);
-        self.freeze_copper(rules, &board.segments, &board.vias, |_| 0);
+        self.freeze_copper(rules, &board.segments, &board.vias, FreezeOwner::Wall);
         for grid in &mut self.wider {
             grid.freeze(board, rules, allowed);
         }
+    }
+
+    pub(super) fn freeze_board(&mut self, board: &Board, rules: &Rules, owner: FreezeOwner) {
+        self.freeze_copper(rules, &board.segments, &board.vias, owner);
+    }
+
+    pub(super) fn freeze_bridge(
+        &mut self,
+        rules: &Rules,
+        bridge: &super::islands::Bridge,
+        owner: FreezeOwner,
+    ) {
+        self.freeze_copper(rules, &bridge.tracks, &bridge.vias, owner);
+    }
+
+    pub(super) fn has_high_plane_cost(&self) -> bool {
+        self.plane_cost.iter().any(|&cost| cost > 9)
     }
 
     // A straight grid step costs 10. Bias rather than block nonpreferred
@@ -1259,7 +1280,9 @@ impl Grid {
     pub(super) fn prefer(&mut self, preferred: &[String], corridor: Option<[f64; 4]>) {
         if !preferred.is_empty() {
             for (layer, cost) in self.layers.iter().zip(&mut self.plane_cost) {
-                if !preferred.contains(layer) {
+                if preferred.contains(layer) {
+                    *cost = 0;
+                } else {
                     *cost += 5;
                 }
             }
@@ -1348,9 +1371,9 @@ impl Grid {
             if std::time::Instant::now() >= deadline {
                 return false;
             }
-            self.freeze_copper(rules, chunk, &[], std::convert::identity);
+            self.freeze_copper(rules, chunk, &[], FreezeOwner::WireOnly);
         }
-        self.freeze_copper(rules, &[], &board.vias, std::convert::identity);
+        self.freeze_copper(rules, &[], &board.vias, FreezeOwner::WireOnly);
         self.restrict_region(rect);
         self.wider
             .iter_mut()
@@ -1376,7 +1399,7 @@ impl Grid {
 
     // A lead is fixed even for nets routed in another width/clearance bank.
     pub(super) fn freeze_leads(&mut self, rules: &Rules, leads: &[super::TrackSegment]) {
-        self.freeze_copper(rules, leads, &[], std::convert::identity);
+        self.freeze_copper(rules, leads, &[], FreezeOwner::WireOnly);
         for view in &mut self.wider {
             view.freeze_leads(rules, leads);
         }
@@ -1387,7 +1410,7 @@ impl Grid {
             rules,
             &repairs.tracks,
             &repairs.vias,
-            std::convert::identity,
+            FreezeOwner::WireOnly,
         );
     }
 
@@ -1396,20 +1419,28 @@ impl Grid {
         rules: &Rules,
         tracks: &[super::TrackSegment],
         vias: &[super::Via],
-        owner: fn(u32) -> u32,
+        mode: FreezeOwner,
     ) {
         let mut cells = std::mem::take(&mut self.cells);
         let mut ownership = std::mem::take(&mut self.steps);
         let steps = Arc::make_mut(&mut ownership);
         self.visit_copper(rules, tracks, vias, |resource, copper| {
-            let net = match copper {
-                CopperRef::Segment(i) => tracks[i].net_id,
-                CopperRef::Via(i) => vias[i].net_id,
+            let (net, is_via) = match copper {
+                CopperRef::Segment(i) => (tracks[i].net_id, false),
+                CopperRef::Via(i) => (vias[i].net_id, true),
+            };
+            let wire_owner = match mode {
+                FreezeOwner::Wall => 0,
+                FreezeOwner::WireOnly | FreezeOwner::OwnedTrackDrills => net,
+            };
+            let drill_owner = match mode {
+                FreezeOwner::OwnedTrackDrills if !is_via => net,
+                _ => 0,
             };
             match resource {
-                Resource::Wire(id) => cells[id].block(owner(net)),
-                Resource::Drill(id) => cells[id].block(0),
-                Resource::Step(s) => block_owner(&mut steps[s.from][s.direction as usize], owner(net)),
+                Resource::Wire(id) => cells[id].block(wire_owner),
+                Resource::Drill(id) => cells[id].block(drill_owner),
+                Resource::Step(s) => block_owner(&mut steps[s.from][s.direction as usize], wire_owner),
             }
         });
         self.cells = cells;
@@ -1442,7 +1473,7 @@ impl Grid {
         let own = self.profile;
         // Fixed copper keeps its own net's class clearance too.
         let gap = |net: u32| match &rules.classes {
-            Some(c) if net != 0 => clr.max(c.exception(net).unwrap_or(c.normal).gap),
+            Some(c) if net != 0 => clr.max(c.profile(net).gap),
             Some(_) => clr.max(rules.clearance),
             None => clr,
         };
@@ -1811,7 +1842,7 @@ mod tests {
         assert!(!probe.contains(Resource::Wire(b)));
         assert!(!probe.contains(Resource::Step(h_step)));
 
-        grid.freeze_copper(&rules, &[parallel], &[], std::convert::identity);
+        grid.freeze_copper(&rules, &[parallel], &[], FreezeOwner::WireOnly);
         assert!(grid.free_for_wire(a, 2));
         assert!(grid.free_for_wire(b, 2));
         assert!(grid.permits_step(a, b, 1, 0, 2));
@@ -1841,7 +1872,7 @@ mod tests {
         assert!(probe_stub.contains(Resource::Step(h_step)));
         assert_eq!(hit_ref, Some(CopperRef::Segment(0)));
 
-        grid.freeze_copper(&rules, &[stub], &[], std::convert::identity);
+        grid.freeze_copper(&rules, &[stub], &[], FreezeOwner::WireOnly);
         assert!(grid.free_for_wire(a, 2));
         assert!(grid.free_for_wire(b, 2));
         assert!(!grid.permits_step(a, b, 1, 0, 2));
@@ -1884,7 +1915,7 @@ mod tests {
         assert_eq!(diag_ref, Some(CopperRef::Via(0)));
         assert!(drill_hit);
 
-        grid.freeze_copper(&rules, &[], &[via], std::convert::identity);
+        grid.freeze_copper(&rules, &[], &[via], FreezeOwner::WireOnly);
         assert!(grid.free_for_wire(c, 2));
         assert!(grid.free_for_wire(d, 2));
         assert!(!grid.permits_step(c, d, 1, 1, 2));

@@ -150,8 +150,9 @@ impl Candidate {
             let tracks = crate::ocean::planes::reconnect_islands(
                 &alternate.board,
                 &alternate.state,
-                &self.state.checked,
+                Some(&self.state.checked),
                 scope.rules().clearance,
+                4,
             );
             *routing_ms += start.elapsed().as_secs_f64() * 1000.;
             if tracks.is_empty() {
@@ -306,8 +307,9 @@ impl Candidate {
                         links = crate::ocean::planes::reconnect_islands(
                             &board,
                             &state,
-                            &self.state.checked,
+                            Some(&self.state.checked),
                             rules.clearance,
+                            4,
                         );
                         if !links.is_empty() {
                             board.append_routes(links.clone(), vec![]);

@@ -1404,6 +1404,21 @@ impl Board {
         self.appended_vias.extend(vias);
     }
 
+    /// Strip all copper for `net_id` when every track and via on the board
+    /// is newly appended (no retained CST copper).
+    pub fn strip_appended_net(&mut self, net_id: u32) -> bool {
+        if self.segments.len() != self.appended_segments.len()
+            || self.vias.len() != self.appended_vias.len()
+        {
+            return false;
+        }
+        self.segments.retain(|s| s.net_id != net_id);
+        self.vias.retain(|v| v.net_id != net_id);
+        self.appended_segments.retain(|s| s.net_id != net_id);
+        self.appended_vias.retain(|v| v.net_id != net_id);
+        true
+    }
+
     /// Write a lossless, minimal-diff `.kicad_pcb` by applying surgical byte-span edits
     /// to the original `kiutils_sexpr::CstDocument` buffer.
     pub fn save(&self, path: &Path) -> Result<(), CoreError> {
@@ -1881,6 +1896,43 @@ impl Pour {
             disk_location(&self.contours, x, y, radius),
             DiskLocation::Inside
         )
+    }
+
+    pub fn contours(&self) -> &[Vec<(f64, f64)>] {
+        &self.contours
+    }
+
+    pub fn bounds(&self) -> Option<Rect> {
+        let mut pts = self.contours.iter().flatten().copied();
+        let (x, y) = pts.next()?;
+        let mut r = Rect {
+            x0: x,
+            y0: y,
+            x1: x,
+            y1: y,
+        };
+        for (x, y) in pts {
+            r.x0 = r.x0.min(x);
+            r.y0 = r.y0.min(y);
+            r.x1 = r.x1.max(x);
+            r.y1 = r.y1.max(y);
+        }
+        Some(r)
+    }
+
+    pub fn area(&self) -> f64 {
+        self.contours
+            .iter()
+            .filter(|pts| pts.len() >= 3)
+            .map(|pts| {
+                let sum: f64 = pts
+                    .iter()
+                    .zip(pts.iter().cycle().skip(1))
+                    .map(|(&(x0, y0), &(x1, y1))| x0 * y1 - x1 * y0)
+                    .sum();
+                sum.abs() * 0.5
+            })
+            .sum()
     }
 }
 
