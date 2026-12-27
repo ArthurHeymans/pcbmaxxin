@@ -348,7 +348,7 @@ pub fn compare(before: &Path, after: &Path) -> Result<serde_json::Value, PnrErro
 
 /// Run `kicad-cli pcb drc --format json` and parse violation counts.
 pub fn run_kicad_drc(board_path: &Path) -> Result<DrcReport, PnrError> {
-    Ok(check(board_path)?.report)
+    Ok(run_check_with_timeout(board_path, Refill::ReportOnly, false, Duration::from_secs(90))?.report)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -358,12 +358,14 @@ pub(crate) enum Refill {
     SaveBoard,
 }
 
+// By default KiCad names one error per track, and not always the same one.
+// Another error of a retained track would then look new, so compare them all.
 pub(crate) fn refill_copy(path: &Path) -> Result<Checked, PnrError> {
-    run_check_with_timeout(path, Refill::SaveBoard, false, Duration::from_secs(90))
+    run_check_with_timeout(path, Refill::SaveBoard, true, Duration::from_secs(90))
 }
 
 pub(crate) fn check(board_path: &Path) -> Result<Checked, PnrError> {
-    run_check_with_timeout(board_path, Refill::ReportOnly, false, Duration::from_secs(90))
+    run_check_with_timeout(board_path, Refill::ReportOnly, true, Duration::from_secs(90))
 }
 
 pub(crate) fn check_routes_until(
