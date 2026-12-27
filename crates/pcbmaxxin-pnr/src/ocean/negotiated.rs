@@ -1278,6 +1278,7 @@ impl Path {
                     let next = id.wrapping_add_signed(x + y * grid.nx as isize);
                     if !grid.free_for_wire(next, net)
                         || !grid.permits_step(id, next, x, y, net)
+                        || (grid.is_reserved(next) && !run.contains(&next))
                     {
                         parts.reverse();
                         continue 'elbow;
@@ -2541,7 +2542,7 @@ impl<'a> Solver<'a> {
                         overlap += 1;
                         for cells in self.grid.banks_mut() {
                             let c = &mut cells[id];
-                            c.history = c.history.saturating_add(increment).min(2000);
+                            c.history = c.history.max(c.history.saturating_add(increment).min(grid::MAX_HISTORY));
                         }
                     }
                 }

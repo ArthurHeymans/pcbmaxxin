@@ -498,6 +498,178 @@ impl super::PlaneFeedback {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Need {
+    /// Rejoin a piece of a pour.
+    Pour,
+    /// Fit the thermal spokes of the pad at the only point.
+    Spokes,
+}
+
+/// Room on one layer that the next attempt should leave to a pour.
+#[derive(Clone)]
+pub(super) struct Neck {
+    need: Need,
+    pub layer: String,
+    pub points: Vec<super::Point>,
+    pub radius: f64,
+    /// Cleared once a route had to cross it. Another place must do then.
+    pub held: bool,
+}
+
+impl Neck {
+    /// Whether a route runs or drills through the strip after all.
+    pub fn crossed(&self, tracks: &[TrackSegment], vias: &[Via]) -> bool {
+        let near = |a, b| self.points.iter().any(|&p| super::pt_seg_dist(p, a, b) < self.radius * 0.8);
+        tracks.iter().any(|s| s.layer == self.layer && near((s.x0, s.y0), (s.x1, s.y1)))
+            || vias.iter().any(|v| near((v.x, v.y), (v.x, v.y)))
+    }
+}
+
+/// Room for the thermal spokes of pads that new tracks starved. Zones differ
+/// in how much that takes, so ask for more each time it was not enough.
+pub(super) fn spoke_room<'a>(
+    board: &Board,
+    starved: impl Iterator<Item = &'a crate::drc::Thermal>,
+    taken: &[Neck],
+) -> Vec<Neck> {
+    const STEP_MM: f64 = 0.5;
+    starved.filter_map(|t| {
+        let near = |(x, y): super::Point| (x - t.center.0).hypot(y - t.center.1) < 0.001;
+        let (w, h) = board.footprints.iter()
+            .flat_map(|fp| fp.pads.iter().map(move |p| (fp.pad_world_pos(p), p)))
+            .find(|&(at, _)| near(at)).map(|(_, p)| p.world_size())?;
+        let tries = taken.iter()
+            .filter(|n| n.need == Need::Spokes && n.layer == t.layer && near(n.points[0])).count();
+        Some(Neck {
+            need: Need::Spokes,
+            layer: t.layer.clone(),
+            points: vec![t.center],
+            radius: w.max(h) / 2. + STEP_MM * (2 + tries) as f64,
+            held: true,
+        })
+    }).collect()
+}
+
+/// Strips that would rejoin each piece of these nets that the refill of
+/// `board` left apart. `fixed` is the same board without the newly routed
+/// tracks. A neck in `taken` did not help, so prefer another place.
+pub(super) fn necks<'a>(
+    board: &Board,
+    fills: &[(String, Pour)],
+    fixed: &Board,
+    rules: &Rules,
+    nets: impl Iterator<Item = &'a str>,
+    taken: &[Neck],
+) -> Vec<Neck> {
+    const MAX_PIECES: usize = 32;
+    let mut fine = rules.clone();
+    fine.pitch = fine.pitch.min(0.1);
+    fine.lead_phase = [None; 2];
+    let Some(mut grid) = Grid::physical(fixed, &fine) else {
+        return Vec::new();
+    };
+    grid.freeze_repairs(&fine, &Bridge { tracks: fixed.segments.clone(), vias: fixed.vias.clone() });
+    let mut used = vec![false; grid.holes];
+    for old in taken {
+        let Some(l) = grid.layers.iter().position(|name| *name == old.layer) else { continue };
+        for &p in &old.points {
+            grid.visit(p, (old.radius, old.radius), |id, _| used[l * grid.area + id] = true);
+        }
+    }
+    let mut cost = vec![u32::MAX; grid.holes];
+    let mut found = Vec::new();
+    for net in nets.filter_map(|name| board.nets.iter().find(|n| n.name == name && n.id != 0)) {
+        let copper = Copper::new(&grid, board, net.id, fills);
+        let mut regions = vec![0; grid.holes];
+        copper.flood(&grid, &mut regions, 0..grid.holes, |_, _| {});
+        let mut pieces = BTreeMap::<u32, Vec<usize>>::new();
+        for (id, &region) in regions.iter().enumerate().filter(|(_, r)| **r != 0) {
+            pieces.entry(region).or_default().push(id);
+        }
+        // Only a piece with a via or plated pad can anchor the others.
+        let main = pieces.iter()
+            .filter(|(_, cells)| cells.iter().any(|&id| copper.through[id % grid.area]))
+            .max_by_key(|(_, cells)| cells.len()).map(|(&r, _)| r);
+        let Some(main) = main else { continue };
+        pieces.remove(&main);
+        let anchored = |id: usize| regions[id] == main && copper.through[id % grid.area];
+        for cells in pieces.into_values().take(MAX_PIECES) {
+            found.extend(neck(&grid, net.id, &copper, &used, &mut cost, cells, anchored));
+        }
+    }
+    found
+}
+
+/// The shortest strip from a piece to a via or plated pad of the main body.
+/// It avoids retained copper, but may leave the outline of the pour. A strip that stopped at the
+/// edge of the main fill would let the same track pass just beyond it.
+/// `cost` holds `u32::MAX` everywhere, before and after.
+fn neck(
+    grid: &Grid,
+    net: u32,
+    copper: &Copper,
+    used: &[bool],
+    cost: &mut [u32],
+    cells: Vec<usize>,
+    anchored: impl Fn(usize) -> bool,
+) -> Option<Neck> {
+    const USED_PRICE: u32 = 100;
+    // Counts settled cells, not distance: places already tried cost extra.
+    const MAX_CELLS: usize = 2_000_000;
+    let mut parent = std::collections::HashMap::new();
+    let mut touched = cells.clone();
+    for &id in &cells {
+        cost[id] = 0;
+    }
+    let mut heap: BinaryHeap<_> = cells.into_iter().map(|id| Reverse((0, id))).collect();
+    let mut end = None;
+    let mut settled = 0;
+    while let Some(Reverse((d, id))) = heap.pop() {
+        if d > cost[id] {
+            continue;
+        }
+        settled += 1;
+        if settled > MAX_CELLS {
+            break;
+        }
+        if anchored(id) {
+            end = Some(id);
+            break;
+        }
+        for (next, dx, dy) in neighbors(grid, id) {
+            if !copper.present[next]
+                && !(grid.free_for_wire(next, net) && grid.permits_step(id, next, dx, dy, net))
+            {
+                continue;
+            }
+            let step = if dx != 0 && dy != 0 { 14 } else { 10 };
+            let d = d + step + if used[next] { USED_PRICE } else { 0 };
+            if d < cost[next] {
+                cost[next] = d;
+                touched.push(next);
+                parent.insert(next, id);
+                heap.push(Reverse((d, next)));
+            }
+        }
+    }
+    for id in touched {
+        cost[id] = u32::MAX;
+    }
+    let end = end?;
+    let strip: Vec<_> = std::iter::successors(Some(end), |id| parent.get(id).copied()).collect();
+    // One track displaces its width plus the zone's clearance on both sides.
+    // Keep the next one that far from the strip.
+    let gap = strip.iter().filter(|&&id| !copper.present[id]).count() as f64 * grid.pitch;
+    Some(Neck {
+        need: Need::Pour,
+        layer: grid.layers[end / grid.area].clone(),
+        points: strip.into_iter().map(|id| grid.xy(id)).collect(),
+        radius: (gap / 2. + grid.pitch).clamp(0.3, 1.2),
+        held: true,
+    })
+}
+
 /// Find through holes that fit completely inside two real fills. A zone
 /// outline corner in a DRC report need not be anywhere near the island.
 pub(in crate::ocean) fn floating_vias<'a>(

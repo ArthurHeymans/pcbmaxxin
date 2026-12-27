@@ -200,6 +200,7 @@ pub(super) fn align_leads(
 struct Lane {
     /// Position across the lane, on one of `LANE_AXES`.
     at: f64,
+    /// Down to `-LANE_TOLERANCE`.
     slack: f64,
     length: f64,
 }
@@ -268,7 +269,7 @@ pub(super) fn align_lanes(board: &Board, rules: &Rules, nets: &HashSet<u32>, lay
                             && w.span[0] <= span[1] && w.span[1] >= span[0]
                     });
                     if !taken {
-                        lanes[axis].push(Lane { at, slack: slack.max(0.), length: (span[1] - span[0]).max(MIN_LANE_MM) });
+                        lanes[axis].push(Lane { at, slack, length: (span[1] - span[0]).max(MIN_LANE_MM) });
                     }
                 }
             }

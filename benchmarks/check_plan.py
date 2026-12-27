@@ -122,6 +122,18 @@ def main():
                   result['stitch_vias'], 'ground stitches', flush=True)
         # Two retained tracks leave this net a diagonal lane with no slack.
         run('StickHub', 'lane', {'remaining': 'keep', 'tasks': [{'route': {'kind': 'signal', 'net': 'Net-(D16-1)'}}]})
+        # The first refill finds a pour cut apart or a starved thermal.
+        for name, case, width, nets in [
+            ('StickHub', 'pocket', 0.15, ['/LC', '/LED1', '/LED4', '/LED5', '/LED7', '/XI', 'Net-(D15-1)',
+                                          'Net-(U1-REXT)', 'Net-(U1-VBUS_SENSE)', 'Net-(U2-CAP)']),
+            (cm5, 'pour', 0.15, ['/CM5/BL_GPIO24', '/CM5/DC_GPI25', '/CM5/MISO_GPIO19', '/CM5/RST_GPIO27',
+                                 '/CM5/nRPIBOOT', '/USB/CC1', 'Net-(D605-K)', 'Net-(D606-K)',
+                                 'Net-(J1-K_GREEN)', 'Net-(U701-ILIM)']),
+            ('interf_u', 'thermal', 0.4, ['/BIT4', '/MA0', '/MA11', '/MD3', '/PC-A7', '/PC-DB2', '/PC-DB7',
+                                          '/PC-WR', '/REF4', '/SEL_LPT']),
+        ]:
+            run(name, case, {'remaining': 'keep', 'tasks': [
+                {'route': {'kind': 'group', 'nets': nets}, 'width_mm': width}]})
         if args.preserve_only:
             return
 
