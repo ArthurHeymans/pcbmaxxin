@@ -1666,7 +1666,7 @@ impl Grid {
     // row only the part of the centerline within y +/- r can contribute;
     // expand its projection by r on either side. The visitor still tests
     // exact Euclidean distance, including the swept step between cells.
-    fn visit_band(
+    pub(super) fn visit_band(
         &self,
         (x0, y0): Point,
         (x1, y1): Point,

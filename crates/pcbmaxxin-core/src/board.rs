@@ -1033,6 +1033,7 @@ impl Board {
                 continue;
             };
             let id = zone_id(zone);
+            let rules = zone_rules(zone);
             for polygon in children(zone, "filled_polygon") {
                 let layer = children(polygon, "layer")
                     .chain(children(zone, "layer"))
@@ -1057,6 +1058,7 @@ impl Board {
                             zone_id: id.map(str::to_owned),
                             layer: layer.to_owned(),
                             priority: 0,
+                            rules,
                             contours,
                         },
                     ));
@@ -1239,6 +1241,16 @@ impl Board {
             |_, v| ids.contains(&v.net_id),
             ids,
         )
+    }
+
+    /// Whether any original copper (segments, vias, or arcs) was stripped from
+    /// this board, making saved fills from the input file stale.
+    pub fn stripped_copper(&self) -> bool {
+        match &self.copper_edit {
+            CopperEdit::Keep => false,
+            CopperEdit::Strip => true,
+            CopperEdit::Selected(removed) => !removed.is_empty(),
+        }
     }
 
     /// Locks are not part of TrackSegment. Use the same CST check as removal.
@@ -1791,12 +1803,64 @@ fn zone_id(zone: &[Node]) -> Option<&str> {
         .find_map(|args| args.get(1).and_then(atom_str))
 }
 
+/// KiCad zone island removal behavior (`island_removal_mode` + `island_area_min`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum IslandRemoval {
+    /// Mode 0: remove all disconnected copper islands.
+    #[default]
+    Always,
+    /// Mode 1: keep all disconnected copper islands.
+    Never,
+    /// Mode 2: remove disconnected copper islands below this area (mm^2).
+    BelowArea(f64),
+}
+
+/// Fill and island-removal rules parsed from a KiCad copper zone.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ZoneRules {
+    pub clearance: f64,
+    pub min_thickness: f64,
+    pub island_removal: IslandRemoval,
+}
+
+fn zone_rules(zone: &[Node]) -> ZoneRules {
+    let clearance = children(zone, "connect_pads")
+        .flat_map(|cp| children(cp, "clearance"))
+        .find_map(|args| args.get(1).and_then(atom_str)?.parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v > 0.)
+        .unwrap_or(0.);
+    let min_thickness = children(zone, "min_thickness")
+        .find_map(|args| args.get(1).and_then(atom_str)?.parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v > 0.)
+        .unwrap_or(0.);
+    let mode = children(zone, "fill")
+        .flat_map(|f| children(f, "island_removal_mode"))
+        .find_map(|args| args.get(1).and_then(atom_str)?.parse::<u8>().ok())
+        .unwrap_or(0);
+    let area_min = children(zone, "fill")
+        .flat_map(|f| children(f, "island_area_min"))
+        .find_map(|args| args.get(1).and_then(atom_str)?.parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.)
+        .unwrap_or(10.);
+    let island_removal = match mode {
+        1 => IslandRemoval::Never,
+        2 => IslandRemoval::BelowArea(area_min),
+        _ => IslandRemoval::Always,
+    };
+    ZoneRules {
+        clearance,
+        min_thickness,
+        island_removal,
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Pour {
     /// All filled islands of a zone share its KiCad identifier.
     pub zone_id: Option<String>,
     pub layer: String,
     pub priority: u32,
+    pub rules: ZoneRules,
     contours: Vec<Vec<(f64, f64)>>,
 }
 
@@ -2142,10 +2206,12 @@ fn extract_zone_layers_from_cst(
                         .and_then(atom_str)
                         .and_then(|s| s.parse().ok())
                         .unwrap_or_default();
+                    let rules = zone_rules(z_items);
                     pours.entry(net_id).or_default().push(Pour {
                         zone_id: zone_id(z_items).map(str::to_owned),
                         layer: lname.to_owned(),
                         priority,
+                        rules,
                         contours: contours.clone(),
                     });
                 }
@@ -2588,6 +2654,7 @@ mod tests {
             zone_id: None,
             layer: "F.Cu".into(),
             priority: 0,
+            rules: ZoneRules::default(),
             contours: vec![
                 vec![(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)],
                 vec![(3.0, 3.0), (7.0, 3.0), (7.0, 7.0), (3.0, 7.0)],
@@ -2621,6 +2688,7 @@ mod tests {
             zone_id: None,
             layer: "F.Cu".into(),
             priority: 0,
+            rules: ZoneRules::default(),
             contours: vec![vec![(f64::NAN, 0.0), (f64::INFINITY, 5.0), (5.0, f64::NEG_INFINITY)]],
         };
         bad_pour.rasterize((0.0, 0.0), 1.0, 10, &mut pixels);
@@ -2635,6 +2703,7 @@ mod tests {
             zone_id: None,
             layer: "F.Cu".into(),
             priority: 0,
+            rules: ZoneRules::default(),
             contours: vec![vec![(0.0, 0.0), (1e308, 10.0), (0.0, 10.0)]],
         };
         let mut row_pixels = vec![false; 10 * 5];
