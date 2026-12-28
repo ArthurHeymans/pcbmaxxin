@@ -494,6 +494,18 @@ fn check_class_widths(
     Ok(())
 }
 
+fn strict_plane_for(board: &Board, rules: &Rules, task: Option<&Task>) -> bool {
+    rules.plane_policy == super::PlanePolicy::Strict
+        && super::Grid::routing_layers(board).any(|i| {
+            let name = &board.copper_layers[i].name;
+            rules.layer_plane_cost(board, name) > 9
+                && task.is_none_or(|t| {
+                    (t.layers.is_empty() || t.layers.contains(name))
+                        && !t.prefer_layers.contains(name)
+                })
+        })
+}
+
 fn group(
     board: &mut Board,
     rules: &Rules,
@@ -501,14 +513,7 @@ fn group(
     ids: &HashSet<u32>,
     pass: &mut Pass<'_>,
 ) -> Result<Routed> {
-    let high_cost = rules.plane_policy == super::PlanePolicy::Strict
-        && board.copper_layers.iter().any(|l| {
-            rules.layer_plane_cost(board, &l.name) > 9
-                && task.is_none_or(|t| {
-                    (t.layers.is_empty() || t.layers.contains(&l.name))
-                        && !t.prefer_layers.contains(&l.name)
-                })
-        });
+    let high_cost = strict_plane_for(board, rules, task);
     let saved = (high_cost && pass.mode == Mode::Remainder).then(|| board.clone());
     match group_once(board, rules, task, ids, pass) {
         Ok(routed) if high_cost && routed.missing > 0 => {
@@ -654,6 +659,11 @@ fn group_once(
         pair::route(&mut solver, &mut nets, *gap_mm)?;
     } else {
         // Necks are priced before the search and must survive a retry.
+        if plan.remaining == Remaining::Keep && strict_plane_for(board, rules, task) {
+            // Stop a stalled strict probe promptly so group()'s relaxed
+            // fallback takes over instead of grinding flat rounds on large grids.
+            solver.stall_limit = Some(30);
+        }
         let prices = (plan.guide != guide::Guide::Direct).then(|| {
             solver.grid.banks_mut().map(|cells| cells.iter().map(|c| c.history).collect()).collect::<Vec<Vec<_>>>()
         });
@@ -874,6 +884,21 @@ struct Prepared<'a> {
     base: Rules,
     selected: HashSet<u32>,
     groups: Vec<(&'a Task, HashSet<u32>, Rules)>,
+}
+
+impl Prepared<'_> {
+    fn has_strict_planes(&self) -> bool {
+        self.groups
+            .iter()
+            .any(|(task, _, rules)| strict_plane_for(&self.board, rules, Some(task)))
+    }
+
+    fn set_plane_policy(&mut self, policy: super::PlanePolicy) {
+        self.base.plane_policy = policy;
+        for (_, _, rules) in &mut self.groups {
+            rules.plane_policy = policy;
+        }
+    }
 }
 
 fn prepare<'a>(
@@ -1185,13 +1210,6 @@ struct Proposal {
     necks: Vec<super::islands::Neck>,
 }
 
-/// Whether the initial speculative candidate runs the in-process pour screen.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Screening {
-    Off,
-    On,
-}
-
 /// One routed candidate with KiCad's view of exactly this board.
 struct Candidate {
     board: Board,
@@ -1212,7 +1230,7 @@ struct Runner<'a> {
     rounds: usize,
     plan: &'a Plan,
     baseline: crate::drc::PlanInput,
-    input_fills: &'a [(String, pcbmaxxin_core::board::Pour)],
+    input_fills: super::islands::InputFills<'a>,
     before: Option<crate::drc::Checked>,
     stages: Stages,
 }
@@ -1265,11 +1283,6 @@ impl<'a> Runner<'a> {
         prepared: &mut Prepared<'_>,
         mut current: Proposal,
     ) -> (Proposal, Option<Proposal>) {
-        // Saved fills from the input are only valid when stripping removed no
-        // copper (otherwise old clearance slots look like phantom splits).
-        if prepared.board.stripped_copper() || self.input_fills.is_empty() {
-            return (current, None);
-        }
         let Some(mut screen) = super::islands::PourScreen::new(
             &prepared.board,
             &prepared.base,
@@ -1294,7 +1307,7 @@ impl<'a> Runner<'a> {
             );
             let mut next_necks = current.necks.clone();
             for neck in &mut next_necks {
-                neck.held &= !neck.crossed(tracks, vias);
+                neck.held &= !neck.crossed(tracks, vias, &prepared.base);
             }
             next_necks.extend(split_necks);
             let retry_t0 = Instant::now();
@@ -1430,6 +1443,7 @@ impl<'a> Runner<'a> {
                 wanted.extend(super::islands::necks(
                     &board,
                     &fills,
+                    self.input_fills,
                     &prepared.board,
                     &prepared.base,
                     broken.into_iter(),
@@ -1465,7 +1479,7 @@ impl<'a> Runner<'a> {
             let tracks = &best.board.segments[prepared.board.segments.len()..];
             let vias = &best.board.vias[prepared.board.vias.len()..];
             for neck in &mut necks {
-                neck.held &= !neck.crossed(tracks, vias);
+                neck.held &= !neck.crossed(tracks, vias, &prepared.base);
             }
             necks.append(&mut best.wanted);
             let next = self
@@ -1517,7 +1531,58 @@ impl<'a> Runner<'a> {
         Ok(best)
     }
 
-    fn attempt(&mut self, prepared: &mut Prepared<'_>, screening: Screening) -> Result<Candidate> {
+    fn attempt(&mut self, prepared: &mut Prepared<'_>) -> Result<Candidate> {
+        if self.plan.remaining == Remaining::Keep && prepared.has_strict_planes() {
+            // Try strict inner-plane costs first so selective edits stay off
+            // poured inner planes whenever outer/signal layers suffice.
+            let strict_t0 = Instant::now();
+            let strict_seconds = match self.route_only(
+                prepared,
+                Attempt::First,
+                Mode::Complete,
+                true,
+                &[],
+            ) {
+                Ok(initial) => {
+                    let (proposal, _) = self.prescreen(prepared, initial);
+                    let proposal_seconds = proposal.route_seconds;
+                    match self.verify(prepared, proposal) {
+                        Ok(mut candidate) => {
+                            if candidate.judged.is_ok() {
+                                return Ok(candidate);
+                            }
+                            self.retry_pours(prepared, &mut candidate, 1, true);
+                            if candidate.judged.is_ok() {
+                                return Ok(candidate);
+                            }
+                            candidate.route_seconds
+                        }
+                        Err(error) => {
+                            eprintln!("[plan] {error}");
+                            proposal_seconds
+                        }
+                    }
+                }
+                Err(error) => {
+                    eprintln!("[plan] {error}");
+                    strict_t0.elapsed().as_secs_f64()
+                }
+            };
+            eprintln!("[plan] relaxing inner-plane cost after strict rejection");
+            prepared.set_plane_policy(super::PlanePolicy::Relaxed);
+            let result = self.attempt_body(prepared).map(|mut cand| {
+                cand.route_seconds += strict_seconds;
+                cand
+            });
+            if result.is_err() {
+                prepared.set_plane_policy(super::PlanePolicy::Strict);
+            }
+            return result;
+        }
+        self.attempt_body(prepared)
+    }
+
+    fn attempt_body(&mut self, prepared: &mut Prepared<'_>) -> Result<Candidate> {
         // Speculatively try via reduction and pour pre-screening. Every failure
         // falls back cleanly through the unscreened initial route (preserving
         // its polished retry path if polished) and then to plain unpolished
@@ -1529,11 +1594,7 @@ impl<'a> Runner<'a> {
 
         let start = match self.route_only(prepared, Attempt::First, Mode::Complete, true, &[]) {
             Ok(initial) => {
-                let (proposal, unscreened) = if screening == Screening::On {
-                    self.prescreen(prepared, initial)
-                } else {
-                    (initial, None)
-                };
+                let (proposal, unscreened) = self.prescreen(prepared, initial);
                 let (unscreened_proposal, prior_seconds) = if let Some(orig) = unscreened {
                     let screened_seconds = proposal.route_seconds;
                     match self.verify(prepared, proposal) {
@@ -1624,20 +1685,21 @@ pub fn run(input: &Path, spec: &Path, scratch: &Path, rounds: usize) -> Result<(
         .iter()
         .map(|fp| (fp.x, fp.y))
         .collect::<Vec<_>>();
+    let fills_state = super::islands::InputFills::new(&prepared.board, &input_fills);
     let mut runner = Runner {
         input,
         scratch,
         rounds,
         plan: &plan,
         baseline,
-        input_fills: &input_fills,
+        input_fills: fills_state,
         before: None,
         stages: Stages::default(),
     };
     // Try fixed placement first. Never reuse old routes or search indices
     // after moving pads. An already verified solution needs no displacement.
     let retry = plan.shift_mm.map(|mm| (mm, prepared.board.clone()));
-    let accepted = match runner.attempt(&mut prepared, Screening::On) {
+    let accepted = match runner.attempt(&mut prepared) {
         Ok(candidate) => candidate,
         Err(first) => {
             let Some((mm, mut trial)) = retry else {
@@ -1654,7 +1716,8 @@ pub fn run(input: &Path, spec: &Path, scratch: &Path, rounds: usize) -> Result<(
                 return Err(first);
             }
             prepared.board = trial;
-            runner.attempt(&mut prepared, Screening::Off)?
+            runner.input_fills = super::islands::InputFills::Stale;
+            runner.attempt(&mut prepared)?
         }
     };
     let Candidate { board, seeded, route_seconds, stitches, checked, judged, .. } = accepted;
