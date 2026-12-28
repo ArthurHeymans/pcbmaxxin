@@ -319,7 +319,7 @@ impl Search {
         &mut self.plane_anchors
     }
 
-    fn has_any_reuse(&self, net: u32) -> bool {
+    pub(in crate::ocean::negotiated) fn has_any_reuse(&self, net: u32) -> bool {
         self.own_center_count > 0
             || self.fixed_centers.0.contains_key(&net)
             || self.plane_anchors.0.contains_key(&net)

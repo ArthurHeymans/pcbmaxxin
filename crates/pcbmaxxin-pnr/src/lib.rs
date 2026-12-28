@@ -27,4 +27,8 @@ pub enum PnrError {
     Gpu(#[from] pcbmaxxin_gpu::GpuError),
     #[error("DRC error: {0}")]
     Drc(String),
+    #[error("DRC timeout: {0}")]
+    DrcTimeout(String),
+    #[error("DRC cancelled")]
+    DrcCancelled,
 }
