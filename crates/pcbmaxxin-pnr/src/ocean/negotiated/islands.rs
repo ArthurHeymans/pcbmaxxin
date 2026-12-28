@@ -149,9 +149,18 @@ impl Copper {
     // Start at known contacts. The flood may pass
     // through filled polygons but only through plated holes between layers.
     fn label(&self, grid: &Grid, net: u32) -> Fronts {
+        self.label_from(grid, net, self.contacts.iter().copied())
+    }
+
+    // Start at known contacts and also label contact-free floating fill islands.
+    fn label_all(&self, grid: &Grid, net: u32) -> Fronts {
+        self.label_from(grid, net, self.contacts.iter().copied().chain(0..grid.holes))
+    }
+
+    fn label_from(&self, grid: &Grid, net: u32, seeds: impl Iterator<Item = usize>) -> Fronts {
         let mut region = vec![0; grid.holes];
         let mut sites = Vec::new();
-        let count = self.flood(grid, &mut region, self.contacts.iter().copied(), |id, border| {
+        let count = self.flood(grid, &mut region, seeds, |id, border| {
             let xy = id % grid.area;
             let owner = grid.cells[grid.holes + xy].owner;
             if (border || self.through[xy] || owner == 0 || owner == net)
@@ -935,22 +944,65 @@ fn split_groups(
     area: usize,
     base_anchored: Option<&[u32]>,
 ) -> Vec<(u32, Vec<Vec<usize>>)> {
+    const SPLIT: u32 = u32::MAX;
+    // Fast pre-check: avoid allocating per-cell vectors for intact pours.
+    let seen = match base_anchored {
+        None => {
+            let mut first = 0u32;
+            let mut any_split = false;
+            for &r in regions {
+                if r == 0 {
+                    continue;
+                }
+                if first == 0 {
+                    first = r;
+                } else if first != r {
+                    any_split = true;
+                    break;
+                }
+            }
+            if !any_split {
+                return Vec::new();
+            }
+            vec![0, SPLIT]
+        }
+        Some(mask) => {
+            let max_base = mask.iter().copied().max().unwrap_or(0) as usize;
+            if max_base == 0 {
+                return Vec::new();
+            }
+            let mut seen = vec![0u32; max_base + 1];
+            let mut any_split = false;
+            for (&r, &br) in regions.iter().zip(mask) {
+                if r == 0 || br == 0 {
+                    continue;
+                }
+                let slot = &mut seen[br as usize];
+                if *slot == 0 {
+                    *slot = r;
+                } else if *slot != r {
+                    *slot = SPLIT;
+                    any_split = true;
+                }
+            }
+            if !any_split {
+                return Vec::new();
+            }
+            seen
+        }
+    };
     let mut by_base: BTreeMap<u32, BTreeMap<u32, Vec<usize>>> = BTreeMap::new();
     for (id, &r) in regions.iter().enumerate() {
         if r == 0 {
             continue;
         }
         let group = match base_anchored {
-            Some(mask) => {
-                let br = mask[id];
-                if br == 0 {
-                    continue;
-                }
-                br
-            }
+            Some(mask) => mask[id],
             None => 1,
         };
-        by_base.entry(group).or_default().entry(r).or_default().push(id);
+        if seen.get(group as usize) == Some(&SPLIT) {
+            by_base.entry(group).or_default().entry(r).or_default().push(id);
+        }
     }
     let mut out = Vec::new();
     for mut pieces in by_base.into_values() {
@@ -1676,46 +1728,70 @@ pub(in crate::ocean) fn floating_vias<'a>(
     vias
 }
 
+enum BridgeSeeds {
+    ContactsOnly,
+    AllCopper,
+}
+
+fn connect_bridges(
+    board: &Board,
+    rules: &Rules,
+    fills: &[(String, Pour)],
+    requests: impl IntoIterator<Item = (u32, BridgeSeeds, f64)>,
+) -> Vec<Bridge> {
+    let mut bridges = Vec::new();
+    let mut grids = RepairGrids::new(board, rules, super::grid::FreezeOwner::OwnedTrackDrills);
+    for (net, seeds, reach) in requests {
+        let profile = rules.classes.as_ref().map(|_| rules.net_profile(net));
+        let Some(grid) = grids.for_profile(profile, &bridges) else {
+            continue;
+        };
+        let copper = Copper::new(grid, board, net, fills);
+        let fronts = match seeds {
+            BridgeSeeds::ContactsOnly => copper.label(grid, net),
+            BridgeSeeds::AllCopper => copper.label_all(grid, net),
+        };
+        bridges.extend(fronts.connect(grid, &copper, net, reach));
+    }
+    bridges
+}
+
 pub(in crate::ocean) fn stitch(
     board: &Board,
     rules: &Rules,
     fills: &[(String, Pour)],
     opens: &BTreeMap<String, Vec<[Endpoint; 2]>>,
 ) -> Vec<Bridge> {
-    let nets: Vec<_> = opens
-        .keys()
-        .filter_map(|name| {
-            board
-                .pours
-                .keys()
-                .copied()
-                .find(|n| board.net_name_by_id.get(n) == Some(name))
-        })
-        .collect();
-    if nets.is_empty() {
-        return vec![];
-    }
-    let mut bridges = Vec::new();
-    let mut grids = RepairGrids::new(board, rules, super::grid::FreezeOwner::OwnedTrackDrills);
-    for net in nets {
-        let profile = rules.classes.as_ref().map(|_| rules.net_profile(net));
-        let Some(grid) = grids.for_profile(profile, &bridges) else {
-            continue;
-        };
-        let copper = Copper::new(grid, board, net, fills);
-        let split_pour = opens[&board.net_name_by_id[&net]]
+    let requests = opens.keys().filter_map(|name| {
+        let net = board
+            .pours
+            .keys()
+            .copied()
+            .find(|n| board.net_name_by_id.get(n) == Some(name))?;
+        let split_pour = opens[name]
             .iter()
             .any(|pair| matches!(pair, [Endpoint::Zone, Endpoint::Zone]));
         // Two separate pours can be farther apart than local fanouts.
         // Both fronts pay for detours and layer changes before they meet.
-        bridges.extend(copper.label(grid, net).connect(
-            grid,
-            &copper,
-            net,
-            if split_pour { 80. } else { 30. },
-        ));
-    }
-    bridges
+        Some((net, BridgeSeeds::ContactsOnly, if split_pour { 80. } else { 30. }))
+    });
+    connect_bridges(board, rules, fills, requests)
+}
+
+/// Propose routed track/via bridges joining disconnected copper regions
+/// (including contact-free floating fills) on `nets`. Callers must verify
+/// every accepted edit through KiCad refill and DRC.
+pub(in crate::ocean) fn bridge_floating_fills(
+    board: &Board,
+    rules: &Rules,
+    fills: &[(String, Pour)],
+    nets: &[String],
+) -> Vec<Bridge> {
+    let requests = nets.iter().filter_map(|name| {
+        let net = board.nets.iter().find(|n| n.id != 0 && n.name == *name)?;
+        Some((net.id, BridgeSeeds::AllCopper, 30.))
+    });
+    connect_bridges(board, rules, fills, requests)
 }
 
 fn outer_floating_islands(

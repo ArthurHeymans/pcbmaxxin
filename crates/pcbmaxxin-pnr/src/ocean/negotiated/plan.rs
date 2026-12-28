@@ -1,10 +1,20 @@
 //! Ordered, explicit routing contracts. Previously accepted groups become
 //! fixed copper. Nothing is published until the exported board passes KiCad.
 use super::{Board, Goal, Knobs, Net, PlaneFeedback, Rules, Solver, selected_requests};
-use pcbmaxxin_core::metrics::PairMetrics;
+use pcbmaxxin_core::{Via, metrics::PairMetrics};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{collections::HashSet, fs, path::Path, time::Instant};
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    path::Path,
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Instant,
+};
 
 mod couple;
 pub use couple::{Coupled, PairRoute, Resolved, couple, route_pairs};
@@ -1204,24 +1214,159 @@ fn local(
 /// One unverified routed board proposal before KiCad refill and judgement.
 struct Proposal {
     board: Board,
+    fingerprint: u64,
     seeded: usize,
     polished: bool,
     route_seconds: f64,
     necks: Vec<super::islands::Neck>,
 }
 
-/// One routed candidate with KiCad's view of exactly this board.
-struct Candidate {
+/// Verified board ready to publish.
+struct Accepted {
     board: Board,
     seeded: usize,
     route_seconds: f64,
     stitches: usize,
     checked: crate::drc::Checked,
-    judged: Result<Vec<Value>>,
-    /// Necks already active when producing this candidate (including pre-screen).
+    tasks: Vec<Value>,
+}
+
+/// Immutable KiCad verification evidence for a rejected pre-repair copper
+/// fingerprint within one placement. Never stores mutable retry queues.
+struct RejectedEvidence {
+    checked: crate::drc::Checked,
+    fills: Vec<(String, pcbmaxxin_core::board::Pour)>,
+    reason: String,
+    stitch_vias: Vec<Via>,
+}
+
+/// One rejected candidate paired with freshly computed neck requests for its
+/// active neck set.
+struct Rejected {
+    board: Board,
+    fingerprint: u64,
+    route_seconds: f64,
+    evidence: Rc<RejectedEvidence>,
     necks: Vec<super::islands::Neck>,
-    /// Room that its pours still need, if it was rejected.
     wanted: Vec<super::islands::Neck>,
+}
+
+enum Outcome {
+    Accepted(Box<Accepted>),
+    Rejected(Box<Rejected>),
+}
+
+enum StageResult {
+    Accepted(Box<Accepted>),
+    Rejected(Box<Rejected>),
+    Failed(f64),
+}
+
+/// Owned background baseline job. Dropping without joining cancels the child
+/// `kicad-cli` process and joins the thread so scratch files are always
+/// cleaned up on early exit.
+struct RunningBaseline {
+    cancel: Arc<AtomicBool>,
+    handle: Option<
+        std::thread::JoinHandle<std::result::Result<crate::drc::Checked, crate::PnrError>>,
+    >,
+}
+
+impl RunningBaseline {
+    fn spawn(input: &Path) -> Self {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&cancel);
+        let path = input.to_path_buf();
+        let handle = std::thread::spawn(move || {
+            crate::drc::isolated_check(&path, true, Some(&flag))
+        });
+        Self {
+            cancel,
+            handle: Some(handle),
+        }
+    }
+
+    fn join(mut self) -> std::result::Result<crate::drc::Checked, Option<crate::PnrError>> {
+        match self.handle.take().expect("joined once").join() {
+            Ok(Ok(checked)) => Ok(checked),
+            Ok(Err(err)) => Err(Some(err)),
+            Err(_) => Err(None),
+        }
+    }
+}
+
+impl Drop for RunningBaseline {
+    fn drop(&mut self) {
+        if let Some(h) = self.handle.take() {
+            self.cancel.store(true, Ordering::Relaxed);
+            let _ = h.join();
+        }
+    }
+}
+
+/// Lifecycle of the input-board baseline KiCad check.
+enum Baseline {
+    Running(RunningBaseline),
+    Pending,
+    Ready(Rc<crate::drc::Checked>),
+}
+
+impl Baseline {
+    fn resolve(
+        &mut self,
+        input: &Path,
+        scratch: &Path,
+        board: &Board,
+    ) -> Result<Rc<crate::drc::Checked>> {
+        match std::mem::replace(self, Self::Pending) {
+            Self::Ready(checked) => {
+                *self = Self::Ready(Rc::clone(&checked));
+                Ok(checked)
+            }
+            Self::Running(job) => match job.join() {
+                Ok(raw) => {
+                    let checked = Rc::new(super::super::planes::canonical_layers(raw, board));
+                    *self = Self::Ready(Rc::clone(&checked));
+                    Ok(checked)
+                }
+                Err(err) => {
+                    // The background baseline competed with routing for CPU;
+                    // retry once synchronously before failing the plan.
+                    match err {
+                        Some(e) => eprintln!(
+                            "[plan] background baseline check failed ({e}); retrying synchronously"
+                        ),
+                        None => eprintln!(
+                            "[plan] background baseline check panicked; retrying synchronously"
+                        ),
+                    }
+                    self.resolve(input, scratch, board)
+                }
+            },
+            Self::Pending => {
+                fs::copy(input, scratch)?;
+                let raw = crate::drc::check(scratch)?;
+                let checked = Rc::new(super::super::planes::canonical_layers(raw, board));
+                *self = Self::Ready(Rc::clone(&checked));
+                Ok(checked)
+            }
+        }
+    }
+}
+
+/// Shared KiCad retry budget and verified rejection evidence for one placement.
+struct PlacementState {
+    retries_left: usize,
+    rejected: HashMap<u64, Rc<RejectedEvidence>>,
+}
+
+impl PlacementState {
+    fn new() -> Self {
+        Self {
+            retries_left: POUR_RETRIES,
+            rejected: HashMap::new(),
+        }
+    }
 }
 
 struct Runner<'a> {
@@ -1229,14 +1374,15 @@ struct Runner<'a> {
     scratch: &'a Path,
     rounds: usize,
     plan: &'a Plan,
-    baseline: crate::drc::PlanInput,
+    baseline_kind: crate::drc::PlanInput,
     input_fills: super::islands::InputFills<'a>,
-    before: Option<crate::drc::Checked>,
+    baseline: Baseline,
     stages: Stages,
 }
 
 impl<'a> Runner<'a> {
     const PRESCREEN_RETRIES: usize = 3;
+    const POLISHED_RETRIES: usize = 2;
 
     /// Route without modifying `prepared.board`, whether or not a route is found.
     fn route_only(
@@ -1247,6 +1393,8 @@ impl<'a> Runner<'a> {
         polish: bool,
         necks: &[super::islands::Neck],
     ) -> Result<Proposal> {
+        let base_segs = prepared.board.segments.len();
+        let base_vias = prepared.board.vias.len();
         let fixed = prepared.board.clone();
         let routing = Instant::now();
         let routed = prepared.route(
@@ -1263,8 +1411,10 @@ impl<'a> Runner<'a> {
         );
         let board = std::mem::replace(&mut prepared.board, fixed);
         let (seeded, polished) = routed?;
+        let fingerprint = score::copper_fingerprint(&board, base_segs, base_vias);
         Ok(Proposal {
             board,
+            fingerprint,
             seeded,
             polished,
             route_seconds: routing.elapsed().as_secs_f64(),
@@ -1331,35 +1481,111 @@ impl<'a> Runner<'a> {
         (current, unscreened)
     }
 
-    fn verify(&mut self, prepared: &Prepared<'_>, proposal: Proposal) -> Result<Candidate> {
+    fn resolve_baseline(&mut self, board: &Board) -> Result<Rc<crate::drc::Checked>> {
+        let was_ready = matches!(self.baseline, Baseline::Ready(_));
+        let t0 = Instant::now();
+        let reference = self.baseline.resolve(self.input, self.scratch, board)?;
+        if !was_ready {
+            self.stages.kicad += t0.elapsed().as_secs_f64();
+        }
+        Ok(reference)
+    }
+
+    fn rejected_from_evidence(
+        &self,
+        mut proposal: Proposal,
+        evidence: Rc<RejectedEvidence>,
+        reference: &crate::drc::Checked,
+        prepared: &Prepared<'_>,
+    ) -> Rejected {
+        if !evidence.stitch_vias.is_empty() {
+            proposal
+                .board
+                .append_routes(Vec::new(), evidence.stitch_vias.clone());
+        }
+        let wanted = if self.plan.remaining != Remaining::Route {
+            self.wanted_necks(
+                &proposal.board,
+                &evidence.checked,
+                &evidence.fills,
+                reference,
+                prepared,
+                &proposal.necks,
+            )
+        } else {
+            Vec::new()
+        };
+        Rejected {
+            board: proposal.board,
+            fingerprint: proposal.fingerprint,
+            route_seconds: proposal.route_seconds,
+            evidence,
+            necks: proposal.necks,
+            wanted,
+        }
+    }
+
+    fn verify_proposal(
+        &mut self,
+        prepared: &Prepared<'_>,
+        state: &mut PlacementState,
+        proposal: Proposal,
+    ) -> Result<Outcome> {
+        let reference = self.resolve_baseline(&proposal.board)?;
+        if let Some(evidence) = state.rejected.get(&proposal.fingerprint).cloned() {
+            return Ok(Outcome::Rejected(Box::new(self.rejected_from_evidence(
+                proposal, evidence, &reference, prepared,
+            ))));
+        }
+        self.verify_fresh(prepared, state, &reference, proposal)
+    }
+
+    fn verify_fresh(
+        &mut self,
+        prepared: &Prepared<'_>,
+        state: &mut PlacementState,
+        reference: &crate::drc::Checked,
+        proposal: Proposal,
+    ) -> Result<Outcome> {
+        let outcome = self.verify_uncached(prepared, reference, proposal)?;
+        if let Outcome::Rejected(ref rej) = outcome {
+            state
+                .rejected
+                .insert(rej.fingerprint, Rc::clone(&rej.evidence));
+        }
+        Ok(outcome)
+    }
+
+    fn verify_uncached(
+        &mut self,
+        prepared: &Prepared<'_>,
+        reference: &crate::drc::Checked,
+        proposal: Proposal,
+    ) -> Result<Outcome> {
         let Proposal {
             mut board,
+            fingerprint,
             seeded,
             polished: _,
             route_seconds,
             necks: active_necks,
         } = proposal;
         let mut stitches = 0;
+        let mut stitch_vias = Vec::new();
         let check = Instant::now();
-        if self.before.is_none() {
-            fs::copy(self.input, self.scratch)?;
-            self.before = Some(super::super::planes::canonical_layers(
-                crate::drc::check(self.scratch)?,
-                &board,
-            ));
-        }
-        board.save(self.scratch)?;
-        let mut checked = super::super::planes::refill_copy(self.scratch, &board)?;
+        let mut checked = super::super::planes::save_and_refill(self.scratch, &board)?;
         self.stages.kicad += check.elapsed().as_secs_f64();
+        let mut repaired_fills = None;
         // Never allow plane repair to touch preserved copper or a named net.
         if self.plan.remaining == Remaining::Route
             && prepared.groups.is_empty()
             && (checked.report.unconnected_count != 0 || !checked.thermals.is_empty())
         {
             let repair = Instant::now();
-            super::super::planes::repair_checked(&mut board, self.input, &prepared.knobs)?;
-            board.save(self.scratch)?;
-            checked = super::super::planes::refill_copy(self.scratch, &board)?;
+            let state =
+                super::super::planes::repair_checked(&mut board, self.input, &prepared.knobs)?;
+            checked = state.checked;
+            repaired_fills = Some(state.fills);
             self.stages.repair += repair.elapsed().as_secs_f64();
         }
         let mut stitched = None;
@@ -1369,24 +1595,33 @@ impl<'a> Runner<'a> {
             && checked.report.by_type.contains_key("isolated_copper")
         {
             let repair = Instant::now();
-            let mut state = super::super::planes::CheckedPlanes {
-                checked,
-                fills: Board::load(self.scratch)?.saved_fills(),
+            let fills = match repaired_fills.take() {
+                Some(fills) => fills,
+                None => Board::load(self.scratch)?.saved_fills(),
             };
-            let island_baseline = (!matches!(self.baseline, crate::drc::PlanInput::Bare))
-                .then_some(self.before.as_ref())
-                .flatten();
-            let cleanup = state.clean_floating_islands(
+            let mut state = super::super::planes::CheckedPlanes { checked, fills };
+            let island_baseline =
+                (!matches!(self.baseline_kind, crate::drc::PlanInput::Bare)).then_some(reference);
+            let mut cleanup = super::super::planes::CleanupSummary::default();
+            if let Err(error) = state.clean_floating_islands(
                 &mut board,
                 &prepared.base,
                 self.input,
                 &prepared.knobs,
                 island_baseline,
-            );
+                &mut cleanup,
+            ) {
+                self.stages.repair += repair.elapsed().as_secs_f64();
+                if crate::drc::is_timeout_error(error.as_ref()) {
+                    return Err(error);
+                }
+                eprintln!("[repair] floating-fill cleanup stopped early: {error}");
+            } else {
+                self.stages.repair += repair.elapsed().as_secs_f64();
+            }
             stitches = cleanup.stitches;
             checked = state.checked;
             stitched = Some(state.fills);
-            self.stages.repair += repair.elapsed().as_secs_f64();
         } else if !self.plan.stitch_nets.is_empty()
             && checked.report.unconnected_count == 0
             && checked.report.by_type.contains_key("isolated_copper")
@@ -1401,20 +1636,19 @@ impl<'a> Runner<'a> {
             let initial = board.vias.len();
             state.stitch_selected(&mut board, self.input, &prepared.knobs, &self.plan.stitch_nets)?;
             stitches = board.vias.len() - initial;
+            stitch_vias = board.vias[initial..].to_vec();
             checked = state.checked;
             stitched = Some(state.fills);
             // Stitch trials already verified the exact export. Only named
             // tasks need another saved snapshot for post-stitch measurements.
             if stitches != 0 && !prepared.groups.is_empty() {
-                board.save(self.scratch)?;
-                checked = super::super::planes::refill_copy(self.scratch, &board)?;
+                checked = super::super::planes::save_and_refill(self.scratch, &board)?;
                 stitched = None;
             }
             self.stages.repair += repair.elapsed().as_secs_f64();
         }
-        let reference = self.before.as_ref().unwrap();
         let judged = (|| -> Result<Vec<_>> {
-            checked.validate_plan(reference, self.baseline)?;
+            checked.validate_plan(reference, self.baseline_kind)?;
             if matches!(self.plan.remaining, Remaining::RouteExcept(_)) {
                 checked.reject_new_findings(reference)?;
             }
@@ -1425,77 +1659,198 @@ impl<'a> Runner<'a> {
             let refilled = Board::load(self.scratch)?;
             self.plan.tasks.iter().map(|t| t.measure(&refilled)).collect()
         })();
-        let mut wanted = Vec::new();
-        // On a whole board most pours are cut in many places, and rerouting
-        // everything for each refill has not closed them.
-        if judged.is_err() && self.plan.remaining != Remaining::Route {
-            wanted = super::islands::spoke_room(
-                &board,
-                checked.newly_starved(reference),
-                &active_necks,
-            );
-            let broken = checked.broken_pours(reference);
-            if !broken.is_empty() {
-                let fills = match stitched {
-                    Some(fills) => fills,
-                    None => Board::load(self.scratch)?.saved_fills(),
+        match judged {
+            Ok(tasks) => Ok(Outcome::Accepted(Box::new(Accepted {
+                board,
+                seeded,
+                route_seconds,
+                stitches,
+                checked,
+                tasks,
+            }))),
+            Err(reason) => {
+                let mut fills = Vec::new();
+                // On a whole board most pours are cut in many places, and rerouting
+                // everything for each refill has not closed them.
+                if self.plan.remaining != Remaining::Route
+                    && !checked.broken_pours(reference).is_empty()
+                {
+                    fills = match stitched {
+                        Some(fills) => fills,
+                        None => Board::load(self.scratch)?.saved_fills(),
+                    };
+                }
+                let wanted = if self.plan.remaining != Remaining::Route {
+                    self.wanted_necks(&board, &checked, &fills, reference, prepared, &active_necks)
+                } else {
+                    Vec::new()
                 };
-                wanted.extend(super::islands::necks(
-                    &board,
-                    &fills,
-                    self.input_fills,
-                    &prepared.board,
-                    &prepared.base,
-                    broken.into_iter(),
-                    &active_necks,
-                ));
+                let evidence = Rc::new(RejectedEvidence {
+                    checked,
+                    fills,
+                    reason: reason.to_string(),
+                    stitch_vias,
+                });
+                Ok(Outcome::Rejected(Box::new(Rejected {
+                    board,
+                    fingerprint,
+                    route_seconds,
+                    evidence,
+                    necks: active_necks,
+                    wanted,
+                })))
             }
         }
-        Ok(Candidate {
-            board,
-            seeded,
-            route_seconds,
-            stitches,
-            checked,
-            judged,
-            necks: active_necks,
-            wanted,
-        })
+    }
+
+    fn wanted_necks(
+        &self,
+        board: &Board,
+        checked: &crate::drc::Checked,
+        fills: &[(String, pcbmaxxin_core::board::Pour)],
+        reference: &crate::drc::Checked,
+        prepared: &Prepared<'_>,
+        taken: &[super::islands::Neck],
+    ) -> Vec<super::islands::Neck> {
+        let mut wanted =
+            super::islands::spoke_room(board, checked.newly_starved(reference), taken);
+        let broken = checked.broken_pours(reference);
+        if !broken.is_empty() && !fills.is_empty() {
+            wanted.extend(super::islands::necks(
+                board,
+                fills,
+                self.input_fills,
+                &prepared.board,
+                &prepared.base,
+                broken.into_iter(),
+                taken,
+            ));
+        }
+        wanted
     }
 
     fn retry_pours(
         &mut self,
         prepared: &mut Prepared<'_>,
-        best: &mut Candidate,
+        state: &mut PlacementState,
+        best: &mut Rejected,
         limit: usize,
         polish: bool,
-    ) {
+    ) -> Result<Option<Box<Accepted>>> {
+        let reference = self.resolve_baseline(&best.board)?;
         let mut necks: Vec<super::islands::Neck> = std::mem::take(&mut best.necks);
-        for _ in 0..limit {
-            let (Err(reason), false) = (&best.judged, best.wanted.is_empty()) else {
-                break;
-            };
-            eprintln!("[plan] {reason}, reserving {} necks", best.wanted.len());
-            let tracks = &best.board.segments[prepared.board.segments.len()..];
-            let vias = &best.board.vias[prepared.board.vias.len()..];
+        let base_segs = prepared.board.segments.len();
+        let base_vias = prepared.board.vias.len();
+        let mut verified_retries = 0usize;
+        let mut same_streak = 0usize;
+        let mut cycle_hits = 0usize;
+        while verified_retries < limit && state.retries_left > 0 && !best.wanted.is_empty() {
+            eprintln!(
+                "[plan] {}, reserving {} necks",
+                best.evidence.reason,
+                best.wanted.len()
+            );
+            let tracks = &best.board.segments[base_segs..];
+            let vias = &best.board.vias[base_vias..];
             for neck in &mut necks {
                 neck.held &= !neck.crossed(tracks, vias, &prepared.base);
             }
             necks.append(&mut best.wanted);
-            let next = self
-                .route_only(prepared, Attempt::First, Mode::Complete, polish, &necks)
-                .and_then(|routed| self.verify(prepared, routed));
-            match next {
-                Ok(cand) => {
-                    *best = Candidate {
-                        route_seconds: best.route_seconds + cand.route_seconds,
-                        ..cand
-                    };
-                }
+            let trial = match self.route_only(
+                prepared,
+                Attempt::First,
+                Mode::Complete,
+                polish,
+                &necks,
+            ) {
+                Ok(trial) => trial,
                 Err(error) => {
                     eprintln!("[plan] {error}");
                     break;
                 }
+            };
+            if trial.fingerprint == best.fingerprint {
+                // Copper did not move (e.g. a neck landed on an unroutable layer
+                // or was not wide enough). Re-query `wanted_necks` with the new
+                // neck in `taken` without burning a duplicate KiCad refill.
+                best.route_seconds += trial.route_seconds;
+                same_streak += 1;
+                if same_streak >= 3 {
+                    eprintln!("[plan] repeated copper after neck reservation; stopping retries");
+                    break;
+                }
+                best.wanted = self.wanted_necks(
+                    &best.board,
+                    &best.evidence.checked,
+                    &best.evidence.fills,
+                    &reference,
+                    prepared,
+                    &necks,
+                );
+                continue;
+            }
+            same_streak = 0;
+            if let Some(evidence) = state.rejected.get(&trial.fingerprint).cloned() {
+                // Already verified and rejected earlier in this placement:
+                // never spend another KiCad refill on a known cycle.
+                let mut trial = trial;
+                trial.route_seconds += best.route_seconds;
+                cycle_hits += 1;
+                if cycle_hits >= 2 {
+                    best.route_seconds = trial.route_seconds;
+                    eprintln!("[plan] cycling across already-verified copper; stopping retries");
+                    break;
+                }
+                *best = self.rejected_from_evidence(trial, evidence, &reference, prepared);
+                continue;
+            }
+            verified_retries += 1;
+            state.retries_left -= 1;
+            let prior_seconds = best.route_seconds;
+            match self.verify_fresh(prepared, state, &reference, trial) {
+                Ok(Outcome::Accepted(mut acc)) => {
+                    acc.route_seconds += prior_seconds;
+                    return Ok(Some(acc));
+                }
+                Ok(Outcome::Rejected(mut rej)) => {
+                    rej.route_seconds += prior_seconds;
+                    *best = *rej;
+                }
+                Err(error) if crate::drc::is_timeout_error(error.as_ref()) => return Err(error),
+                Err(error) => {
+                    eprintln!("[plan] {error}");
+                    break;
+                }
+            }
+        }
+        best.necks = necks;
+        Ok(None)
+    }
+
+    fn verify_and_retry(
+        &mut self,
+        prepared: &mut Prepared<'_>,
+        state: &mut PlacementState,
+        proposal: Proposal,
+        retry_limit: usize,
+        polish: bool,
+    ) -> Result<StageResult> {
+        let proposal_seconds = proposal.route_seconds;
+        match self.verify_proposal(prepared, state, proposal) {
+            Ok(Outcome::Accepted(acc)) => Ok(StageResult::Accepted(acc)),
+            Ok(Outcome::Rejected(mut rej)) => {
+                if retry_limit > 0
+                    && let Some(acc) =
+                        self.retry_pours(prepared, state, &mut rej, retry_limit, polish)?
+                {
+                    return Ok(StageResult::Accepted(acc));
+                }
+                Ok(StageResult::Rejected(rej))
+            }
+            Err(error) if crate::drc::is_timeout_error(error.as_ref()) => Err(error),
+            Err(error) => {
+                eprintln!("[plan] {error}");
+                Ok(StageResult::Failed(proposal_seconds))
             }
         }
     }
@@ -1503,35 +1858,41 @@ impl<'a> Runner<'a> {
     fn finish_unpolished(
         &mut self,
         prepared: &mut Prepared<'_>,
-        mut best: Candidate,
-    ) -> Result<Candidate> {
+        state: &mut PlacementState,
+        mut best: Rejected,
+    ) -> Result<Accepted> {
         let tuned = |t: &Task| matches!(t.route, Route::Pair { .. } | Route::Bus { .. });
         // Tuning elsewhere only helps against opens; capture before pour retries, matching main.
         let fallback = if self.plan.remaining != Remaining::Keep {
             Some(Attempt::ReverseRemainder)
         } else {
-            (best.checked.report.unconnected_count > 0 && self.plan.tasks.iter().any(tuned))
-                .then_some(Attempt::Retune)
+            (best.evidence.checked.report.unconnected_count > 0
+                && self.plan.tasks.iter().any(tuned))
+            .then_some(Attempt::Retune)
         };
-        self.retry_pours(prepared, &mut best, POUR_RETRIES, false);
-        if let (Err(reason), Some(next)) = (&best.judged, fallback) {
+        let limit = state.retries_left;
+        if let Some(acc) = self.retry_pours(prepared, state, &mut best, limit, false)? {
+            return Ok(*acc);
+        }
+        if let Some(next) = fallback {
             let how = match next {
                 Attempt::Retune => "alternate tuning locations",
                 _ => "the unlisted nets in reverse order",
             };
-            eprintln!("[plan] {reason}, trying {how}");
+            eprintln!("[plan] {}, trying {how}", best.evidence.reason);
             // Last-resort attempt never runs pre-screen or depends on prior necks.
-            let routed = self.route_only(prepared, next, Mode::Complete, false, &[])?;
-            let other = self.verify(prepared, routed)?;
-            best = Candidate {
-                route_seconds: best.route_seconds + other.route_seconds,
-                ..other
+            let mut routed = self.route_only(prepared, next, Mode::Complete, false, &[])?;
+            routed.route_seconds += best.route_seconds;
+            return match self.verify_proposal(prepared, state, routed)? {
+                Outcome::Accepted(acc) => Ok(*acc),
+                Outcome::Rejected(rej) => Err(rej.evidence.reason.clone().into()),
             };
         }
-        Ok(best)
+        Err(best.evidence.reason.clone().into())
     }
 
-    fn attempt(&mut self, prepared: &mut Prepared<'_>) -> Result<Candidate> {
+    fn attempt(&mut self, prepared: &mut Prepared<'_>) -> Result<Accepted> {
+        let mut state = PlacementState::new();
         if self.plan.remaining == Remaining::Keep && prepared.has_strict_planes() {
             // Try strict inner-plane costs first so selective edits stay off
             // poured inner planes whenever outer/signal layers suffice.
@@ -1545,22 +1906,10 @@ impl<'a> Runner<'a> {
             ) {
                 Ok(initial) => {
                     let (proposal, _) = self.prescreen(prepared, initial);
-                    let proposal_seconds = proposal.route_seconds;
-                    match self.verify(prepared, proposal) {
-                        Ok(mut candidate) => {
-                            if candidate.judged.is_ok() {
-                                return Ok(candidate);
-                            }
-                            self.retry_pours(prepared, &mut candidate, 1, true);
-                            if candidate.judged.is_ok() {
-                                return Ok(candidate);
-                            }
-                            candidate.route_seconds
-                        }
-                        Err(error) => {
-                            eprintln!("[plan] {error}");
-                            proposal_seconds
-                        }
+                    match self.verify_and_retry(prepared, &mut state, proposal, 1, true)? {
+                        StageResult::Accepted(acc) => return Ok(*acc),
+                        StageResult::Rejected(rej) => rej.route_seconds,
+                        StageResult::Failed(secs) => secs,
                     }
                 }
                 Err(error) => {
@@ -1570,77 +1919,83 @@ impl<'a> Runner<'a> {
             };
             eprintln!("[plan] relaxing inner-plane cost after strict rejection");
             prepared.set_plane_policy(super::PlanePolicy::Relaxed);
-            let result = self.attempt_body(prepared).map(|mut cand| {
-                cand.route_seconds += strict_seconds;
-                cand
+            let result = self.attempt_body(prepared, &mut state).map(|mut acc| {
+                acc.route_seconds += strict_seconds;
+                acc
             });
             if result.is_err() {
                 prepared.set_plane_policy(super::PlanePolicy::Strict);
             }
             return result;
         }
-        self.attempt_body(prepared)
+        self.attempt_body(prepared, &mut state)
     }
 
-    fn attempt_body(&mut self, prepared: &mut Prepared<'_>) -> Result<Candidate> {
-        // Speculatively try via reduction and pour pre-screening. Every failure
-        // falls back cleanly through the unscreened initial route (preserving
-        // its polished retry path if polished) and then to plain unpolished
-        // routing, so neither heuristic can cost completion or disarm Retune.
+    fn attempt_body(
+        &mut self,
+        prepared: &mut Prepared<'_>,
+        state: &mut PlacementState,
+    ) -> Result<Accepted> {
+        // Speculatively try via reduction and pour pre-screening under one
+        // shared placement budget. Identical pre-repair copper fingerprints
+        // reuse immutable KiCad rejection evidence without another refill, and
+        // typed KiCad timeouts stop immediately instead of looping.
         enum PlainStart {
             Reroute(f64),
-            Verified(Box<Candidate>),
+            Verified(Box<Rejected>),
         }
 
         let start = match self.route_only(prepared, Attempt::First, Mode::Complete, true, &[]) {
             Ok(initial) => {
                 let (proposal, unscreened) = self.prescreen(prepared, initial);
-                let (unscreened_proposal, prior_seconds) = if let Some(orig) = unscreened {
-                    let screened_seconds = proposal.route_seconds;
-                    match self.verify(prepared, proposal) {
-                        Ok(mut candidate) => {
-                            if candidate.judged.is_ok() {
-                                return Ok(candidate);
-                            }
-                            self.retry_pours(prepared, &mut candidate, POUR_RETRIES / 2, true);
-                            if candidate.judged.is_ok() {
-                                return Ok(candidate);
-                            }
-                            eprintln!("[plan] pre-screened route failed; verifying unscreened route");
-                            (orig, candidate.route_seconds)
-                        }
-                        Err(error) => {
+                let orig = if let Some(mut orig) = unscreened {
+                    match self.verify_and_retry(
+                        prepared,
+                        state,
+                        proposal,
+                        POUR_RETRIES / 2,
+                        true,
+                    )? {
+                        StageResult::Accepted(acc) => return Ok(*acc),
+                        StageResult::Rejected(rej) => {
                             eprintln!(
-                                "[plan] {error}; verifying unscreened route"
+                                "[plan] pre-screened route failed; verifying unscreened route"
                             );
-                            (orig, screened_seconds)
+                            orig.route_seconds += rej.route_seconds;
+                            orig
+                        }
+                        StageResult::Failed(secs) => {
+                            eprintln!("[plan] verifying unscreened route");
+                            orig.route_seconds += secs;
+                            orig
                         }
                     }
                 } else {
-                    (proposal, 0.)
+                    proposal
                 };
-                let was_polished = unscreened_proposal.polished;
-                let proposal_seconds = prior_seconds + unscreened_proposal.route_seconds;
-                match self.verify(prepared, unscreened_proposal) {
-                    Ok(mut candidate) => {
-                        candidate.route_seconds += prior_seconds;
-                        if candidate.judged.is_ok() {
-                            return Ok(candidate);
-                        }
-                        if !was_polished {
-                            PlainStart::Verified(Box::new(candidate))
-                        } else {
-                            self.retry_pours(prepared, &mut candidate, POUR_RETRIES / 2, true);
-                            if candidate.judged.is_ok() {
-                                return Ok(candidate);
-                            }
-                            eprintln!("[plan] retrying without via reduction");
-                            PlainStart::Reroute(candidate.route_seconds)
-                        }
+                if !orig.polished {
+                    match self.verify_and_retry(prepared, state, orig, 0, false)? {
+                        StageResult::Accepted(acc) => return Ok(*acc),
+                        StageResult::Rejected(rej) => PlainStart::Verified(rej),
+                        StageResult::Failed(secs) => PlainStart::Reroute(secs),
                     }
-                    Err(error) => {
-                        eprintln!("[plan] {error}; retrying without via reduction");
-                        PlainStart::Reroute(proposal_seconds)
+                } else {
+                    match self.verify_and_retry(
+                        prepared,
+                        state,
+                        orig,
+                        Self::POLISHED_RETRIES,
+                        true,
+                    )? {
+                        StageResult::Accepted(acc) => return Ok(*acc),
+                        StageResult::Rejected(rej) => {
+                            eprintln!("[plan] retrying without via reduction");
+                            PlainStart::Reroute(rej.route_seconds)
+                        }
+                        StageResult::Failed(secs) => {
+                            eprintln!("[plan] retrying without via reduction");
+                            PlainStart::Reroute(secs)
+                        }
                     }
                 }
             }
@@ -1650,20 +2005,18 @@ impl<'a> Runner<'a> {
             }
         };
         let plain = match start {
-            PlainStart::Verified(candidate) => *candidate,
+            PlainStart::Verified(rej) => *rej,
             PlainStart::Reroute(prior_seconds) => {
-                let routed =
+                let mut routed =
                     self.route_only(prepared, Attempt::First, Mode::Complete, false, &[])?;
-                let mut candidate = self.verify(prepared, routed)?;
-                candidate.route_seconds += prior_seconds;
-                candidate
+                routed.route_seconds += prior_seconds;
+                match self.verify_proposal(prepared, state, routed)? {
+                    Outcome::Accepted(acc) => return Ok(*acc),
+                    Outcome::Rejected(rej) => *rej,
+                }
             }
         };
-        let best = self.finish_unpolished(prepared, plain)?;
-        match best.judged {
-            Ok(_) => Ok(best),
-            Err(reason) => Err(reason),
-        }
+        self.finish_unpolished(prepared, state, plain)
     }
 }
 
@@ -1672,7 +2025,7 @@ pub fn run(input: &Path, spec: &Path, scratch: &Path, rounds: usize) -> Result<(
     let start = Instant::now();
     let plan = Plan::parse(&fs::read(spec)?)?;
     let source = Board::load(input)?;
-    let baseline = crate::drc::PlanInput::from(&source);
+    let baseline_kind = crate::drc::PlanInput::from(&source);
     let input_fills = if plan.remaining != Remaining::Route {
         source.saved_fills()
     } else {
@@ -1691,16 +2044,17 @@ pub fn run(input: &Path, spec: &Path, scratch: &Path, rounds: usize) -> Result<(
         scratch,
         rounds,
         plan: &plan,
-        baseline,
+        baseline_kind,
         input_fills: fills_state,
-        before: None,
+        baseline: Baseline::Running(RunningBaseline::spawn(input)),
         stages: Stages::default(),
     };
     // Try fixed placement first. Never reuse old routes or search indices
     // after moving pads. An already verified solution needs no displacement.
     let retry = plan.shift_mm.map(|mm| (mm, prepared.board.clone()));
     let accepted = match runner.attempt(&mut prepared) {
-        Ok(candidate) => candidate,
+        Ok(accepted) => accepted,
+        Err(first) if crate::drc::is_timeout_error(first.as_ref()) => return Err(first),
         Err(first) => {
             let Some((mm, mut trial)) = retry else {
                 return Err(first);
@@ -1720,8 +2074,7 @@ pub fn run(input: &Path, spec: &Path, scratch: &Path, rounds: usize) -> Result<(
             runner.attempt(&mut prepared)?
         }
     };
-    let Candidate { board, seeded, route_seconds, stitches, checked, judged, .. } = accepted;
-    let tasks = judged?;
+    let Accepted { board, seeded, route_seconds, stitches, checked, tasks } = accepted;
     let moved: Vec<_> = board
         .footprints
         .iter()

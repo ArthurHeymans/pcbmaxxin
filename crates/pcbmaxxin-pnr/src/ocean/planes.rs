@@ -29,8 +29,19 @@ pub(super) fn canonical_layers(mut checked: Checked, board: &Board) -> Checked {
     checked
 }
 
-pub(super) fn refill_copy(copy: &Path, board: &Board) -> Result<Checked, crate::PnrError> {
-    Ok(canonical_layers(crate::drc::refill_copy(copy)?, board))
+/// Save `board` to its private scratch `copy` and run a KiCad refill check,
+/// retrying once on a transient KiCad timeout before propagating the error.
+pub(super) fn save_and_refill(copy: &Path, board: &Board) -> Result<Checked, crate::PnrError> {
+    board.save(copy)?;
+    match crate::drc::refill_copy(copy) {
+        Ok(checked) => Ok(canonical_layers(checked, board)),
+        Err(crate::PnrError::DrcTimeout(msg)) => {
+            eprintln!("[repair] refill timed out ({msg}); retrying once");
+            board.save(copy)?;
+            Ok(canonical_layers(crate::drc::refill_copy(copy)?, board))
+        }
+        Err(err) => Err(err),
+    }
 }
 
 fn clear_keepouts(board: &Board, s: &TrackSegment) -> bool {
@@ -284,27 +295,84 @@ impl CheckedPlanes {
         Ok(())
     }
 
-    /// Connect floating fill islands on poured nets of a whole-board route,
-    /// using one shared refill budget across stitching, planar bridges and
-    /// single-signal unblocking. Keeps the last accepted state on error.
-    pub(super) fn clean_floating_islands(
+    /// Try applying `bridges` as one combined batch, falling back to individual
+    /// bridges within `refills` if the batch is rejected. Returns true if at
+    /// least one bridge reduced `excess`.
+    fn apply_bridges(
         &mut self,
         board: &mut Board,
-        rules: &Rules,
-        rules_path: &Path,
-        knobs: &Knobs,
-        baseline: Option<&Checked>,
-    ) -> CleanupSummary {
-        let mut summary = CleanupSummary::default();
-        if let Err(error) =
-            self.clean_floating_islands_inner(board, rules, rules_path, knobs, baseline, &mut summary)
-        {
-            eprintln!("[repair] floating-fill cleanup stopped early: {error}");
+        refills: &mut Refills<'_>,
+        excess: impl Fn(&Checked) -> usize,
+        bridges: Vec<Bridge>,
+        label: &str,
+        stitches: &mut usize,
+    ) -> Result<bool, Box<dyn std::error::Error>> {
+        let bridges: Vec<Bridge> = bridges
+            .into_iter()
+            .filter(|b| !b.tracks.is_empty() || !b.vias.is_empty())
+            .collect();
+        if bridges.is_empty() {
+            return Ok(false);
         }
-        summary
+        let before = excess(&self.checked);
+        if before == 0 || refills.exhausted() {
+            return Ok(false);
+        }
+        let mut trial = board.clone();
+        let mut total_tracks = 0;
+        let mut total_vias = 0;
+        for bridge in &bridges {
+            total_tracks += bridge.tracks.len();
+            total_vias += bridge.vias.len();
+            trial.append_routes(bridge.tracks.clone(), bridge.vias.clone());
+        }
+        if let Some(after) = refills
+            .try_accept(self, &trial)?
+            .filter(|after| excess(&after.checked) < before)
+        {
+            let after_excess = excess(&after.checked);
+            eprintln!(
+                "[repair] {label}: {before} -> {after_excess} islands (+{total_tracks} tracks, +{total_vias} vias)"
+            );
+            *board = trial;
+            *self = after;
+            *stitches += total_vias;
+            return Ok(true);
+        }
+        let mut accepted = false;
+        if bridges.len() > 1 {
+            for bridge in bridges {
+                let cur = excess(&self.checked);
+                if cur == 0 || refills.exhausted() {
+                    break;
+                }
+                let added_tracks = bridge.tracks.len();
+                let added_vias = bridge.vias.len();
+                let mut single = board.clone();
+                single.append_routes(bridge.tracks, bridge.vias);
+                if let Some(after) = refills
+                    .try_accept(self, &single)?
+                    .filter(|after| excess(&after.checked) < cur)
+                {
+                    let after_excess = excess(&after.checked);
+                    eprintln!(
+                        "[repair] {label}: {cur} -> {after_excess} islands (+{added_tracks} tracks, +{added_vias} vias)"
+                    );
+                    *board = single;
+                    *self = after;
+                    *stitches += added_vias;
+                    accepted = true;
+                }
+            }
+        }
+        Ok(accepted)
     }
 
-    fn clean_floating_islands_inner(
+    /// Connect floating fill islands on poured nets of a whole-board route,
+    /// using one shared refill budget across stitching, planar bridges, routed
+    /// fill bridges and single-signal unblocking. Updates `summary` alongside
+    /// each accepted board so partial progress survives an early error.
+    pub(super) fn clean_floating_islands(
         &mut self,
         board: &mut Board,
         rules: &Rules,
@@ -353,56 +421,49 @@ impl CheckedPlanes {
                 .sum()
         };
         for _ in 0..3 {
-            let before_excess = excess(&self.checked);
-            if before_excess == 0 || refills.exhausted() {
+            if excess(&self.checked) == 0 || refills.exhausted() {
                 break;
             }
-            let tracks = reconnect_islands(board, self, baseline, rules.clearance, 8);
-            if tracks.is_empty() {
+            let bridges: Vec<Bridge> = reconnect_islands(board, self, baseline, rules.clearance, 8)
+                .into_iter()
+                .map(|track| Bridge {
+                    tracks: vec![track],
+                    vias: vec![],
+                })
+                .collect();
+            if !self.apply_bridges(
+                board,
+                &mut refills,
+                excess,
+                bridges,
+                "planar island bridge",
+                &mut summary.stitches,
+            )? {
                 break;
             }
-            let mut trial = board.clone();
-            trial.append_routes(tracks.clone(), vec![]);
-            if let Some(after) = refills
-                .try_accept(self, &trial)?
-                .filter(|after| excess(&after.checked) < before_excess)
-            {
-                let after_excess = excess(&after.checked);
-                eprintln!(
-                    "[repair] planar island bridges: {before_excess} -> {after_excess} islands with {} tracks",
-                    tracks.len()
-                );
-                *board = trial;
-                *self = after;
-                continue;
-            }
-            // If a combined batch fails, try individual bridges within the budget.
-            let mut accepted_single = false;
-            if tracks.len() > 1 {
-                for track in tracks {
-                    let cur = excess(&self.checked);
-                    if cur == 0 || refills.exhausted() {
-                        break;
-                    }
-                    let mut single = board.clone();
-                    single.append_routes(vec![track], vec![]);
-                    if let Some(after) = refills
-                        .try_accept(self, &single)?
-                        .filter(|after| excess(&after.checked) < cur)
-                    {
-                        let after_excess = excess(&after.checked);
-                        eprintln!(
-                            "[repair] planar island bridge: {cur} -> {after_excess} islands"
-                        );
-                        *board = single;
-                        *self = after;
-                        accepted_single = true;
-                    }
-                }
-            }
-            if !accepted_single {
-                break;
-            }
+        }
+        // Any remaining floating supply fill (e.g. a corner pour separated by
+        // tracks where neither a single via nor a straight chord fits) can be
+        // tied back in with a routed track/via bridge verified through KiCad.
+        if excess(&self.checked) > 0
+            && !refills.exhausted()
+            && through_vias(board)
+            && board.doc.ast().arcs.is_empty()
+        {
+            let bridges = super::negotiated::islands::bridge_floating_fills(
+                board,
+                rules,
+                &self.fills,
+                &nets,
+            );
+            self.apply_bridges(
+                board,
+                &mut refills,
+                excess,
+                bridges,
+                "routed fill bridge",
+                &mut summary.stitches,
+            )?;
         }
         // Any remaining outer-layer island too narrow for a via may be trapped
         // between two routed signals. Try rerouting a single bordering signal.
@@ -488,10 +549,7 @@ pub(super) fn split_or_lost(
     })
 }
 
-fn staged(
-    board: &Board,
-    rules_path: &Path,
-) -> Result<(Scratch, PathBuf), Box<dyn std::error::Error>> {
+fn staged(rules_path: &Path) -> Result<(Scratch, PathBuf), Box<dyn std::error::Error>> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let path = std::env::temp_dir().join(format!(
@@ -508,14 +566,14 @@ fn staged(
             std::fs::copy(source, copy.with_extension(ext))?;
         }
     }
-    board.save(&copy)?;
     Ok((scratch, copy))
 }
 
 /// Reopen an export, so that every track has an original record to remove.
 /// Net IDs must survive, because routing rules refer to them.
 pub(super) fn reload(board: &Board, rules_path: &Path) -> Result<Board, Box<dyn std::error::Error>> {
-    let (_scratch, copy) = staged(board, rules_path)?;
+    let (_scratch, copy) = staged(rules_path)?;
+    board.save(&copy)?;
     let fresh = Board::load(&copy)?;
     if fresh.net_name_by_id != board.net_name_by_id {
         return Err("net numbering changed on export; save the board in KiCad first".into());
@@ -528,8 +586,8 @@ pub(super) fn verify_local(
     board: &Board,
     rules_path: &Path,
 ) -> Result<CheckedPlanes, Box<dyn std::error::Error>> {
-    let (_scratch, copy) = staged(board, rules_path)?;
-    let checked = refill_copy(&copy, board)?;
+    let (_scratch, copy) = staged(rules_path)?;
+    let checked = save_and_refill(&copy, board)?;
     Ok(CheckedPlanes {
         checked,
         fills: Board::load(&copy)?.saved_fills(),
@@ -665,8 +723,8 @@ pub(super) fn repair_checked(
     rules_path: &Path,
     knobs: &Knobs,
 ) -> Result<CheckedPlanes, Box<dyn std::error::Error>> {
-    let (_scratch, copy) = staged(board, rules_path)?;
-    let mut before = refill_copy(&copy, board)?;
+    let (_scratch, copy) = staged(rules_path)?;
+    let mut before = save_and_refill(&copy, board)?;
     // Keep reports and filled polygons from the same accepted candidate.
     // A rejected trial may have overwritten the on-disk scratch document.
     let mut fills = Board::load(&copy)?.saved_fills();
@@ -705,8 +763,7 @@ pub(super) fn repair_checked(
             for bridge in batch {
                 candidate.append_routes(bridge.tracks.clone(), bridge.vias.clone());
             }
-            candidate.save(&copy)?;
-            let after = refill_copy(&copy, &candidate)?;
+            let after = save_and_refill(&copy, &candidate)?;
             if after.improves(&before)
                 && after.report.unconnected_count < before.report.unconnected_count
             {
@@ -833,8 +890,7 @@ fn stitch_isolated_thermal(
                 }
                 let mut trial = board.clone();
                 trial.append_routes(vec![track], vec![via]);
-                trial.save(copy)?;
-                let checked = refill_copy(copy, board)?;
+                let checked = save_and_refill(copy, &trial)?;
                 if checked.improves(&state.checked)
                     && !checked
                         .thermals
@@ -1077,8 +1133,7 @@ fn restore_spokes(
             }
             let mut trial = board.clone();
             trial.append_routes(batch.clone(), vec![]);
-            trial.save(copy)?;
-            let after = refill_copy(copy, &trial)?;
+            let after = save_and_refill(copy, &trial)?;
             // Remove ineffective arms even when the batch as a whole was
             // rejected. Recheck the smaller batch before publishing it.
             let attempted = batch.len();

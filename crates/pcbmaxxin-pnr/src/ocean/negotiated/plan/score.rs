@@ -14,6 +14,10 @@ fn nm(v: f64) -> i64 {
     (v * 1e6).round() as i64
 }
 
+fn ordered_endpoints(a: Point, b: Point) -> (Point, Point) {
+    (a.min(b), a.max(b))
+}
+
 #[derive(Ord, PartialOrd, Eq, PartialEq, Serialize)]
 enum Record {
     Track(String, Point, Point, i64),
@@ -21,7 +25,31 @@ enum Record {
 }
 
 fn canonical_track(layer: String, a: Point, b: Point, width: i64) -> Record {
-    Record::Track(layer, a.min(b), a.max(b), width)
+    let (p0, p1) = ordered_endpoints(a, b);
+    Record::Track(layer, p0, p1, width)
+}
+
+/// Order-independent fingerprint of newly added tracks and vias, reusing the
+/// nanometre quantization and direction-agnostic track endpoints of `score`.
+pub(super) fn copper_fingerprint(board: &Board, base_segs: usize, base_vias: usize) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut segs: Vec<_> = board.segments[base_segs..]
+        .iter()
+        .map(|s| {
+            let (p0, p1) = ordered_endpoints((nm(s.x0), nm(s.y0)), (nm(s.x1), nm(s.y1)));
+            (s.layer.as_str(), s.net_id, nm(s.width), p0, p1)
+        })
+        .collect();
+    segs.sort_unstable();
+    let mut vias: Vec<_> = board.vias[base_vias..]
+        .iter()
+        .map(|v| (v.net_id, nm(v.x), nm(v.y), nm(v.size), nm(v.drill)))
+        .collect();
+    vias.sort_unstable();
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    segs.hash(&mut h);
+    vias.hash(&mut h);
+    h.finish()
 }
 
 #[derive(Default, Serialize)]

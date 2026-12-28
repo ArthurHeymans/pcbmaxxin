@@ -110,7 +110,7 @@ impl State {
                 Policy::WholeBoard { .. } => {
                     e.cost.vias == 0 && (pass != 0 || e.net.tasks.len() == 1)
                 }
-                Policy::PerVia { .. } => e.cost.vias == 0,
+                Policy::PerVia { .. } => e.cost.vias <= e.min_vias,
             }
     }
 
@@ -236,9 +236,30 @@ fn candidate(
     Some((cost, solver.stamp_paths(n.id, paths)))
 }
 
+/// True when every terminal of `net` is confined to a single copper layer,
+/// terminals span at least two distinct layers, and no fixed via can be reused.
+/// Such a net needs at least one new via under every legal routing.
+fn unavoidable_via(net: &Net, has_reuse: bool) -> bool {
+    if has_reuse || net.tasks.is_empty() {
+        return false;
+    }
+    let mut layers = 0u32;
+    for job in &net.tasks {
+        let Goal::Pin(other) = job.goal else {
+            return false;
+        };
+        if job.start.mask.count_ones() != 1 || other.mask.count_ones() != 1 {
+            return false;
+        }
+        layers |= job.start.mask | other.mask;
+    }
+    layers.count_ones() > 1
+}
+
 struct Entry<'a> {
     net: &'a mut Net,
     cost: Cost,
+    min_vias: usize,
     movable: bool,
 }
 
@@ -370,7 +391,7 @@ fn run_passes(solver: &mut Solver, rules: &Rules, entries: &mut [Entry], state: 
         if exhausted(solver) {
             return any_changed;
         }
-        if !entries[i].movable || entries[i].cost.vias == 0 {
+        if !entries[i].movable || entries[i].cost.vias <= entries[i].min_vias {
             continue;
         }
         let first = if state.allow_tree && entries[i].net.tasks.len() > 1 {
@@ -430,9 +451,11 @@ pub(in crate::ocean::negotiated) fn optimize(
                     }
                 }
             }
+            let min_vias = usize::from(unavoidable_via(n, solver.search.has_any_reuse(n.id)));
             Entry {
                 movable,
                 cost: Cost::of(&solver.grid, n.id, &n.route.paths),
+                min_vias,
                 net: n,
             }
         })

@@ -2,11 +2,26 @@ use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    mpsc,
+};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
 use crate::PnrError;
+
+pub(crate) fn is_timeout_error(err: &(dyn std::error::Error + 'static)) -> bool {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(e) = cur {
+        if let Some(pnr) = e.downcast_ref::<PnrError>() {
+            return matches!(pnr, PnrError::DrcTimeout(_));
+        }
+        cur = e.source();
+    }
+    false
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DrcReport {
@@ -333,7 +348,14 @@ impl Checked {
 
 // KiCad can create .kicad_prl next to the file it checks. Keep analysis
 // commands read-only and preserve the board stem for project resolution.
-fn isolated_check(path: &Path, all_tracks: bool) -> Result<Checked, PnrError> {
+pub(crate) fn isolated_check(
+    path: &Path,
+    all_tracks: bool,
+    cancel: Option<&AtomicBool>,
+) -> Result<Checked, PnrError> {
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err(PnrError::DrcCancelled);
+    }
     let io = |e: std::io::Error| PnrError::Drc(e.to_string());
     let dir = tempfile::tempdir().map_err(io)?;
     let copy = dir.path().join(path.file_name().ok_or_else(|| PnrError::Drc("missing board name".into()))?);
@@ -344,11 +366,17 @@ fn isolated_check(path: &Path, all_tracks: bool) -> Result<Checked, PnrError> {
             std::fs::copy(rules, copy.with_extension(ext)).map_err(io)?;
         }
     }
-    run_check_with_timeout(&copy, Refill::ReportOnly, all_tracks, default_timeout(&copy))
+    run_check_with_timeout(
+        &copy,
+        Refill::ReportOnly,
+        all_tracks,
+        default_timeout(&copy),
+        cancel,
+    )
 }
 
 pub fn score_report(board: &Path) -> Result<serde_json::Value, PnrError> {
-    let checked = isolated_check(board, false)?;
+    let checked = isolated_check(board, false, None)?;
     let mut report = serde_json::to_value(&checked.report).map_err(|e| PnrError::Drc(e.to_string()))?;
     report["opens_by_net"] = serde_json::json!(checked.open_items.iter()
         .map(|(name, pairs)| (name, pairs.len())).collect::<BTreeMap<_,_>>());
@@ -364,8 +392,8 @@ pub fn compare(before: &Path, after: &Path) -> Result<serde_json::Value, PnrErro
             (count > 0).then(|| json!({"kind":key.0,"items":key.1,"count":count}))
         }).collect()
     }
-    let a = isolated_check(before, true)?;
-    let b = isolated_check(after, true)?;
+    let a = isolated_check(before, true, None)?;
+    let b = isolated_check(after, true, None)?;
     let opens = |report: &Checked| report.open_items.iter()
         .map(|(name, pairs)| (name.clone(), pairs.len())).collect::<BTreeMap<_,_>>();
     Ok(json!({"before":a.report,"after":b.report,"opens_before":opens(&a),"opens_after":opens(&b),
@@ -390,6 +418,7 @@ pub fn run_kicad_drc(board_path: &Path) -> Result<DrcReport, PnrError> {
         Refill::ReportOnly,
         false,
         default_timeout(board_path),
+        None,
     )?
     .report)
 }
@@ -404,11 +433,17 @@ pub(crate) enum Refill {
 // By default KiCad names one error per track, and not always the same one.
 // Another error of a retained track would then look new, so compare them all.
 pub(crate) fn refill_copy(path: &Path) -> Result<Checked, PnrError> {
-    run_check_with_timeout(path, Refill::SaveBoard, true, default_timeout(path))
+    run_check_with_timeout(path, Refill::SaveBoard, true, default_timeout(path), None)
 }
 
 pub(crate) fn check(board_path: &Path) -> Result<Checked, PnrError> {
-    run_check_with_timeout(board_path, Refill::ReportOnly, true, default_timeout(board_path))
+    run_check_with_timeout(
+        board_path,
+        Refill::ReportOnly,
+        true,
+        default_timeout(board_path),
+        None,
+    )
 }
 
 pub(crate) fn check_routes_until(
@@ -416,10 +451,44 @@ pub(crate) fn check_routes_until(
     timeout: Duration,
     refill: Refill,
 ) -> Result<Checked, PnrError> {
-    run_check_with_timeout(board_path, refill, true, timeout)
+    run_check_with_timeout(board_path, refill, true, timeout, None)
 }
 
-fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<Output, PnrError> {
+fn drain_pipe(
+    rx: mpsc::Receiver<Vec<u8>>,
+    deadline: Instant,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<u8>, PnrError> {
+    loop {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(PnrError::DrcCancelled);
+        }
+        let step = deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(20));
+        match rx.recv_timeout(step) {
+            Ok(buf) => return Ok(buf),
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(Vec::new()),
+            Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() >= deadline => {
+                return Err(PnrError::DrcTimeout(format!(
+                    "kicad-cli timed out after {}s",
+                    timeout.as_secs()
+                )));
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    }
+}
+
+fn run_with_timeout(
+    cmd: &mut Command,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Result<Output, PnrError> {
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err(PnrError::DrcCancelled);
+    }
     let mut child = cmd
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -427,19 +496,21 @@ fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<Output, PnrE
         .map_err(|e| PnrError::Drc(format!("failed to invoke kicad-cli: {e}")))?;
     let mut stdout_pipe = child.stdout.take();
     let mut stderr_pipe = child.stderr.take();
-    let out_handle = std::thread::spawn(move || {
+    let (out_tx, out_rx) = mpsc::sync_channel(1);
+    let (err_tx, err_rx) = mpsc::sync_channel(1);
+    let _out_handle = std::thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(ref mut p) = stdout_pipe {
             let _ = p.read_to_end(&mut buf);
         }
-        buf
+        let _ = out_tx.send(buf);
     });
-    let err_handle = std::thread::spawn(move || {
+    let _err_handle = std::thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(ref mut p) = stderr_pipe {
             let _ = p.read_to_end(&mut buf);
         }
-        buf
+        let _ = err_tx.send(buf);
     });
     let deadline = Instant::now() + timeout;
     let status = loop {
@@ -448,14 +519,15 @@ fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<Output, PnrE
             .map_err(|e| PnrError::Drc(format!("failed waiting on kicad-cli: {e}")))?
         {
             Some(status) => break status,
+            None if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(PnrError::DrcCancelled);
+            }
             None if Instant::now() >= deadline => {
                 let _ = child.kill();
                 let _ = child.wait();
-                // Detach pipe reader threads on timeout so any grandchild still
-                // holding stdout/stderr FDs cannot wedge past the deadline.
-                drop(out_handle);
-                drop(err_handle);
-                return Err(PnrError::Drc(format!(
+                return Err(PnrError::DrcTimeout(format!(
                     "kicad-cli timed out after {}s",
                     timeout.as_secs()
                 )));
@@ -463,8 +535,10 @@ fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<Output, PnrE
             None => std::thread::sleep(Duration::from_millis(20)),
         }
     };
-    let stdout = out_handle.join().unwrap_or_default();
-    let stderr = err_handle.join().unwrap_or_default();
+    // Keep cancellation and the deadline active while draining pipes so a
+    // descendant holding stdout/stderr FDs cannot wedge past cancellation.
+    let stdout = drain_pipe(out_rx, deadline, timeout, cancel)?;
+    let stderr = drain_pipe(err_rx, deadline, timeout, cancel)?;
     Ok(Output {
         status,
         stdout,
@@ -472,21 +546,23 @@ fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<Output, PnrE
     })
 }
 
-fn drc_cli_flags() -> (bool, bool) {
+fn drc_cli_flags(cancel: Option<&AtomicBool>) -> Result<(bool, bool), PnrError> {
     use std::sync::Mutex;
     static FLAGS: Mutex<Option<(bool, bool)>> = Mutex::new(None);
     if let Ok(guard) = FLAGS.lock()
         && let Some(cached) = *guard
     {
-        return cached;
+        return Ok(cached);
     }
     let mut cmd = Command::new("kicad-cli");
     cmd.args(["pcb", "drc", "--help"]);
-    let Ok(out) = run_with_timeout(&mut cmd, Duration::from_secs(15)) else {
-        return (false, false);
-    };
+    let out = run_with_timeout(&mut cmd, Duration::from_secs(15), cancel)?;
     if !out.status.success() {
-        return (false, false);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(PnrError::Drc(format!(
+            "kicad-cli pcb drc --help failed ({}): {stderr}",
+            out.status
+        )));
     }
     let help = format!(
         "{}{}",
@@ -502,7 +578,7 @@ fn drc_cli_flags() -> (bool, bool) {
     if let Ok(mut guard) = FLAGS.lock() {
         *guard = Some(flags);
     }
-    flags
+    Ok(flags)
 }
 
 fn run_check_with_timeout(
@@ -510,8 +586,12 @@ fn run_check_with_timeout(
     refill: Refill,
     all_tracks: bool,
     timeout: Duration,
+    cancel: Option<&AtomicBool>,
 ) -> Result<Checked, PnrError> {
-    let (supports_refill, supports_save) = drc_cli_flags();
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err(PnrError::DrcCancelled);
+    }
+    let (supports_refill, supports_save) = drc_cli_flags(cancel)?;
     if refill == Refill::SaveBoard && (!supports_refill || !supports_save) {
         let board =
             pcbmaxxin_core::Board::load(board_path).map_err(|e| PnrError::Drc(e.to_string()))?;
@@ -531,7 +611,7 @@ fn run_check_with_timeout(
         .arg("-o")
         .arg(&tmp)
         .arg(board_path);
-    let output = run_with_timeout(&mut cmd, timeout)?;
+    let output = run_with_timeout(&mut cmd, timeout, cancel)?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(PnrError::Drc(format!(
@@ -674,7 +754,7 @@ fn bare_input_cannot_grandfather_isolated_copper() {
     let input = std::path::PathBuf::from(std::env::var_os("DEMOS").expect("DEMOS"))
         .join("cm5_minima/CM5_MINIMA_3.kicad_pcb");
     let board = Board::load(&input).unwrap();
-    let routed = isolated_check(&input, true).unwrap();
+    let routed = isolated_check(&input, true, None).unwrap();
     assert_eq!(routed.report.unconnected_count, 0);
     assert!(routed.islands.values().any(|island| island.net == "GND"));
     assert!(routed.validate_plan(&routed, PlanInput::from(&board)).is_ok());

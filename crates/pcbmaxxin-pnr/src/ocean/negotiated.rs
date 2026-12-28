@@ -4065,9 +4065,17 @@ pub fn route_automatic(
         (b, ms)
     };
     if best.state.checked.report.unconnected_count == 0 {
-        let cleanup = best
-            .state
-            .clean_floating_islands(&mut best.board, rules, project, knobs, None);
+        let mut cleanup = super::planes::CleanupSummary::default();
+        if let Err(error) = best.state.clean_floating_islands(
+            &mut best.board,
+            rules,
+            project,
+            knobs,
+            None,
+            &mut cleanup,
+        ) {
+            eprintln!("[repair] floating-fill cleanup stopped early: {error}");
+        }
         best.summary.signal_vias = best
             .summary
             .signal_vias
