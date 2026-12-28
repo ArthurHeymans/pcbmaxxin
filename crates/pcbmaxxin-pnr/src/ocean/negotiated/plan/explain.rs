@@ -39,6 +39,7 @@ pub(super) fn probe(input: &Path, mut board: Board, net: &str, layers: &[String]
         .ok_or("unsupported layer stack or grid too large")?;
     let mut solver = Solver::new_in(&board, &scope, None)
         .ok_or("unsupported layer stack or grid too large")?;
+    solver.grid.seal_forbidden();
     for layer in layers {
         if !solver.grid.layers.contains(layer) {
             return Err(format!("unavailable signal layer {layer}").into());
@@ -86,6 +87,7 @@ pub(super) fn failure(
     target: &super::Net,
 ) -> Option<Value> {
     let mut solver = Solver::new_in(board, scope, None)?;
+    solver.grid.seal_forbidden();
     let layers = task.map_or(&[][..], |t| &t.layers[..]);
     solver.grid.restrict_layers(layers);
     if let Some(t) = task {

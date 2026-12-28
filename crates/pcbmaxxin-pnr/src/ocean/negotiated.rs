@@ -1424,10 +1424,8 @@ impl Rules {
 
     pub(super) fn has_high_plane_cost(&self, board: &Board) -> bool {
         self.plane_policy == PlanePolicy::Strict
-            && board
-                .copper_layers
-                .iter()
-                .any(|l| self.layer_plane_cost(board, &l.name) > 9)
+            && Grid::routing_layers(board)
+                .any(|i| self.layer_plane_cost(board, &board.copper_layers[i].name) > 9)
     }
 
     pub(super) fn via_steps(&self) -> u32 {
@@ -2250,6 +2248,7 @@ struct Solver<'a> {
     board: &'a Board,
     rules: &'a Rules,
     scope: &'a RoutingScope,
+    stall_limit: Option<usize>,
 }
 
 /// Resolved grid region, pitch-adjusted rules, and active routed nets shared
@@ -2495,6 +2494,7 @@ impl<'a> Solver<'a> {
             board,
             rules: scope.rules(),
             scope,
+            stall_limit: None,
         }
     }
 
@@ -3125,6 +3125,8 @@ impl<'a> Solver<'a> {
         // budget. Keep history: it records bottlenecks even in rejected
         // rounds. Give the competing nets one cheaper pass to move before
         // ramping the price above the first phase's ceiling.
+        let mut prev_score = None;
+        let mut flat_rounds = 0usize;
         for round in first..rounds {
             if self.search.deadline.is_some_and(|end| Instant::now() >= end) { break; }
             if round == RESTART && matches!(phase, Phase::Initial | Phase::Quality) {
@@ -3176,6 +3178,15 @@ impl<'a> Solver<'a> {
             }
             if active == 0 {
                 break;
+            }
+            if prev_score == Some(score) {
+                flat_rounds += 1;
+                if self.stall_limit.is_some_and(|limit| flat_rounds >= limit) {
+                    break;
+                }
+            } else {
+                prev_score = Some(score);
+                flat_rounds = 0;
             }
             order.reverse();
             order.sort_by_key(|&i| std::cmp::Reverse(nets[i].contested));

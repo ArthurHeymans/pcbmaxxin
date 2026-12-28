@@ -1,7 +1,7 @@
 //! Connectivity of explicit copper. Plane connectivity is verified separately by
 //! KiCad after refill. Never use an intended zone outline as a conductive bridge.
 mod components;
-use components::Components;
+pub(super) use components::Components;
 
 use super::{Pin2Pin, seg_box_dist, seg_seg_dist};
 use pcbmaxxin_core::{Board, Side, TrackSegment, Via};

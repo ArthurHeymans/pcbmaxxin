@@ -34,7 +34,9 @@ fn samples(grid: &Grid, s: &TrackSegment) -> Vec<usize> {
     };
     let dx = s.x1 - s.x0;
     let dy = s.y1 - s.y0;
-    let steps = (dx.abs().max(dy.abs()) / grid.pitch).round().max(1.) as usize;
+    // Sample at half pitch (matching grid.rs) so diagonal tracks on half-cell
+    // boundaries never leave a 2-cell raster gap between consecutive samples.
+    let steps = (dx.abs().max(dy.abs()) / (grid.pitch * 0.5)).ceil().max(1.) as usize;
     (0..=steps)
         .map(|i| {
             let t = i as f64 / steps as f64;
@@ -500,31 +502,88 @@ impl super::PlaneFeedback {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
-pub(super) enum Need {
-    /// Rejoin a piece of a pour.
-    Pour,
-    /// Fit the thermal spokes of the pad at the only point.
-    Spokes,
+#[derive(Clone, Copy)]
+enum NeckRoom {
+    /// Rejoin a pour piece; clearances combine with each view's `Profile`.
+    Pour {
+        /// `(zone_clearance.max(pour_gap), zone.min_thickness * 0.5)` when a zone covers the neck.
+        zone: Option<(f64, f64)>,
+        hole_clearance: f64,
+        gap_edge: f64,
+        extra: f64,
+    },
+    /// Fit thermal spokes around a starved pad center.
+    Spokes { radius: f64 },
 }
 
 /// Room on one layer that the next attempt should leave to a pour.
 #[derive(Clone)]
 pub(super) struct Neck {
-    need: Need,
+    room: NeckRoom,
     pub layer: String,
     pub points: Vec<super::Point>,
-    pub radius: f64,
     /// Cleared once a route had to cross it. Another place must do then.
     pub held: bool,
 }
 
 impl Neck {
+    pub fn wire_radius(&self, profile: super::Profile) -> f64 {
+        match self.room {
+            NeckRoom::Pour {
+                zone,
+                gap_edge,
+                extra,
+                ..
+            } => {
+                let phys = zone.map_or(0., |(cl, ht)| cl.max(profile.gap) + ht);
+                gap_edge.max(phys) + extra + profile.width * 0.5
+            }
+            NeckRoom::Spokes { radius } => radius,
+        }
+    }
+
+    pub fn drill_radius(&self, profile: super::Profile) -> f64 {
+        match self.room {
+            NeckRoom::Pour {
+                zone,
+                hole_clearance,
+                gap_edge,
+                extra,
+            } => {
+                let (phys, hole) = match zone {
+                    Some((cl, ht)) => (
+                        cl.max(profile.gap) + ht,
+                        hole_clearance + ht + profile.drill * 0.5,
+                    ),
+                    None => (0., 0.),
+                };
+                let copper = gap_edge.max(phys) + profile.diameter * 0.5;
+                copper.max(hole) + extra
+            }
+            NeckRoom::Spokes { radius } => {
+                radius + (profile.diameter - profile.width).max(0.) * 0.5
+            }
+        }
+    }
+
     /// Whether a route runs or drills through the strip after all.
-    pub fn crossed(&self, tracks: &[TrackSegment], vias: &[Via]) -> bool {
-        let near = |a, b| self.points.iter().any(|&p| super::pt_seg_dist(p, a, b) < self.radius * 0.8);
-        tracks.iter().any(|s| s.layer == self.layer && near((s.x0, s.y0), (s.x1, s.y1)))
-            || vias.iter().any(|v| near((v.x, v.y), (v.x, v.y)))
+    pub fn crossed(&self, tracks: &[TrackSegment], vias: &[Via], rules: &Rules) -> bool {
+        let near = |a, b, r| {
+            self.points
+                .iter()
+                .any(|&p| super::pt_seg_dist(p, a, b) < r * 0.8)
+        };
+        tracks.iter().any(|s| {
+            let mut profile = rules.net_profile(s.net_id);
+            profile.width = s.width;
+            s.layer == self.layer
+                && near((s.x0, s.y0), (s.x1, s.y1), self.wire_radius(profile))
+        }) || vias.iter().any(|v| {
+            let mut profile = rules.net_profile(v.net_id);
+            profile.diameter = v.size;
+            profile.drill = v.drill;
+            near((v.x, v.y), (v.x, v.y), self.drill_radius(profile))
+        })
     }
 }
 
@@ -536,21 +595,33 @@ pub(super) fn spoke_room<'a>(
     taken: &[Neck],
 ) -> Vec<Neck> {
     const STEP_MM: f64 = 0.5;
-    starved.filter_map(|t| {
-        let near = |(x, y): super::Point| (x - t.center.0).hypot(y - t.center.1) < 0.001;
-        let (w, h) = board.footprints.iter()
-            .flat_map(|fp| fp.pads.iter().map(move |p| (fp.pad_world_pos(p), p)))
-            .find(|&(at, _)| near(at)).map(|(_, p)| p.world_size())?;
-        let tries = taken.iter()
-            .filter(|n| n.need == Need::Spokes && n.layer == t.layer && near(n.points[0])).count();
-        Some(Neck {
-            need: Need::Spokes,
-            layer: t.layer.clone(),
-            points: vec![t.center],
-            radius: w.max(h) / 2. + STEP_MM * (2 + tries) as f64,
-            held: true,
+    starved
+        .filter_map(|t| {
+            let near = |(x, y): super::Point| (x - t.center.0).hypot(y - t.center.1) < 0.001;
+            let (w, h) = board
+                .footprints
+                .iter()
+                .flat_map(|fp| fp.pads.iter().map(move |p| (fp.pad_world_pos(p), p)))
+                .find(|&(at, _)| near(at))
+                .map(|(_, p)| p.world_size())?;
+            let tries = taken
+                .iter()
+                .filter(|n| {
+                    matches!(n.room, NeckRoom::Spokes { .. })
+                        && n.layer == t.layer
+                        && near(n.points[0])
+                })
+                .count();
+            Some(Neck {
+                room: NeckRoom::Spokes {
+                    radius: w.max(h) / 2. + STEP_MM * (2 + tries) as f64,
+                },
+                layer: t.layer.clone(),
+                points: vec![t.center],
+                held: true,
+            })
         })
-    }).collect()
+        .collect()
 }
 
 fn fine_pour_grid(fixed: &Board, rules: &Rules) -> Option<Grid> {
@@ -582,8 +653,9 @@ fn mark_taken(grid: &Grid, taken: &[Neck]) -> Vec<bool> {
         let Some(l) = grid.layers.iter().position(|name| *name == old.layer) else {
             continue;
         };
+        let r = old.wire_radius(grid.profile);
         for &p in &old.points {
-            grid.visit(p, (old.radius, old.radius), |id, _| {
+            grid.visit(p, (r, r), |id, _| {
                 used[l * grid.area + id] = true;
             });
         }
@@ -591,12 +663,319 @@ fn mark_taken(grid: &Grid, taken: &[Neck]) -> Vec<bool> {
     used
 }
 
+fn bbox_window(
+    grid: &Grid,
+    bbox: pcbmaxxin_core::Rect,
+) -> (std::ops::Range<usize>, std::ops::Range<usize>) {
+    let (x0, y0) = grid.xy(0);
+    let span = |lo: f64, hi: f64, origin: f64, limit: usize| {
+        if !lo.is_finite() || !hi.is_finite() {
+            return 0..limit;
+        }
+        let a = (((lo - origin) / grid.pitch).floor() - 1.).clamp(0., limit as f64) as usize;
+        let b = (((hi - origin) / grid.pitch).ceil() + 1.).clamp(0., limit as f64) as usize;
+        a..b.max(a)
+    };
+    (
+        span(bbox.x0, bbox.x1, x0, grid.nx),
+        span(bbox.y0, bbox.y1, y0, grid.ny),
+    )
+}
+
+fn pours_touch(
+    a: &Pour,
+    b: &Pour,
+    ba: pcbmaxxin_core::Rect,
+    bb: pcbmaxxin_core::Rect,
+    eps: f64,
+) -> bool {
+    let inter = pcbmaxxin_core::Rect {
+        x0: ba.x0.max(bb.x0) - eps,
+        y0: ba.y0.max(bb.y0) - eps,
+        x1: ba.x1.min(bb.x1) + eps,
+        y1: ba.y1.min(bb.y1) + eps,
+    };
+    let clipped = |pour: &Pour| -> Vec<((f64, f64), (f64, f64))> {
+        let mut edges = Vec::new();
+        for ring in pour.contours() {
+            if ring.len() < 2 {
+                continue;
+            }
+            for (&p0, &p1) in ring.iter().zip(ring.iter().cycle().skip(1)) {
+                if p0.0.max(p1.0) >= inter.x0
+                    && p0.0.min(p1.0) <= inter.x1
+                    && p0.1.max(p1.1) >= inter.y0
+                    && p0.1.min(p1.1) <= inter.y1
+                {
+                    edges.push((p0, p1));
+                }
+            }
+        }
+        edges
+    };
+    let ea = clipped(a);
+    let eb = clipped(b);
+    for &(a0, a1) in &ea {
+        let ax0 = a0.0.min(a1.0) - eps;
+        let ax1 = a0.0.max(a1.0) + eps;
+        let ay0 = a0.1.min(a1.1) - eps;
+        let ay1 = a0.1.max(a1.1) + eps;
+        for &(b0, b1) in &eb {
+            if b0.0.max(b1.0) < ax0
+                || b0.0.min(b1.0) > ax1
+                || b0.1.max(b1.1) < ay0
+                || b0.1.min(b1.1) > ay1
+            {
+                continue;
+            }
+            if crate::ocean::seg_seg_dist(a0, a1, b0, b1) <= eps {
+                return true;
+            }
+        }
+    }
+    a.contours()
+        .iter()
+        .flat_map(|r| r.first())
+        .any(|&(x, y)| b.contains_disk(x, y, 0.))
+        || b.contours()
+            .iter()
+            .flat_map(|r| r.first())
+            .any(|&(x, y)| a.contains_disk(x, y, 0.))
+}
+
+fn rule_at(
+    cell_rule: &[Option<NonZeroU16>],
+    rules: &[ZoneRules],
+    id: usize,
+) -> Option<ZoneRules> {
+    let idx = cell_rule[id]?.get() as usize - 1;
+    Some(rules[idx])
+}
+
+/// Whether input saved fills still match the board geometry and unstripped copper.
+#[derive(Clone, Copy)]
+pub(super) enum InputFills<'a> {
+    Current(&'a [(String, Pour)]),
+    Stale,
+}
+
+impl<'a> InputFills<'a> {
+    pub(super) fn new(fixed: &Board, fills: &'a [(String, Pour)]) -> Self {
+        if fixed.stripped_copper() || fills.is_empty() {
+            Self::Stale
+        } else {
+            Self::Current(fills)
+        }
+    }
+
+    fn current(self) -> Option<&'a [(String, Pour)]> {
+        match self {
+            Self::Current(fills) => Some(fills),
+            Self::Stale => None,
+        }
+    }
+}
+
+/// Connected copper components treating each KiCad `filled_polygon` as its own
+/// node joined to real metal (pads, vias, tracks) where rasterized cells overlap,
+/// and to touching polygons of other same-net zones whose outlines meet.
+/// This avoids bridging sub-pitch clearance slots while keeping priority-cut
+/// same-net zones united.
+struct PourRegions {
+    copper: Copper,
+    regions: Vec<u32>,
+    cell_rule: Vec<Option<NonZeroU16>>,
+    rules: Vec<ZoneRules>,
+    layer_max: Vec<Option<(f64, f64)>>,
+}
+
+impl PourRegions {
+    fn build(
+        grid: &Grid,
+        board: &Board,
+        net: u32,
+        net_name: &str,
+        fills: &[(String, Pour)],
+    ) -> Self {
+        let metal = Copper::new(grid, board, net, &[]);
+        Self::from_metal(grid, metal, net_name, fills)
+    }
+
+    fn from_metal(
+        grid: &Grid,
+        metal: Copper,
+        net_name: &str,
+        fills: &[(String, Pour)],
+    ) -> Self {
+        const TOUCH_EPS_MM: f64 = 1e-3;
+        let mut regions = vec![0u32; grid.holes];
+        let metal_count = metal.flood(grid, &mut regions, 0..grid.holes, |_, _| {}) as usize;
+        let mut uf = crate::ocean::copper::Components::new();
+        for _ in 0..=metal_count {
+            uf.add();
+        }
+        let mut present = metal.present;
+        let mut cell_rule = vec![None; grid.holes];
+        let mut rules: Vec<ZoneRules> = Vec::new();
+        let mut layer_max: Vec<Option<(f64, f64)>> = vec![None; grid.layers.len()];
+        let mut layer_polys: Vec<Vec<(usize, &Pour, pcbmaxxin_core::Rect)>> =
+            vec![Vec::new(); grid.layers.len()];
+        let mut scratch = vec![false; grid.area];
+        for (_, poly) in fills.iter().filter(|(n, _)| n == net_name) {
+            let Some(l) = grid.layers.iter().position(|s| *s == poly.layer) else {
+                continue;
+            };
+            let Some(bbox) = poly.bounds() else {
+                continue;
+            };
+            let rule = poly.rules;
+            let rule_idx = match rules.iter().position(|r| *r == rule) {
+                Some(i) => i,
+                None => {
+                    let i = rules.len();
+                    rules.push(rule);
+                    i
+                }
+            };
+            let rule_id = u16::try_from(rule_idx + 1).ok().and_then(NonZeroU16::new);
+            layer_max[l] = Some(match layer_max[l] {
+                Some((cl, mt)) => (cl.max(rule.clearance), mt.max(rule.min_thickness)),
+                None => (rule.clearance, rule.min_thickness),
+            });
+            let node = uf.add();
+            layer_polys[l].push((node, poly, bbox));
+            poly.rasterize(grid.xy(0), grid.pitch, grid.nx, &mut scratch);
+            let (xs, ys) = bbox_window(grid, bbox);
+            let base = l * grid.area;
+            for y in ys {
+                let row = y * grid.nx;
+                for x in xs.clone() {
+                    let xy = row + x;
+                    if std::mem::take(&mut scratch[xy]) {
+                        let id = base + xy;
+                        present[id] = true;
+                        let prev = regions[id];
+                        if prev != 0 {
+                            uf.join(prev as usize, node);
+                        } else {
+                            regions[id] = node as u32;
+                        }
+                        if let Some(id_val) = rule_id {
+                            cell_rule[id] = Some(id_val);
+                        }
+                    }
+                }
+            }
+        }
+        for polys in &layer_polys {
+            for i in 0..polys.len() {
+                let (na, pa, ba) = polys[i];
+                for &(nb, pb, bb) in &polys[i + 1..] {
+                    if pa.zone_id.is_some() && pa.zone_id == pb.zone_id {
+                        continue;
+                    }
+                    if ba.x1 + TOUCH_EPS_MM < bb.x0
+                        || bb.x1 + TOUCH_EPS_MM < ba.x0
+                        || ba.y1 + TOUCH_EPS_MM < bb.y0
+                        || bb.y1 + TOUCH_EPS_MM < ba.y0
+                    {
+                        continue;
+                    }
+                    if uf.root(na) != uf.root(nb) && pours_touch(pa, pb, ba, bb, TOUCH_EPS_MM) {
+                        uf.join(na, nb);
+                    }
+                }
+            }
+        }
+        for region in &mut regions {
+            if *region != 0 {
+                *region = uf.root(*region as usize) as u32;
+            }
+        }
+        Self {
+            copper: Copper {
+                present,
+                through: metal.through,
+                contacts: metal.contacts,
+                first_pad: metal.first_pad,
+            },
+            regions,
+            cell_rule,
+            rules,
+            layer_max,
+        }
+    }
+
+    fn anchored_mask(&self, area: usize) -> Option<Vec<u32>> {
+        let anchored_set: HashSet<u32> = self
+            .regions
+            .iter()
+            .enumerate()
+            .filter(|&(id, &r)| r != 0 && self.copper.through[id % area])
+            .map(|(_, &r)| r)
+            .collect();
+        if anchored_set.is_empty() {
+            return None;
+        }
+        Some(
+            self.regions
+                .iter()
+                .map(|&r| if r != 0 && anchored_set.contains(&r) { r } else { 0 })
+                .collect(),
+        )
+    }
+}
+
+/// Group current `regions` by baseline anchored component ID (or into one
+/// global group when `base_anchored` is `None`), returning `(main_region, detached_pieces)`
+/// for each split group that has an anchored main piece.
+fn split_groups(
+    regions: &[u32],
+    through: &[bool],
+    area: usize,
+    base_anchored: Option<&[u32]>,
+) -> Vec<(u32, Vec<Vec<usize>>)> {
+    let mut by_base: BTreeMap<u32, BTreeMap<u32, Vec<usize>>> = BTreeMap::new();
+    for (id, &r) in regions.iter().enumerate() {
+        if r == 0 {
+            continue;
+        }
+        let group = match base_anchored {
+            Some(mask) => {
+                let br = mask[id];
+                if br == 0 {
+                    continue;
+                }
+                br
+            }
+            None => 1,
+        };
+        by_base.entry(group).or_default().entry(r).or_default().push(id);
+    }
+    let mut out = Vec::new();
+    for mut pieces in by_base.into_values() {
+        if pieces.len() < 2 {
+            continue;
+        }
+        let Some(main) = main_piece(&pieces, through, area) else {
+            continue;
+        };
+        pieces.remove(&main);
+        out.push((main, pieces.into_values().collect()));
+    }
+    out
+}
+
 /// Strips that would rejoin each piece of these nets that the refill of
 /// `board` left apart. `fixed` is the same board without the newly routed
-/// tracks. A neck in `taken` did not help, so prefer another place.
+/// tracks. When `input_fills` is `Current`, splits are grouped per baseline
+/// anchored component so pieces rejoin their own component and pre-existing
+/// unanchored pieces are skipped. A neck in `taken` did not help, so prefer
+/// another place.
 pub(super) fn necks<'a>(
     board: &Board,
     fills: &[(String, Pour)],
+    input_fills: InputFills<'_>,
     fixed: &Board,
     rules: &Rules,
     nets: impl Iterator<Item = &'a str>,
@@ -606,97 +985,180 @@ pub(super) fn necks<'a>(
     let Some(grid) = fine_pour_grid(fixed, rules) else {
         return Vec::new();
     };
+    let valid_input = input_fills.current();
     let used = mark_taken(&grid, taken);
     let mut cost = vec![u32::MAX; grid.holes];
     let mut found = Vec::new();
     for net in nets.filter_map(|name| board.nets.iter().find(|n| n.name == name && n.id != 0)) {
-        let copper = Copper::new(&grid, board, net.id, fills);
-        let mut regions = vec![0; grid.holes];
-        copper.flood(&grid, &mut regions, 0..grid.holes, |_, _| {});
-        let mut pieces = BTreeMap::<u32, Vec<usize>>::new();
-        for (id, &region) in regions.iter().enumerate().filter(|(_, r)| **r != 0) {
-            pieces.entry(region).or_default().push(id);
-        }
-        // Only a piece with a via or plated pad can anchor the others.
-        let Some(main) = main_piece(&pieces, &copper.through, grid.area) else {
-            continue;
+        let current = PourRegions::build(&grid, board, net.id, &net.name, fills);
+        let baseline = valid_input
+            .filter(|ifs| ifs.iter().any(|(n, _)| n == &net.name))
+            .map(|ifs| {
+                PourRegions::build(&grid, fixed, net.id, &net.name, ifs)
+                    .anchored_mask(grid.area)
+                    .unwrap_or_else(|| vec![0; grid.holes])
+            });
+        let groups = split_groups(
+            &current.regions,
+            &current.copper.through,
+            grid.area,
+            baseline.as_deref(),
+        );
+        let mut finder = NeckFinder {
+            grid: &grid,
+            taken,
+            used: &used,
+            cost: &mut cost,
+            cell_rule: &current.cell_rule,
+            zone_rules: &current.rules,
+            layer_max: &current.layer_max,
+            pour_gap: rules.net_profile(net.id).gap,
+            hole_clearance: rules.hole_clearance,
         };
-        pieces.remove(&main);
-        let anchored = |id: usize| regions[id] == main && copper.through[id % grid.area];
-        for cells in pieces.into_values().take(MAX_PIECES) {
-            found.extend(neck(&grid, net.id, &copper, &used, &mut cost, cells, anchored));
+        let mut remaining = MAX_PIECES;
+        for (main, detached) in groups {
+            let anchored =
+                |id: usize| current.regions[id] == main && current.copper.through[id % grid.area];
+            for cells in detached.into_iter().take(remaining) {
+                remaining -= 1;
+                found.extend(finder.find(net.id, &current.copper, cells, anchored));
+            }
+            if remaining == 0 {
+                break;
+            }
         }
     }
     found
 }
 
-/// The shortest strip from a piece to a via or plated pad of the main body.
-/// It avoids retained copper, but may leave the outline of the pour. A strip that stopped at the
-/// edge of the main fill would let the same track pass just beyond it.
-/// `cost` holds `u32::MAX` everywhere, before and after.
-fn neck(
-    grid: &Grid,
-    net: u32,
-    copper: &Copper,
-    used: &[bool],
-    cost: &mut [u32],
-    cells: Vec<usize>,
-    anchored: impl Fn(usize) -> bool,
-) -> Option<Neck> {
-    const USED_PRICE: u32 = 100;
-    // Counts settled cells, not distance: places already tried cost extra.
-    const MAX_CELLS: usize = 2_000_000;
-    let mut parent = std::collections::HashMap::new();
-    let mut touched = cells.clone();
-    for &id in &cells {
-        cost[id] = 0;
-    }
-    let mut heap: BinaryHeap<_> = cells.into_iter().map(|id| Reverse((0, id))).collect();
-    let mut end = None;
-    let mut settled = 0;
-    while let Some(Reverse((d, id))) = heap.pop() {
-        if d > cost[id] {
-            continue;
+struct NeckFinder<'a> {
+    grid: &'a Grid,
+    taken: &'a [Neck],
+    used: &'a [bool],
+    cost: &'a mut [u32],
+    cell_rule: &'a [Option<NonZeroU16>],
+    zone_rules: &'a [ZoneRules],
+    layer_max: &'a [Option<(f64, f64)>],
+    pour_gap: f64,
+    hole_clearance: f64,
+}
+
+impl NeckFinder<'_> {
+    /// The shortest strip from a piece to a via or plated pad of the main body.
+    /// It avoids retained copper, but may leave the outline of the pour. A strip that stopped at the
+    /// edge of the main fill would let the same track pass just beyond it.
+    /// `self.cost` holds `u32::MAX` everywhere, before and after.
+    fn find(
+        &mut self,
+        net: u32,
+        copper: &Copper,
+        cells: Vec<usize>,
+        anchored: impl Fn(usize) -> bool,
+    ) -> Option<Neck> {
+        const USED_PRICE: u32 = 100;
+        // Counts settled cells, not distance: places already tried cost extra.
+        const MAX_CELLS: usize = 2_000_000;
+        let grid = self.grid;
+        let mut parent = std::collections::HashMap::new();
+        let mut touched = cells.clone();
+        for &id in &cells {
+            self.cost[id] = 0;
         }
-        settled += 1;
-        if settled > MAX_CELLS {
-            break;
-        }
-        if anchored(id) {
-            end = Some(id);
-            break;
-        }
-        for (next, dx, dy) in neighbors(grid, id) {
-            if !copper.present[next]
-                && !(grid.free_for_wire(next, net) && grid.permits_step(id, next, dx, dy, net))
-            {
+        let mut heap: BinaryHeap<_> = cells.into_iter().map(|id| Reverse((0, id))).collect();
+        let mut end = None;
+        let mut settled = 0;
+        while let Some(Reverse((d, id))) = heap.pop() {
+            if d > self.cost[id] {
                 continue;
             }
-            let step = if dx != 0 && dy != 0 { 14 } else { 10 };
-            let d = d + step + if used[next] { USED_PRICE } else { 0 };
-            if d < cost[next] {
-                cost[next] = d;
-                touched.push(next);
-                parent.insert(next, id);
-                heap.push(Reverse((d, next)));
+            settled += 1;
+            if settled > MAX_CELLS {
+                break;
+            }
+            if anchored(id) {
+                end = Some(id);
+                break;
+            }
+            for (next, dx, dy) in neighbors(grid, id) {
+                if !copper.present[next]
+                    && !(grid.free_for_wire(next, net) && grid.permits_step(id, next, dx, dy, net))
+                {
+                    continue;
+                }
+                let step = if dx != 0 && dy != 0 { 14 } else { 10 };
+                let d = d + step + if self.used[next] { USED_PRICE } else { 0 };
+                if d < self.cost[next] {
+                    self.cost[next] = d;
+                    touched.push(next);
+                    parent.insert(next, id);
+                    heap.push(Reverse((d, next)));
+                }
             }
         }
+        for id in touched {
+            self.cost[id] = u32::MAX;
+        }
+        let end = end?;
+        let strip: Vec<_> =
+            std::iter::successors(Some(end), |id| parent.get(id).copied()).collect();
+        // Keep each track or via edge at least this far from the strip. Use the
+        // zone rules at the strip itself (falling back to the layer max) and let
+        // each view combine its own profile clearance and copper radius. When an
+        // already-held neck at the same bottleneck still split the pour, widen
+        // the strip rather than repeating an idempotent reservation.
+        const REPEAT_STEP_MM: f64 = 0.25;
+        let gap = strip.iter().filter(|&&id| !copper.present[id]).count() as f64 * grid.pitch;
+        let layer = end / grid.area;
+        let layer_name = &grid.layers[layer];
+        let mut zone: Option<(f64, f64)> = None;
+        for &id in &strip {
+            if let Some(rule) = rule_at(self.cell_rule, self.zone_rules, id) {
+                let cl = rule.clearance.max(self.pour_gap);
+                let ht = rule.min_thickness * 0.5;
+                zone = Some(match zone {
+                    Some((c, h)) => (c.max(cl), h.max(ht)),
+                    None => (cl, ht),
+                });
+            }
+        }
+        if zone.is_none() {
+            zone = self
+                .layer_max
+                .get(layer)
+                .copied()
+                .flatten()
+                .map(|(cl, mt)| (cl.max(self.pour_gap), mt * 0.5));
+        }
+        let points: Vec<super::Point> = strip.into_iter().map(|id| grid.xy(id)).collect();
+        let near = |a: Option<&super::Point>, b: Option<&super::Point>| {
+            a.zip(b)
+                .is_some_and(|(&p, &q)| (p.0 - q.0).hypot(p.1 - q.1) <= grid.pitch * 2.0)
+        };
+        let tries = self
+            .taken
+            .iter()
+            .filter(|n| {
+                matches!(n.room, NeckRoom::Pour { .. })
+                    && n.held
+                    && n.layer == *layer_name
+                    && near(n.points.first(), points.first())
+                    && near(n.points.last(), points.last())
+            })
+            .count();
+        let gap_edge =
+            ((gap * 0.5 + grid.pitch).clamp(0.3, 1.2) - grid.profile.width * 0.5).max(0.15);
+        Some(Neck {
+            room: NeckRoom::Pour {
+                zone,
+                hole_clearance: self.hole_clearance,
+                gap_edge,
+                extra: REPEAT_STEP_MM * tries.min(8) as f64,
+            },
+            layer: layer_name.clone(),
+            points,
+            held: true,
+        })
     }
-    for id in touched {
-        cost[id] = u32::MAX;
-    }
-    let end = end?;
-    let strip: Vec<_> = std::iter::successors(Some(end), |id| parent.get(id).copied()).collect();
-    // One track displaces its width plus the zone's clearance on both sides.
-    // Keep the next one that far from the strip.
-    let gap = strip.iter().filter(|&&id| !copper.present[id]).count() as f64 * grid.pitch;
-    Some(Neck {
-        need: Need::Pour,
-        layer: grid.layers[end / grid.area].clone(),
-        points: strip.into_iter().map(|id| grid.xy(id)).collect(),
-        radius: (gap / 2. + grid.pitch).clamp(0.3, 1.2),
-        held: true,
-    })
 }
 
 fn keeps_island(rule: ZoneRules, area_mm2: f64) -> bool {
@@ -719,13 +1181,11 @@ struct PourBaseline {
     layer_max: Vec<Option<(f64, f64)>>,
     /// Baseline anchored component ID (0 = unanchored in input fills).
     base_anchored: Vec<u32>,
-    anchored_ids: Vec<u32>,
 }
 
 impl PourBaseline {
     fn rule_at(&self, id: usize) -> Option<ZoneRules> {
-        let idx = self.cell_rule[id]?.get() as usize - 1;
-        Some(self.rules[idx])
+        rule_at(&self.cell_rule, &self.rules, id)
     }
 
     fn build(
@@ -736,76 +1196,20 @@ impl PourBaseline {
     ) -> Option<Self> {
         let net_name = fixed.net_name_by_id.get(&net_id)?;
         let base_metal = Copper::new(grid, fixed, net_id, &[]);
-        let mut present = base_metal.present.clone();
-        let mut cell_rule = vec![None; grid.holes];
-        let mut rules: Vec<ZoneRules> = Vec::new();
-        let mut layer_max: Vec<Option<(f64, f64)>> = vec![None; grid.layers.len()];
-        let mut scratch = vec![false; grid.area];
-        for (name, polygon) in fills {
-            if name != net_name {
-                continue;
-            }
-            let Some(l) = grid.layers.iter().position(|s| *s == polygon.layer) else {
-                continue;
-            };
-            let rule = polygon.rules;
-            let idx = match rules.iter().position(|r| *r == rule) {
-                Some(i) => i,
-                None => {
-                    let i = rules.len();
-                    rules.push(rule);
-                    i
-                }
-            };
-            let rule_id = NonZeroU16::new(u16::try_from(idx + 1).ok()?)?;
-            layer_max[l] = Some(match layer_max[l] {
-                Some((cl, mt)) => (cl.max(rule.clearance), mt.max(rule.min_thickness)),
-                None => (rule.clearance, rule.min_thickness),
-            });
-            polygon.rasterize(grid.xy(0), grid.pitch, grid.nx, &mut scratch);
-            let base = l * grid.area;
-            for (xy, hit) in scratch.iter_mut().enumerate() {
-                if *hit {
-                    present[base + xy] = true;
-                    cell_rule[base + xy] = Some(rule_id);
-                    *hit = false;
-                }
-            }
-        }
-        if layer_max.iter().all(Option::is_none) {
+        let metal = base_metal.present.clone();
+        let built = PourRegions::from_metal(grid, base_metal, net_name, fills);
+        if built.layer_max.iter().all(Option::is_none) || built.rules.len() >= u16::MAX as usize {
             return None;
         }
-        let full = Copper {
-            present,
-            through: base_metal.through,
-            contacts: base_metal.contacts,
-            first_pad: base_metal.first_pad,
-        };
-        let mut regions = vec![0; grid.holes];
-        let count = full.flood(grid, &mut regions, 0..grid.holes, |_, _| {});
-        let mut has_through = vec![false; count as usize + 1];
-        for (id, &r) in regions.iter().enumerate() {
-            if r != 0 && full.through[id % grid.area] {
-                has_through[r as usize] = true;
-            }
-        }
-        let anchored_ids: Vec<u32> = (1..=count).filter(|&r| has_through[r as usize]).collect();
-        if anchored_ids.is_empty() {
-            return None;
-        }
-        let base_anchored: Vec<u32> = regions
-            .into_iter()
-            .map(|r| if has_through[r as usize] { r } else { 0 })
-            .collect();
+        let base_anchored = built.anchored_mask(grid.area)?;
         Some(Self {
-            metal: base_metal.present,
-            present: full.present,
-            through: full.through,
-            cell_rule,
-            rules,
-            layer_max,
+            metal,
+            present: built.copper.present,
+            through: built.copper.through,
+            cell_rule: built.cell_rule,
+            rules: built.rules,
+            layer_max: built.layer_max,
             base_anchored,
-            anchored_ids,
         })
     }
 
@@ -856,17 +1260,16 @@ impl<'a> PourScreen<'a> {
     pub(super) fn new(
         fixed: &Board,
         rules: &Rules,
-        fills: &'a [(String, Pour)],
+        input_fills: InputFills<'a>,
         stitch_nets: &[String],
     ) -> Option<Self> {
-        if fills.is_empty()
-            || !Grid::fits_region(
-                fixed.outline,
-                fixed.copper_layers.len(),
-                rules.pitch.min(0.1),
-                Self::MAX_SCREEN_CELLS,
-            )
-        {
+        let fills = input_fills.current()?;
+        if !Grid::fits_region(
+            fixed.outline,
+            fixed.copper_layers.len(),
+            rules.pitch.min(0.1),
+            Self::MAX_SCREEN_CELLS,
+        ) {
             return None;
         }
         let stitch_ids: HashSet<u32> = stitch_nets
@@ -1047,29 +1450,15 @@ impl<'a> PourScreen<'a> {
             // matters only if it strands real metal (an open connection) or
             // survives its zone's island removal mode (unless stitch_nets will
             // stitch metal-free islands for this net).
-            let mut by_base: BTreeMap<u32, BTreeMap<u32, Vec<usize>>> = BTreeMap::new();
-            for (id, &r) in regions.iter().enumerate() {
-                if r == 0 {
-                    continue;
-                }
-                let br = pour.base_anchored[id];
-                if br != 0 {
-                    by_base.entry(br).or_default().entry(r).or_default().push(id);
-                }
-            }
-            for &br in &pour.anchored_ids {
-                let Some(mut pieces) = by_base.remove(&br) else {
-                    continue;
-                };
-                if pieces.len() < 2 {
-                    continue;
-                }
-                let Some(main) = main_piece(&pieces, &carved.through, area) else {
-                    continue;
-                };
-                pieces.remove(&main);
-                let failing: Vec<Vec<usize>> = pieces
-                    .into_values()
+            let groups = split_groups(
+                &regions,
+                &carved.through,
+                area,
+                Some(&pour.base_anchored),
+            );
+            for (main, detached) in groups {
+                let failing: Vec<Vec<usize>> = detached
+                    .into_iter()
                     .filter(|cells| {
                         // A severed pad, via, or retained trace is always an open.
                         if cells.iter().any(|&id| pour.metal[id]) {
@@ -1092,16 +1481,19 @@ impl<'a> PourScreen<'a> {
                 let used_mask = used.get_or_insert_with(|| mark_taken(grid, taken));
                 let cost_buf = cost.get_or_insert_with(|| vec![u32::MAX; grid.holes]);
                 let anchored = |id: usize| regions[id] == main && carved.through[id % area];
+                let mut finder = NeckFinder {
+                    grid,
+                    taken,
+                    used: used_mask,
+                    cost: cost_buf,
+                    cell_rule: &pour.cell_rule,
+                    zone_rules: &pour.rules,
+                    layer_max: &pour.layer_max,
+                    pour_gap,
+                    hole_clearance: self.rules.hole_clearance,
+                };
                 for cells in failing {
-                    found.extend(neck(
-                        grid,
-                        entry.net_id,
-                        &carved,
-                        used_mask,
-                        cost_buf,
-                        cells,
-                        anchored,
-                    ));
+                    found.extend(finder.find(entry.net_id, &carved, cells, anchored));
                 }
             }
         }
@@ -1475,7 +1867,6 @@ fn reroute_around_island(
     // Occupy the proposed route before straightening so demand decrements match.
     net.route.occupy(&mut solver.grid, true);
     solver.straighten(&mut work);
-    solver.repair_forbidden_steps(&mut work, None);
     if work[0].route.paths.len() != work[0].tasks.len()
         || work[0].conflicts(&solver.grid).next().is_some()
     {

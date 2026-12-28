@@ -417,9 +417,8 @@ pub(super) struct Grid {
     // Parallel orders change demand, never swept-step ownership. Only
     // freezing additional copper needs a private copy of this table.
     steps: Arc<Vec<[u32; 4]>>,
-    // Keepout-clipping steps are verified after routing instead of removed
-    // from the base search lattice, which otherwise changes congestion in
-    // unrelated areas. Restricted repairs mark them to avoid reusing them.
+    // Keepout-clipping steps are checked after routing on whole-board ocean runs
+    // and sealed directly into steps by freeze, freeze_region, and explain.
     forbidden_steps: Arc<std::collections::HashSet<Step>>,
     reserved: std::collections::HashSet<usize>,
     // What this grid's own copper reserves, and what copper routed on
@@ -1253,6 +1252,7 @@ impl Grid {
     pub(super) fn freeze(&mut self, board: &Board, rules: &Rules, allowed: &[String]) {
         self.restrict_layers(allowed);
         self.freeze_copper(rules, &board.segments, &board.vias, FreezeOwner::Wall);
+        self.seal_forbidden_local();
         for grid in &mut self.wider {
             grid.freeze(board, rules, allowed);
         }
@@ -1307,10 +1307,8 @@ impl Grid {
     pub(super) fn reserve_neck(&mut self, neck: &super::islands::Neck) {
         // No track can enter a dedicated plane, but every via cuts it.
         let layer = self.layers.iter().position(|name| *name == neck.layer);
-        // The neck is wide enough for a track. A via has another radius and
-        // takes the pour's room on every layer.
-        let wire = neck.radius;
-        let drill = wire + (self.profile.diameter - self.profile.width) / 2.;
+        let wire = neck.wire_radius(self.profile);
+        let drill = neck.drill_radius(self.profile);
         let reach = wire.max(drill);
         let mut near = Vec::new();
         for &p in &neck.points {
@@ -1375,6 +1373,7 @@ impl Grid {
         }
         self.freeze_copper(rules, &[], &board.vias, FreezeOwner::WireOnly);
         self.restrict_region(rect);
+        self.seal_forbidden_local();
         self.wider
             .iter_mut()
             .all(|grid| grid.freeze_region(board, rules, rect, deadline))
@@ -1612,6 +1611,23 @@ impl Grid {
         };
         let owner = self.steps[step.from][step.direction as usize];
         owner == 0 || owner == net
+    }
+    fn seal_forbidden_local(&mut self) {
+        if self.forbidden_steps.is_empty() {
+            return;
+        }
+        let steps = Arc::make_mut(&mut self.steps);
+        for &s in self.forbidden_steps.iter() {
+            block_owner(&mut steps[s.from][s.direction as usize], 0);
+        }
+    }
+    /// Block exact swept keepout and board-edge steps in the step-owner table so
+    /// search, pair routing, tuning, polishing, and straightening all reject them.
+    pub(super) fn seal_forbidden(&mut self) {
+        self.seal_forbidden_local();
+        for g in &mut self.wider {
+            g.seal_forbidden();
+        }
     }
     pub(super) fn path_clips(&self, nodes: &[usize]) -> bool {
         nodes.windows(2).any(|w| {
