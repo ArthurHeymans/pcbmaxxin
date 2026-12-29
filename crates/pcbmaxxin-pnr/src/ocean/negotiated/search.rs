@@ -671,8 +671,13 @@ impl Search {
             } else if reuse {
                 Some(0)
             } else if self.own_holes[xy] == 0 {
+                let smd_extra = if grid.smd_via_near[xy] {
+                    rules.search.smd_via_penalty
+                } else {
+                    0
+                };
                 mode.price(grid.holes + xy, self.cell(grid, grid.holes + xy), net)
-                    .map(|p| p.saturating_mul(via_penalty))
+                    .map(|p| p.saturating_mul(via_penalty).saturating_add(smd_extra))
             } else {
                 None
             };
