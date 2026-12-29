@@ -441,6 +441,7 @@ struct SearchCosts {
     weight: u32,
     via_pressure: u32,
     blocked_layers: u32,
+    smd_via_penalty: u32,
 }
 
 const DETOURS: &[Detour] = &[
@@ -546,6 +547,7 @@ pub struct Rules {
     annulus: Annulus,
     pub(super) plane_policy: PlanePolicy,
     pub(super) pad_exits: PadExits,
+    fitted_power_targets: widen::Targets,
     pub(super) width: f64,
     pub(super) clearance: f64,
     pub(super) diameter: f64,
@@ -956,6 +958,7 @@ impl Rules {
             }
         };
         let (dense, array_windows) = dense_array_windows(board, gap);
+        let mut fitted_from_width: Option<f64> = None;
         // For whole-board solves with declared project fabrication limits where
         // the Default class cannot physically escape a dense ball/land array,
         // fit Default within the array's escape channels independent of any
@@ -978,6 +981,9 @@ impl Rules {
                         "[rules] dense array escape fit: Default track {:.3} -> {:.3} mm, via {:.3}/{:.3} -> {:.3}/{:.3} mm",
                         base.width, fitted.width, base.diameter, base.drill, fitted.diameter, fitted.drill
                     );
+                    if fitted.width + 1e-6 < base.width {
+                        fitted_from_width = Some(base.width);
+                    }
                     width = fitted.width;
                     diameter = fitted.diameter;
                     drill = fitted.drill;
@@ -1025,6 +1031,27 @@ impl Rules {
         .map_or_else(Default::default, |r| {
             (Some(r.classes), Some(r.non_default), r.pairs, r.targets)
         });
+        let mut fitted_power_targets = widen::Targets::new();
+        if let (Some(base_width), Some(protected)) = (fitted_from_width, non_default.as_ref()) {
+            let diff_pairs: HashSet<u32> = differential_pairs(board)
+                .into_iter()
+                .flat_map(|(a, b)| [a, b])
+                .collect();
+            for net in &board.nets {
+                if net.id == 0
+                    || pairs.contains_key(&net.id)
+                    || diff_pairs.contains(&net.id)
+                    || protected.binary_search(&net.id).is_ok()
+                {
+                    continue;
+                }
+                let is_power = board.zone_layers_by_net.contains_key(&net.id)
+                    || quality::polish::is_power_net(&net.name);
+                if is_power {
+                    fitted_power_targets.insert(net.name.clone(), base_width);
+                }
+            }
+        }
         let pad_exits = if has_custom_dru {
             PadExits::Disabled
         } else if source == Dimensions::Explicit {
@@ -1288,6 +1315,7 @@ impl Rules {
             },
             plane_policy: PlanePolicy::Strict,
             pad_exits,
+            fitted_power_targets,
             width,
             clearance,
             diameter,
@@ -1302,6 +1330,7 @@ impl Rules {
                 weight: 12,
                 via_pressure: 10,
                 blocked_layers: 0,
+                smd_via_penalty: 0,
             },
             via_cost: ViaCost::Default,
             expansions: 400_000,
@@ -1386,16 +1415,40 @@ impl Rules {
             })
     }
 
+    /// Default-class power and poured nets narrowed by dense-array fitting,
+    /// mapped to their declared Default track width for post-route widening.
+    pub fn fitted_power_targets(&self) -> &widen::Targets {
+        &self.fitted_power_targets
+    }
+
     pub(super) fn layer_plane_cost(&self, board: &Board, name: &str) -> u32 {
-        if !name.starts_with("In") {
+        let inner_idx = |l: &str| l.strip_prefix("In")?.strip_suffix(".Cu")?.parse::<u32>().ok();
+        let Some(inner_num) = inner_idx(name) else {
             return 0;
-        }
+        };
+        // On 6+ layer stacks, the inner layers directly adjacent to F.Cu and
+        // B.Cu carry surface return current. Price them above interior poured
+        // layers so unavoidable inner jumpers land in the interior first.
+        let outer_adj = board.copper_layers.len() >= 6 && {
+            let mut bounds: Option<(u32, u32)> = None;
+            for l in &board.copper_layers {
+                if let Some(k) = inner_idx(&l.name) {
+                    bounds = Some(match bounds {
+                        Some((lo, hi)) => (lo.min(k), hi.max(k)),
+                        None => (k, k),
+                    });
+                }
+            }
+            bounds.is_some_and(|(lo, hi)| inner_num == lo || inner_num == hi)
+        };
         // Keep signals off poured inner planes unless outer/signal layers are
         // blocked; a detour across a split supply layer is even more likely to
         // sever a narrow neck. Small local pours do not turn a signal layer
         // into a plane.
         let (single, split) = match self.plane_policy {
+            PlanePolicy::Strict if outer_adj => (60, 65),
             PlanePolicy::Strict => (30, 50),
+            PlanePolicy::Relaxed if outer_adj => (8, 9),
             PlanePolicy::Relaxed => (4, 9),
         };
         let owners = board
@@ -3616,6 +3669,7 @@ impl<'a> Solver<'a> {
                     weight: pass.target_weight,
                     via_pressure: pass.via_pressure,
                     blocked_layers,
+                    smd_via_penalty: 0,
                 };
                 rules.via_cost = ViaCost::Length(pass.via_mm);
                 rules.expansions = pass.expansions[0];

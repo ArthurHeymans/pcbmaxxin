@@ -410,6 +410,7 @@ pub(super) struct Grid {
     pub holes: usize,
     pub cells: Vec<Cell>,
     pub plane_cost: Vec<u32>,
+    pub smd_via_near: Vec<bool>,
     pub solid: Vec<bool>,
     // Ownership of the four canonical undirected steps leaving a cell:
     // (+x, 0), (0, +y), (+x, -y), (+x, +y). Both endpoints may clear an
@@ -853,6 +854,8 @@ impl Grid {
             .map(|name| rules.layer_plane_cost(board, name))
             .collect();
         let mut cells = vec![Cell::default(); holes + area];
+        let mut smd_via_near = vec![false; area];
+        let mut smd_heatsink = vec![false; area];
         let mut solid = vec![false; area];
         let mut steps = vec![[0u32; 4]; holes];
         let mut grid = Self {
@@ -866,6 +869,7 @@ impl Grid {
             pitch,
             layers,
             plane_cost,
+            smd_via_near: vec![],
             origin: (origin(region.x0, 0), origin(region.y0, 1)),
             cells: vec![],
             solid: vec![],
@@ -973,6 +977,13 @@ impl Grid {
                             // must still stay outside the solder mask opening.
                             let outside = rules.annulus == super::Annulus::AllowContact
                                 && dist >= profile.drill * 0.5 + pad.mask_margin.max(0.) + 0.020;
+                            if !pad.thru_hole && dist < via + gap - 1e-7 {
+                                if pad.heatsink {
+                                    smd_heatsink[id] = true;
+                                } else if outside {
+                                    smd_via_near[id] = true;
+                                }
+                            }
                             let allowed = if dist >= via + gap - 1e-7
                                 || (!pad.thru_hole && (pad.heatsink || outside))
                             {
@@ -1238,8 +1249,14 @@ impl Grid {
                 return None;
             }
         }
+        for (near, &heat) in smd_via_near.iter_mut().zip(&smd_heatsink) {
+            if heat {
+                *near = false;
+            }
+        }
         grid.stencil = Stencil::new(pitch, rules, profile, profile)?;
         grid.cells = cells;
+        grid.smd_via_near = smd_via_near;
         grid.solid = solid;
         grid.steps = Arc::new(steps);
         grid.forbidden_steps = Arc::new(forbidden_steps);

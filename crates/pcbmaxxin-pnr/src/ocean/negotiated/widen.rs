@@ -308,10 +308,30 @@ fn split(batch: Vec<Edit>, layer: Option<&str>) -> Vec<Vec<Edit>> {
 /// copper that adds no open, blocking KiCad finding or pour split is kept.
 /// Paths, vias, arcs and locked tracks stay as they are.
 pub fn widen(input: &Board, project: &Path, targets: &Targets) -> Result<(Board, Vec<Widened>)> {
+    let (result, _, report) = widen_with(input, project, targets, None)?;
+    Ok((result, report))
+}
+
+/// Shared widening driver. Callers that already hold verified `Rules` and
+/// `CheckedPlanes` pass `Some` so a clean widening pass costs one refill and
+/// a no-op costs none.
+pub(super) fn widen_with(
+    input: &Board,
+    project: &Path,
+    targets: &Targets,
+    verified: Option<(&Rules, &CheckedPlanes)>,
+) -> Result<(Board, Option<CheckedPlanes>, Vec<Widened>)> {
     let board = reload(input, project)?;
-    let mut knobs = Knobs::default();
-    knobs.infer_from_board(&board, project);
-    let rules = Rules::for_project(&board, &knobs, project, 0.25, false)?;
+    let owned_rules;
+    let (rules, initial_planes) = match verified {
+        Some((rules, planes)) => (rules, Some(planes)),
+        None => {
+            let mut knobs = Knobs::default();
+            knobs.infer_from_board(&board, project);
+            owned_rules = Rules::for_project(&board, &knobs, project, 0.25, false)?;
+            (&owned_rules, None)
+        }
+    };
     let mut wanted = Vec::new();
     for (name, &target) in targets {
         let net = super::plan::resolve(&board, name)?;
@@ -329,19 +349,27 @@ pub fn widen(input: &Board, project: &Path, targets: &Targets) -> Result<(Board,
         .filter(|(i, _)| !locked.contains(i))
         .collect();
     let polygons = polygon_boxes(&board, rules.pitch);
-    let around = Surroundings::new(&board, &rules);
+    let around = Surroundings::new(&board, rules);
     // Later nets see the widened copper of earlier ones.
     let mut edits: Vec<Edit> = Vec::new();
     for &(net, _, target) in &wanted {
         let current = apply(&board, &edits)?;
-        edits.extend(propose(&current, &rules, &polygons, &around, net, target, &tracks));
+        edits.extend(propose(&current, rules, &polygons, &around, net, target, &tracks));
     }
     let mut kept: Vec<Edit> = Vec::new();
     let mut result = board.clone();
     let mut pending = Vec::from_iter((!edits.is_empty()).then_some(edits));
-    let mut before = if pending.is_empty() { None } else { Some(verify_local(&board, project)?) };
+    let mut owned_planes: Option<CheckedPlanes> = if !pending.is_empty() && initial_planes.is_none()
+    {
+        Some(verify_local(&board, project)?)
+    } else {
+        None
+    };
     let mut trials = 0;
-    while let (Some(accepted), Some(mut batch)) = (&before, pending.pop()) {
+    while let Some(mut batch) = pending.pop() {
+        let Some(accepted) = owned_planes.as_ref().or(initial_planes) else {
+            break;
+        };
         if trials == MAX_TRIALS {
             eprintln!("[widen] stopped after {MAX_TRIALS} refills, leaving other tracks as routed");
             break;
@@ -360,7 +388,7 @@ pub fn widen(input: &Board, project: &Path, targets: &Targets) -> Result<(Board,
         } else {
             eprintln!("[widen] accepted {count} tracks");
             result = candidate;
-            before = Some(checked);
+            owned_planes = Some(checked);
         }
     }
     let edited: BTreeSet<_> = kept.iter().map(|e| e.index).collect();
@@ -389,5 +417,5 @@ pub fn widen(input: &Board, project: &Path, targets: &Targets) -> Result<(Board,
             }
         })
         .collect();
-    Ok((result, report))
+    Ok((result, (!kept.is_empty()).then_some(owned_planes).flatten(), report))
 }

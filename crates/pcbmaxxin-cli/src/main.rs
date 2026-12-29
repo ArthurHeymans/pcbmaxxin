@@ -1054,6 +1054,28 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             if !targets.is_empty() {
                 (board, widened) = widen(&board, &board_path, &targets)?;
             }
+            if (auto_feedback || drc) && !quality && cached.is_none() {
+                let auto_targets: Targets = rules
+                    .fitted_power_targets()
+                    .iter()
+                    .filter(|(net, _)| {
+                        !targets.contains_key(*net)
+                            && !coupled.iter().any(|p| p.nets.iter().any(|n| n == *net))
+                    })
+                    .map(|(net, &width)| (net.clone(), width))
+                    .collect();
+                if !auto_targets.is_empty() {
+                    match widen(&board, &board_path, &auto_targets) {
+                        Ok((widened_board, report)) => {
+                            board = widened_board;
+                            widened.extend(report);
+                        }
+                        Err(error) => {
+                            eprintln!("[widen] post-fit power widening skipped: {error}");
+                        }
+                    }
+                }
+            }
             let (metrics, _) = evaluate_board(&board, &knobs);
             if !coupled.is_empty() || !widened.is_empty() {
                 summary.total_segments = board.segments.len();

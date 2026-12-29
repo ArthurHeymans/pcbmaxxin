@@ -127,6 +127,25 @@ impl State {
             self.room -= delta;
         }
     }
+
+    fn allows_pullback(&self, delta: f64, freed: usize) -> bool {
+        delta <= 2.5 * freed as f64
+            && (!matches!(self.policy, Policy::WholeBoard { .. }) || delta <= self.room)
+    }
+}
+
+pub(in crate::ocean::negotiated) fn is_power_net(raw: &str) -> bool {
+    let name = raw.to_ascii_uppercase();
+    let leaf = name.rsplit('/').next().unwrap_or(&name);
+    leaf.starts_with(['+', '-'])
+        || [
+            "GND", "VCC", "VSS", "VDD", "VBUS", "VBAT", "VSYS", "EARTH", "POWER", "PWR", "SHIELD",
+            "VRAW", "VCHG", "VADJ", "VPREBIAS",
+        ]
+        .iter()
+        .any(|key| leaf.contains(key))
+        || matches!(leaf, "G" | "R")
+        || (leaf.starts_with(|c: char| c.is_ascii_digit()) && leaf.contains('V'))
 }
 
 fn eligible(board: &Board, n: &Net, watched: &HashSet<u32>, scope: Scope) -> bool {
@@ -143,17 +162,7 @@ fn eligible(board: &Board, n: &Net, watched: &HashSet<u32>, scope: Scope) -> boo
     if scope == Scope::AllSelected {
         return true;
     }
-    let name = board.net_name_by_id[&n.id].to_ascii_uppercase();
-    let leaf = name.rsplit('/').next().unwrap_or(&name);
-    !leaf.starts_with(['+', '-'])
-        && ![
-            "GND", "VCC", "VSS", "VDD", "VBUS", "VBAT", "EARTH", "POWER", "PWR", "SHIELD", "VRAW",
-            "VCHG", "VADJ", "VPREBIAS",
-        ]
-        .iter()
-        .any(|key| name.contains(key))
-        && !matches!(leaf, "G" | "R")
-        && !(leaf.starts_with(|c: char| c.is_ascii_digit()) && leaf.contains('V'))
+    !is_power_net(&board.net_name_by_id[&n.id])
 }
 
 // requests() adds one terminal at a time in Prim order. The first pair
@@ -256,11 +265,18 @@ fn unavoidable_via(net: &Net, has_reuse: bool) -> bool {
     layers.count_ones() > 1
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RouteTopology {
+    PinAnchored,
+    Tree,
+}
+
 struct Entry<'a> {
     net: &'a mut Net,
     cost: Cost,
     min_vias: usize,
     movable: bool,
+    topology: RouteTopology,
 }
 
 // Release the target, then at most three intersecting nets. Every changed
@@ -295,7 +311,11 @@ fn exchange(
     for &j in &blockers {
         entries[j].net.route.occupy(&mut solver.grid, false);
     }
-    let mut pending = vec![(i, cost, route)];
+    let topo_of = |ord: Order| match ord {
+        Order::Tree => RouteTopology::Tree,
+        Order::Forward | Order::Reverse => RouteTopology::PinAnchored,
+    };
+    let mut pending = vec![(i, cost, route, topo_of(order))];
     let mut delta = cost.mm - target.cost.mm;
     let mut saved = target.cost.vias - cost.vias;
     for &j in &blockers {
@@ -316,23 +336,24 @@ fn exchange(
         route.occupy(&mut solver.grid, true);
         delta += cost.mm - e.cost.mm;
         saved += e.cost.vias - cost.vias;
-        pending.push((j, cost, route));
+        pending.push((j, cost, route, topo_of(order)));
     }
-    let base_mm: f64 = pending.iter().map(|&(j, _, _)| entries[j].cost.mm).sum();
+    let base_mm: f64 = pending.iter().map(|&(j, _, _, _)| entries[j].cost.mm).sum();
     if pending.len() == blockers.len() + 1
         && delta <= state.exchange_limit(base_mm, saved)
-        && pending.iter().all(|(j, _, r)| {
+        && pending.iter().all(|(j, _, r, _)| {
             let g = solver.grid.for_net(entries[*j].net.id);
             r.used().all(|id| g.cells[id].demand == 1)
         })
     {
-        for (j, cost, route) in pending {
+        for (j, cost, route, topology) in pending {
             entries[j].net.route = route;
             entries[j].cost = cost;
+            entries[j].topology = topology;
         }
         Some(delta)
     } else {
-        for (_, _, route) in pending {
+        for (_, _, route, _) in pending {
             route.occupy(&mut solver.grid, false);
         }
         for j in blockers {
@@ -342,15 +363,16 @@ fn exchange(
     }
 }
 
+fn search_exhausted(solver: &Solver) -> bool {
+    solver.search.remaining == 0
+        || solver
+            .search
+            .deadline
+            .is_some_and(|d| Instant::now() >= d)
+}
+
 fn run_passes(solver: &mut Solver, rules: &Rules, entries: &mut [Entry], state: &mut State) -> bool {
     let mut any_changed = false;
-    let exhausted = |solver: &Solver| {
-        solver.search.remaining == 0
-            || solver
-                .search
-                .deadline
-                .is_some_and(|d| Instant::now() >= d)
-    };
     let orders: &[Order] = if state.allow_tree {
         &[Order::Forward, Order::Reverse, Order::Tree]
     } else {
@@ -360,7 +382,7 @@ fn run_passes(solver: &mut Solver, rules: &Rules, entries: &mut [Entry], state: 
         entries.sort_by_key(|e| std::cmp::Reverse(e.cost.vias));
         let mut changed = false;
         for e in entries.iter_mut() {
-            if exhausted(solver) {
+            if search_exhausted(solver) {
                 return any_changed;
             }
             if state.should_skip(e, pass) {
@@ -376,6 +398,10 @@ fn run_passes(solver: &mut Solver, rules: &Rules, entries: &mut [Entry], state: 
                 if cost < e.cost && state.accepts(old, cost) {
                     e.net.route = route;
                     e.cost = cost;
+                    e.topology = match order {
+                        Order::Tree => RouteTopology::Tree,
+                        Order::Forward | Order::Reverse => RouteTopology::PinAnchored,
+                    };
                 }
             }
             state.spend(e.cost.mm - old.mm);
@@ -388,7 +414,7 @@ fn run_passes(solver: &mut Solver, rules: &Rules, entries: &mut [Entry], state: 
         }
     }
     for i in 0..entries.len() {
-        if exhausted(solver) {
+        if search_exhausted(solver) {
             return any_changed;
         }
         if !entries[i].movable || entries[i].cost.vias <= entries[i].min_vias {
@@ -408,6 +434,176 @@ fn run_passes(solver: &mut Solver, rules: &Rules, entries: &mut [Entry], state: 
             any_changed = true;
         } else {
             entries[i].net.route.occupy(&mut solver.grid, true);
+        }
+    }
+    any_changed
+}
+
+#[derive(Clone, Copy)]
+struct PullbackScore {
+    smd_near: usize,
+    cost: Cost,
+    plane_weight: f64,
+}
+
+impl PullbackScore {
+    fn of(grid: &Grid, id: u32, paths: &[Path]) -> Self {
+        let g = grid.for_net(id);
+        let mut edges = Edges::new(paths);
+        let mut tracks = Vec::new();
+        let mut vias = Vec::new();
+        for path in paths {
+            path.emit(id, g, &mut tracks, &mut vias, &mut edges);
+        }
+        let plane_weight = tracks
+            .iter()
+            .map(|t| {
+                let w = g
+                    .layers
+                    .iter()
+                    .position(|l| l == &t.layer)
+                    .map_or(0, |l| g.plane_cost[l]);
+                (t.x1 - t.x0).hypot(t.y1 - t.y0) * w as f64
+            })
+            .sum();
+        let mut drills = HashSet::new();
+        for p in paths {
+            for &d in &p.drills {
+                let xy = d - g.holes;
+                if g.smd_via_near[xy] {
+                    drills.insert(xy);
+                }
+            }
+        }
+        Self {
+            smd_near: drills.len(),
+            cost: Cost {
+                vias: vias.len(),
+                mm: length(&tracks),
+            },
+            plane_weight,
+        }
+    }
+
+    fn improves(self, old: Self, state: &State) -> bool {
+        self.smd_near < old.smd_near
+            && self.cost.vias <= old.cost.vias
+            && self.plane_weight <= old.plane_weight + 0.1
+            && state.allows_pullback(self.cost.mm - old.cost.mm, old.smd_near - self.smd_near)
+    }
+}
+
+// Pull vias off non-heatsink SMD pad edges where nearby free space allows a
+// solder-mask dam, without adding vias, inner-plane copper, or large detours.
+fn pull_back_smd_vias(
+    solver: &mut Solver,
+    entries: &mut [Entry],
+    watched: &HashSet<u32>,
+    state: &mut State,
+) -> bool {
+    let mut rules = solver.rules.clone();
+    rules.search.smd_via_penalty = 500;
+    rules.expansions = 100_000;
+    let mut any_changed = false;
+    for e in entries.iter_mut() {
+        if search_exhausted(solver) {
+            break;
+        }
+        let n = &mut *e.net;
+        if watched.contains(&n.id)
+            || n.tasks.is_empty()
+            || n.route.paths.len() != n.routable.len()
+        {
+            continue;
+        }
+        let initial = PullbackScore::of(&solver.grid, n.id, &n.route.paths);
+        if initial.smd_near == 0 {
+            continue;
+        }
+        if e.topology == RouteTopology::Tree {
+            if n.tasks.len() != n.routable.len() {
+                continue;
+            }
+            n.route.occupy(&mut solver.grid, false);
+            let orders = if n.tasks.len() > 1 {
+                &[Order::Tree, Order::Forward][..]
+            } else {
+                &[Order::Forward][..]
+            };
+            let mut best: Option<(PullbackScore, NetRoute)> = None;
+            for &order in orders {
+                let Some((_, route)) = candidate(solver, n, &rules, Mode::Legal, order) else {
+                    continue;
+                };
+                let score = PullbackScore::of(&solver.grid, n.id, &route.paths);
+                if score.improves(initial, state)
+                    && best.as_ref().is_none_or(|(b, _)| {
+                        (score.smd_near, score.cost) < (b.smd_near, b.cost)
+                    })
+                {
+                    best = Some((score, route));
+                }
+            }
+            if let Some((score, route)) = best {
+                state.spend(score.cost.mm - initial.cost.mm);
+                n.route = route;
+                any_changed = true;
+            }
+            n.route.occupy(&mut solver.grid, true);
+            continue;
+        }
+        let target_tasks: Vec<usize> = {
+            let g = solver.grid.for_net(n.id);
+            n.route
+                .paths
+                .iter()
+                .filter(|p| {
+                    n.tasks[p.task].crossover.is_none()
+                        && p.drills.iter().any(|&d| g.smd_via_near[d - g.holes])
+                })
+                .map(|p| p.task)
+                .collect()
+        };
+        for ti in target_tasks {
+            if search_exhausted(solver) {
+                break;
+            }
+            let still_near = {
+                let g = solver.grid.for_net(n.id);
+                n.route.paths.iter().any(|p| {
+                    p.task == ti && p.drills.iter().any(|&d| g.smd_via_near[d - g.holes])
+                })
+            };
+            if !still_near {
+                continue;
+            }
+            let (replace, kept) = {
+                let g = solver.grid.for_net(n.id);
+                n.route.partition(g, |p| p.task == ti)
+            };
+            if replace.is_empty() || replace.iter().any(|&t| n.tasks[t].crossover.is_some()) {
+                continue;
+            }
+            let old = PullbackScore::of(&solver.grid, n.id, &n.route.paths);
+            n.route.occupy(&mut solver.grid, false);
+            if let Some(route) =
+                solver.replace_branches(n, &replace, &kept, Mode::Legal, false, &rules)
+            {
+                let g = solver.grid.for_net(n.id);
+                let legal = !route
+                    .paths
+                    .iter()
+                    .any(|p| g.path_clips(&p.nodes) || p.used().any(|id| g.is_reserved(id)));
+                if legal {
+                    let score = PullbackScore::of(&solver.grid, n.id, &route.paths);
+                    if score.improves(old, state) {
+                        state.spend(score.cost.mm - old.cost.mm);
+                        n.route = route;
+                        any_changed = true;
+                    }
+                }
+            }
+            n.route.occupy(&mut solver.grid, true);
         }
     }
     any_changed
@@ -457,16 +653,19 @@ pub(in crate::ocean::negotiated) fn optimize(
                 cost: Cost::of(&solver.grid, n.id, &n.route.paths),
                 min_vias,
                 net: n,
+                topology: RouteTopology::PinAnchored,
             }
         })
         .collect();
     let total = entries.iter().map(|e| e.cost.mm).sum::<f64>();
     let mut state = State::new(policy, topology, total);
-    let changed = run_passes(solver, &rules, &mut entries, &mut state);
+    let mut changed = run_passes(solver, &rules, &mut entries, &mut state);
     let mut banks: Vec<_> = solver.grid.banks_mut().collect();
     for (bank, id, owner) in saved_owners {
         banks[bank][id].owner = owner;
     }
+    solver.search.remaining = solver.search.remaining.max(15_000_000);
+    changed |= pull_back_smd_vias(solver, &mut entries, watched, &mut state);
     solver.search.remaining = saved_remaining;
     changed
 }

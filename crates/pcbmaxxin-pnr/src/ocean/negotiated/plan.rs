@@ -1228,6 +1228,7 @@ struct Accepted {
     route_seconds: f64,
     stitches: usize,
     checked: crate::drc::Checked,
+    fills: Option<Vec<(String, pcbmaxxin_core::board::Pour)>>,
     tasks: Vec<Value>,
 }
 
@@ -1666,6 +1667,7 @@ impl<'a> Runner<'a> {
                 route_seconds,
                 stitches,
                 checked,
+                fills: stitched.or(repaired_fills),
                 tasks,
             }))),
             Err(reason) => {
@@ -2074,7 +2076,49 @@ pub fn run(input: &Path, spec: &Path, scratch: &Path, rounds: usize) -> Result<(
             runner.attempt(&mut prepared)?
         }
     };
-    let Accepted { board, seeded, route_seconds, stitches, checked, tasks } = accepted;
+    let Accepted {
+        mut board,
+        seeded,
+        route_seconds,
+        stitches,
+        mut checked,
+        fills,
+        tasks,
+    } = accepted;
+    if plan.remaining == Remaining::Route
+        && prepared.groups.is_empty()
+        && !prepared.base.fitted_power_targets().is_empty()
+    {
+        let widen_t0 = Instant::now();
+        let widened = (|| -> Result<Option<(Board, super::super::planes::CheckedPlanes)>> {
+            let fills = match fills {
+                Some(f) => f,
+                None => Board::load(scratch)?.saved_fills(),
+            };
+            let baseline = super::super::planes::CheckedPlanes {
+                checked: checked.clone(),
+                fills,
+            };
+            let (widened_board, final_planes, _) = super::widen::widen_with(
+                &board,
+                input,
+                prepared.base.fitted_power_targets(),
+                Some((&prepared.base, &baseline)),
+            )?;
+            Ok(final_planes.map(|planes| (widened_board, planes)))
+        })();
+        match widened {
+            Ok(Some((widened_board, final_planes))) => {
+                board = widened_board;
+                checked = final_planes.checked;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                eprintln!("[widen] post-fit power widening skipped: {error}");
+            }
+        }
+        runner.stages.repair += widen_t0.elapsed().as_secs_f64();
+    }
     let moved: Vec<_> = board
         .footprints
         .iter()
