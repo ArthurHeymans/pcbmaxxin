@@ -2301,7 +2301,16 @@ struct Solver<'a> {
     board: &'a Board,
     rules: &'a Rules,
     scope: &'a RoutingScope,
-    stall_limit: Option<usize>,
+    on_stall: OnStall,
+}
+
+/// What to do once the score has not moved for `STALLED` rounds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OnStall {
+    /// Go straight to the restart if it is still ahead, otherwise stop.
+    Restart,
+    /// Stop, because the caller has a cheaper fallback.
+    Stop,
 }
 
 /// Resolved grid region, pitch-adjusted rules, and active routed nets shared
@@ -2547,7 +2556,7 @@ impl<'a> Solver<'a> {
             board,
             rules: scope.rules(),
             scope,
-            stall_limit: None,
+            on_stall: OnStall::Restart,
         }
     }
 
@@ -3180,7 +3189,8 @@ impl<'a> Solver<'a> {
         // ramping the price above the first phase's ceiling.
         let mut prev_score = None;
         let mut flat_rounds = 0usize;
-        for round in first..rounds {
+        let mut schedule = first..rounds;
+        while let Some(round) = schedule.next() {
             if self.search.deadline.is_some_and(|end| Instant::now() >= end) { break; }
             if round == RESTART && matches!(phase, Phase::Initial | Phase::Quality) {
                 self.restart(nets, &saved);
@@ -3234,8 +3244,20 @@ impl<'a> Solver<'a> {
             }
             if prev_score == Some(score) {
                 flat_rounds += 1;
-                if self.stall_limit.is_some_and(|limit| flat_rounds >= limit) {
-                    break;
+                if flat_rounds >= STALLED {
+                    // The restart changes both the topology and the price.
+                    let restarts = self.on_stall == OnStall::Restart
+                        && matches!(phase, Phase::Initial | Phase::Quality)
+                        && round < RESTART
+                        && rounds > RESTART;
+                    if !restarts {
+                        eprintln!("[negotiate] stalled at round {round}");
+                        break;
+                    }
+                    eprintln!("[negotiate] stalled at round {round}, restarting");
+                    schedule.start = RESTART;
+                    flat_rounds = 0;
+                    prev_score = None;
                 }
             } else {
                 prev_score = Some(score);
@@ -3915,6 +3937,9 @@ impl<'a> Solver<'a> {
 }
 
 const RESTART: usize = 160;
+/// Rounds in a row with the same score before negotiation gives up. Boards
+/// that still converge repeat a score for a few rounds at most.
+const STALLED: usize = 30;
 
 enum Exchange<'a> {
     Whole,
