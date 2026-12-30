@@ -19,7 +19,6 @@ serde.workspace = true
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 blake3 = "1.8"
 tempfile = "3"
-spade.workspace = true
 thiserror.workspace = true
 viahop.workspace = true
 
