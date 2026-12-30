@@ -48,29 +48,21 @@ impl Default for PlaceKnobs {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RouteKnobs {
-    pub grid_pitch_mm: f64,
     pub trace_width_mm: f64,
     pub clearance_mm: f64,
     pub via_diameter_mm: f64,
     pub via_drill_mm: f64,
-    pub via_cost: f32,
-    pub max_iterations: usize,
     pub ignore_nets: Vec<String>,
-    pub locked_nets: Vec<String>,
 }
 
 impl Default for RouteKnobs {
     fn default() -> Self {
         Self {
-            grid_pitch_mm: 0.35,
             trace_width_mm: 0.20,
             clearance_mm: 0.20,
             via_diameter_mm: 0.60,
             via_drill_mm: 0.30,
-            via_cost: 15.0,
-            max_iterations: 50,
             ignore_nets: vec!["GND".into(), "GNDD".into(), "GNDA".into()],
-            locked_nets: Vec::new(),
         }
     }
 }
@@ -469,6 +461,6 @@ mod tests {
         let parsed: Knobs = toml::from_str(&s).unwrap();
         assert_eq!(parsed.anchors.len(), 1);
         assert_eq!(parsed.clusters[0].name, "buck");
-        assert_eq!(parsed.route.max_iterations, 50);
+        assert_eq!(parsed.route.trace_width_mm, 0.20);
     }
 }

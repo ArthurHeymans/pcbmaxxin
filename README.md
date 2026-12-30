@@ -11,9 +11,9 @@ Experimental PCB placement and routing for KiCad (`.kicad_pcb`). The router runs
 ## Architecture
 
 - **`pcbmaxxin-core`**: Lossless KiCad 8/9/10 S-expression parser & writer, `Board` IR, declarative `Knobs` (`pcbmaxxin.toml`), layout metrics, and PNG layer/ratsnest/congestion renderer.
-- **`pcbmaxxin-gpu`**: Optional CUDA backend (`--features gpu`, via `cudarc` dynamic loading) for batched multi-seed analytical placement and 3D grid PathFinder wavefront routing.
-- **`pcbmaxxin-pnr`**: CPU/GPU placement engine + deterministic overlap legalizer, RUDY congestion estimator, 3D grid PathFinder router, and `kicad-cli pcb drc` integration.
-- **`pcbmaxxin-cli`**: Command-line interface including `inspect`, `place`, `route`, `preview`, `plan`, `ocean`, `repair-planes`, `render` and `drc`.
+- **`pcbmaxxin-gpu`**: Optional CUDA backend (`--features gpu`, via `cudarc` dynamic loading) for batched multi-seed analytical placement and coarse CUDA wavefront guidance.
+- **`pcbmaxxin-pnr`**: CPU/GPU placement engine + deterministic overlap legalizer, RUDY congestion estimator, negotiated 3D grid PathFinder router, and `kicad-cli pcb drc` integration.
+- **`pcbmaxxin-cli`**: Command-line interface including `inspect`, `place`, `preview`, `plan`, `ocean`, `repair-planes`, `render` and `drc`.
 
 ## Agent routing loop
 
@@ -310,9 +310,9 @@ If the initial route fails, Ocean can retry with the grid aligned to a dense pad
 
 ## Project rules and output safety
 
-Use a new board name in a writable directory. `place`, `route`, `fanout`, `freeroute`, `ocean` and `repair-planes` copy the input's `.kicad_pro` and `.kicad_dru` alongside the output. An existing rule file must match the input byte for byte. An extra rule file is also a conflict. The board itself can still be overwritten. These files do not constitute a complete copy of the schematic project.
+Use a new board name in a writable directory. `place`, `fanout`, `freeroute`, `ocean` and `repair-planes` copy the input's `.kicad_pro` and `.kicad_dru` alongside the output. An existing rule file must match the input byte for byte. An extra rule file is also a conflict. The board itself can still be overwritten. These files do not constitute a complete copy of the schematic project.
 
-`route`, `fanout` and `freeroute` use a single geometry. They take preferred dimensions from the Default class and reserve the largest class clearance. They reject explicit dimensions below supported project minima. This does not implement custom rules or guarantee legal routing. `--drc` prints findings; it does not turn them into a failing process status. Use the independent benchmark for pass/fail checks.
+`fanout` and `freeroute` use a single geometry. They take preferred dimensions from the Default class and reserve the largest class clearance. They reject explicit dimensions below supported project minima. This does not implement custom rules or guarantee legal routing. `--drc` prints findings; it does not turn them into a failing process status. Use the independent benchmark for pass/fail checks.
 
 ## Quick Start
 
