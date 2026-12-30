@@ -1,6 +1,6 @@
 //! Ordered, explicit routing contracts. Previously accepted groups become
 //! fixed copper. Nothing is published until the exported board passes KiCad.
-use super::{Board, Goal, Knobs, Net, PlaneFeedback, Rules, Solver, selected_requests};
+use super::{Board, Goal, Knobs, Net, OnStall, PlaneFeedback, Rules, Solver, selected_requests};
 use pcbmaxxin_core::{Via, metrics::PairMetrics};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -668,12 +668,11 @@ fn group_once(
     {
         pair::route(&mut solver, &mut nets, *gap_mm)?;
     } else {
-        // Necks are priced before the search and must survive a retry.
         if plan.remaining == Remaining::Keep && strict_plane_for(board, rules, task) {
-            // Stop a stalled strict probe promptly so group()'s relaxed
-            // fallback takes over instead of grinding flat rounds on large grids.
-            solver.stall_limit = Some(30);
+            // group() retries with relaxed plane costs.
+            solver.on_stall = OnStall::Stop;
         }
+        // Necks are priced before the search and must survive a retry.
         let prices = (plan.guide != guide::Guide::Direct).then(|| {
             solver.grid.banks_mut().map(|cells| cells.iter().map(|c| c.history).collect()).collect::<Vec<Vec<_>>>()
         });
