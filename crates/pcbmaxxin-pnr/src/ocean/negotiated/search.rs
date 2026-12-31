@@ -274,6 +274,12 @@ pub(super) struct Search {
     // Stamps of one net's previous route, one bit per cell. Searches that
     // share a grid leave out their own old copper this way.
     hidden: Vec<u64>,
+    // Rival pair tolls on the current net's view, gated by a 1-bit mask so
+    // non-toll cells never touch the full u16 table during A*. `toll_touched`
+    // tracks charged cells so reset never replays rival halos.
+    toll_touched: Vec<usize>,
+    toll_mask: Vec<u64>,
+    toll: Vec<u16>,
     // Marks cells while collecting a halo. All false between calls.
     pub(super) stamp: Vec<bool>,
 }
@@ -294,6 +300,9 @@ impl Search {
             plane_anchors: FixedCenters::default(),
             plane_at: vec![None; grid.area],
             hidden: vec![0; grid.cells.len().div_ceil(64)],
+            toll_touched: Vec::new(),
+            toll_mask: Vec::new(),
+            toll: Vec::new(),
             stamp: vec![false; grid.cells.len()],
         }
     }
@@ -378,11 +387,48 @@ impl Search {
         }
     }
 
-    /// The cell without the hidden route.
+    /// Run `f` with per-rival halo tolls applied, then clear every touched cell.
+    pub(super) fn with_tolls<'a, R>(
+        &mut self,
+        rivals: impl IntoIterator<Item = (&'a [u32], u16)>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        for (halo, toll) in rivals {
+            if halo.is_empty() || toll == 0 {
+                continue;
+            }
+            if self.toll.is_empty() {
+                self.toll.resize(self.stamp.len(), 0);
+                self.toll_mask.resize(self.hidden.len(), 0);
+            }
+            for &id in halo {
+                let idx = id as usize;
+                let slot = &mut self.toll[idx];
+                if *slot == 0 {
+                    self.toll_touched.push(idx);
+                    self.toll_mask[idx / 64] |= 1 << (idx % 64);
+                }
+                *slot = slot.saturating_add(toll).min(super::grid::MAX_HISTORY);
+            }
+        }
+        let result = f(self);
+        for idx in self.toll_touched.drain(..) {
+            self.toll_mask[idx / 64] &= !(1 << (idx % 64));
+            self.toll[idx] = 0;
+        }
+        result
+    }
+
+    /// The cell without the hidden route, plus any rival pair tolls.
     #[inline]
     pub(super) fn cell(&self, grid: &Grid, id: usize) -> Cell {
         let mut cell = grid.cells[id];
         cell.demand -= (self.hidden[id / 64] >> (id % 64) & 1) as u16;
+        if !self.toll_touched.is_empty() && ((self.toll_mask[id / 64] >> (id % 64)) & 1) != 0 {
+            // Never let rival tolls outbid fixed pour-neck reservations above MAX_HISTORY.
+            let cap = super::grid::MAX_HISTORY.max(cell.history);
+            cell.history = cell.history.saturating_add(self.toll[id]).min(cap);
+        }
         cell
     }
 
