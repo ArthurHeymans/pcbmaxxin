@@ -11,6 +11,7 @@ pub mod plan;
 pub mod quality;
 mod round;
 mod search;
+mod toll;
 mod widen;
 pub use widen::{Targets, Widened, widen};
 use super::{Board, Circuit, Knobs, OceanSummary, Pin2Pin, TrackSegment, Via};
@@ -3170,6 +3171,7 @@ impl<'a> Solver<'a> {
             rules
         });
         let mut biased = HashSet::new();
+        let mut tolls = toll::Tolls::new(nets.len());
         let mut helpers = Vec::new();
         let (mut best, mut saved, first) = if let Phase::Resume(routes) = &mut phase {
             self.restart(nets, routes);
@@ -3194,6 +3196,7 @@ impl<'a> Solver<'a> {
             if self.search.deadline.is_some_and(|end| Instant::now() >= end) { break; }
             if round == RESTART && matches!(phase, Phase::Initial | Phase::Quality) {
                 self.restart(nets, &saved);
+                tolls.clear();
                 order.sort_unstable();
             }
             let (price, increment) = match phase {
@@ -3211,6 +3214,7 @@ impl<'a> Solver<'a> {
                 reverse: round % 2 == 1,
                 rules: self.rules,
                 directed: directed.as_ref(),
+                tolls: &tolls,
             };
             self.round(nets, &order, &pass, &mut biased, &mut helpers);
             let mut penalty = 0;
@@ -3230,6 +3234,7 @@ impl<'a> Solver<'a> {
                 incomplete += net.tasks.len() - net.route.paths.len();
                 penalty += overlap;
             }
+            tolls.update(nets, &self.grid);
             let active = nets.iter().filter(|n| n.contested > 0).count();
             eprintln!(
                 "[negotiate] round {round} missing={incomplete} competing={active} conflicts={penalty}"

@@ -16,7 +16,8 @@ const SHARE: usize = 4;
 /// Every thread owns search buffers for the whole grid, and a batch waits
 /// for its longest search. More threads cost memory without saving time.
 const THREADS: usize = 8;
-/// Cells all search buffers may cover together, at about 15 bytes each.
+/// Cells all search buffers may cover together, at about 17 bytes each
+/// (including the per-worker pair-toll scratch table).
 const SEARCH_CELLS: usize = 64_000_000;
 
 pub(super) struct Pass<'a> {
@@ -25,6 +26,7 @@ pub(super) struct Pass<'a> {
     pub rules: &'a Rules,
     /// Retry a pin search that hit its expansion cap with these costs.
     pub directed: Option<&'a Rules>,
+    pub tolls: &'a super::toll::Tolls,
 }
 
 struct Trial {
@@ -36,32 +38,52 @@ struct Trial {
 }
 
 impl Pass<'_> {
-    fn search(&self, search: &mut Search, grid: &Grid, board: &Board, net: &Net, biased: bool) -> Trial {
-        let halo = net.route.halos.get(grid.view_of(net.id)).map_or(&[][..], Vec::as_slice);
-        search.hide(halo, true);
-        let mut route = |rules| {
-            search.route_tasks(grid, board, rules, net, &net.routable, self.mode, self.reverse)
-        };
-        let (rules, fallback) = match self.directed {
-            Some(rules) if biased => (rules, None),
-            other => (self.rules, other),
-        };
-        let (mut paths, mut failures) = route(rules);
-        let mut directed = false;
-        if let Some(rules) = fallback
-            && failures.iter().any(|&(i, cause)| {
-                cause == RouteFailure::ExpansionCap && matches!(net.tasks[i].goal, Goal::Pin(_))
-            })
-        {
-            let retry = route(rules);
-            if retry.0.len() > paths.len() && retry.0.len() >= net.route.paths.len() {
-                directed = true;
-                (paths, failures) = retry;
+    fn search(
+        &self,
+        search: &mut Search,
+        grid: &Grid,
+        board: &Board,
+        nets: &[Net],
+        idx: usize,
+        biased: bool,
+    ) -> Trial {
+        let net = &nets[idx];
+        let view = grid.view_of(net.id);
+        // Rival tolls use each rival's halo snapshot at batch start; batch
+        // commit still checks aggregate demand and final legalization is exact.
+        let rivals = self
+            .tolls
+            .of(idx)
+            .filter_map(|(j, t)| Some((nets[j].route.halos.get(view)?.as_slice(), t)));
+        let halo = net.route.halos.get(view).map_or(&[][..], Vec::as_slice);
+        let (paths, failures, seen, directed) = search.with_tolls(rivals, |search| {
+            search.hide(halo, true);
+            let mut route = |rules| {
+                search.route_tasks(grid, board, rules, net, &net.routable, self.mode, self.reverse)
+            };
+            let (rules, fallback) = match self.directed {
+                Some(rules) if biased => (rules, None),
+                other => (self.rules, other),
+            };
+            let (mut paths, mut failures) = route(rules);
+            let mut directed = false;
+            if let Some(rules) = fallback
+                && failures.iter().any(|&(i, cause)| {
+                    cause == RouteFailure::ExpansionCap && matches!(net.tasks[i].goal, Goal::Pin(_))
+                })
+            {
+                let retry = route(rules);
+                if retry.0.len() > paths.len() && retry.0.len() >= net.route.paths.len() {
+                    directed = true;
+                    (paths, failures) = retry;
+                }
             }
-        }
-        let own = grid.for_net(net.id);
-        let seen = paths.iter().flat_map(Path::used).map(|id| search.cell(own, id).demand).collect();
-        search.hide(halo, false);
+            let own = grid.for_net(net.id);
+            let seen =
+                paths.iter().flat_map(Path::used).map(|id| search.cell(own, id).demand).collect();
+            search.hide(halo, false);
+            (paths, failures, seen, directed)
+        });
         let mut route = search.stamp_paths(grid, net.id, paths);
         route.failures = failures;
         Trial { route, seen, directed }
@@ -141,7 +163,7 @@ impl Solver<'_> {
             std::iter::from_fn(|| {
                 let at = next.fetch_add(1, Ordering::Relaxed);
                 let &idx = batch.get(at)?;
-                Some((at, pass.search(search, grid, board, &nets[idx], biased.contains(&idx))))
+                Some((at, pass.search(search, grid, board, nets, idx, biased.contains(&idx))))
             })
             .collect::<Vec<_>>()
         };
