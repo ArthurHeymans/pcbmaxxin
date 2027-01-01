@@ -1341,10 +1341,8 @@ impl Rules {
                 smd_via_penalty: 0,
             },
             via_cost: ViaCost::Default,
-            // A grid past MAX_HOLES is coarsened to fit before routing.
-            expansions: expansion_cap(
-                Grid::window_holes(board, pitch, board.outline).unwrap_or(grid::MAX_HOLES),
-            ),
+            // `RoutingScope` raises this for a large grid.
+            expansions: 400_000,
             tolerance: 1e-7,
         }, targets))
     }
@@ -2362,6 +2360,14 @@ fn coarsen_pitch(
 }
 
 impl RoutingScope {
+    /// The search cap follows the grid this scope builds, which can be a
+    /// window of the board or coarser than the resolved pitch.
+    fn new(board: &Board, bounds: Rect, mut rules: Rules, active_nets: Option<HashSet<u32>>) -> Self {
+        rules.expansions =
+            expansion_cap(Grid::window_holes(board, rules.pitch, bounds).unwrap_or_default());
+        Self { bounds, rules, active_nets }
+    }
+
     pub(super) fn bounds(&self) -> Rect {
         self.bounds
     }
@@ -2381,11 +2387,7 @@ impl RoutingScope {
     }
 
     pub(super) fn full(board: &Board, rules: Rules) -> Self {
-        Self {
-            bounds: board.outline,
-            rules,
-            active_nets: None,
-        }
+        Self::new(board, board.outline, rules, None)
     }
 
     /// Full-board scope that keeps the resolved pitch and `lead_phase`
@@ -2476,18 +2478,10 @@ impl RoutingScope {
         };
         for views in (1..=needed).rev() {
             if fits(rules, board.outline, views) {
-                return Some(Self {
-                    bounds: board.outline,
-                    rules: rules.clone(),
-                    active_nets: Some(active_nets),
-                });
+                return Some(Self::new(board, board.outline, rules.clone(), Some(active_nets)));
             }
             if let Some(window) = pick_window(rules, views) {
-                return Some(Self {
-                    bounds: window,
-                    rules: rules.clone(),
-                    active_nets: Some(active_nets),
-                });
+                return Some(Self::new(board, window, rules.clone(), Some(active_nets)));
             }
             let coarsened = bbox
                 .and_then(|b| pad(b, 3.).intersect(board.outline))
@@ -2495,18 +2489,10 @@ impl RoutingScope {
                 .or_else(|| rules.fit_budget(board, board.outline, views));
             if let Some(coarsened) = coarsened {
                 if fits(&coarsened, board.outline, views) {
-                    return Some(Self {
-                        bounds: board.outline,
-                        rules: coarsened,
-                        active_nets: Some(active_nets),
-                    });
+                    return Some(Self::new(board, board.outline, coarsened, Some(active_nets)));
                 }
                 if let Some(window) = pick_window(&coarsened, views) {
-                    return Some(Self {
-                        bounds: window,
-                        rules: coarsened,
-                        active_nets: Some(active_nets),
-                    });
+                    return Some(Self::new(board, window, coarsened, Some(active_nets)));
                 }
             }
         }
