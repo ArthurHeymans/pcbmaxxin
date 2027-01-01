@@ -257,7 +257,7 @@ cargo build --release
   --pitch 0.25 --drc --json
 ```
 
-Ocean strips existing tracks and vias. Use a separate output path. It negotiates the whole board: the search reserves wires on their own layers and through drills across the stack, and nets compete for space. Each round charges more for cells with repeated conflicts. The final pass only accepts uncontested paths. Rounds with many nets search up to 16 of them at once on up to eight threads. The result does not depend on the number of threads. `--rounds` sets the search limit, default 160. When 30 rounds in a row change neither the conflict count nor the total of competing nets and missing branches, the search skips ahead to the restart at round 160, or stops if that is past or beyond the limit. Feedback passes have no restart, so they stop. `--pitch` is an upper bound on the fine grid, not a promise of that exact spacing.
+Ocean strips existing tracks and vias. Use a separate output path. It negotiates the whole board: the search reserves wires on their own layers and through drills across the stack, and nets compete for space. Each round charges more for cells with repeated conflicts. The final pass only accepts uncontested paths. Rounds with many nets search up to 16 of them at once on up to eight threads. The result does not depend on the number of threads. `--rounds` sets the search limit, default 160. When 30 rounds in a row change neither the conflict count nor the total of competing nets and missing branches, the search skips ahead to the restart at round 160, or stops if that is past or beyond the limit. Feedback passes have no restart, so they stop. `--pitch` is an upper bound on the fine grid, not a promise of that exact spacing. Large boards search longer: above 8 million grid cells, the expansion limit of one search and the state limit of one joint pair search grow with the grid, up to about 2.7 million and 6 million at 16 million cells.
 
 An incomplete route is still a result. Check `failed_connections`. Ocean fails without writing a board if the layer stack is unsupported, the grid would be too large or conflicts remain after the final pass.
 
@@ -278,6 +278,12 @@ pcbmaxxin ocean board.kicad_pcb -o routed.kicad_pcb --taper-class POWER --pair-c
 `--pair-class` lays the class's differential pairs first at `diff_pair_width` and `diff_pair_gap`, then routes everything else around them. Net name suffixes decide which nets in the class form a pair. If a connection stays open, the nearest pair gives way and is routed as two signals at the class's `track_width`. An ordinary route runs only if this leaves opens or new errors, and it wins if it is cleaner. A last pass retries pairs that miss their gap or width. It keeps an edit only if KiCad reports no new finding, but it can change the shape of a pour.
 
 Check three values for each pair in `coupled`. `coupled_percent` is the share of both legs' length running parallel within 0.01 mm of the declared gap. `at_width_percent` is the share at the declared pair width. A pair routed as two signals takes the class's `track_width` instead, which can be the same number. `vias` counts each leg. A pair can end at 0% coupled. None of this computes an impedance, and stale pair defaults in an old project are taken at face value. A pairs-first route with no opens and no new errors is taken even if it has more `isolated_copper` warnings than an ordinary route would, so compare that count yourself.
+
+On a dense board, a few opens can cost nearly every pair: pairs give way, and the ordinary route wins because it connects more. `--keep-pairs` keeps every pair laid first instead. It takes the first pairs-first route with whatever opens and errors it has, and runs neither the ordinary route nor the last retry pass. Only if no pair can be laid first does the run continue as without the option. If routing around the pairs fails, so does the run, and no board is written. Check `failed_connections` and `drc`, then finish the open connections by hand or with `preview --stream`.
+
+```sh
+pcbmaxxin ocean board.kicad_pcb -o routed.kicad_pcb --pair-class USB --keep-pairs --drc
+```
 
 `widen --net +5V=0.6` and `couple --class USB` work on a board that is already routed. `couple` can move neighbouring signals and add vias to reconnect pour fragments it cut off.
 

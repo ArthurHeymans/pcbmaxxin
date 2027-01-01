@@ -413,9 +413,11 @@ fn lay(prepared: &Prepared<'_>, pairs: &[&Pair], pass: &mut Pass<'_>) -> Vec<Lai
 }
 
 /// Route the declared pairs before anything else. When a connection stays
-/// open, the pair nearest to it gives way and is routed as plain signals.
+/// open, the pair nearest to it gives way and is routed as plain signals,
+/// unless `keep` holds on to every pair and accepts the first result. Then a
+/// rest that cannot be routed is an error, not a reason to drop the pairs.
 /// Returns the board with the fewest opens, or `None` if no pair stayed.
-fn pairs_first(input: &Input, project: &Path, rounds: usize) -> Result<Option<Candidate>> {
+fn pairs_first(input: &Input, project: &Path, rounds: usize, keep: bool) -> Result<Option<Candidate>> {
     // Short pairs have the fewest ways around an obstacle.
     let span = |pair: &Pair| {
         let pads: Vec<_> = input
@@ -457,6 +459,9 @@ fn pairs_first(input: &Input, project: &Path, rounds: usize) -> Result<Option<Ca
         let fixed = laid.iter().flat_map(|p| p.ids).collect();
         let rest = match group(&mut board, &prepared.base, None, &fixed, &mut pass) {
             Ok(rest) => rest,
+            Err(e) if keep => {
+                return Err(format!("cannot route around the {} pairs laid first: {e}", laid.len()).into());
+            }
             Err(e) => {
                 eprintln!("[couple] {} pairs first: {e}", laid.len());
                 break;
@@ -480,7 +485,7 @@ fn pairs_first(input: &Input, project: &Path, rounds: usize) -> Result<Option<Ca
         if best.as_ref().is_none_or(|b| opens < b.state.checked.report.unconnected_count) {
             best = Some(Candidate { board, state, connected, missing: rest.missing });
         }
-        if blocking.is_empty() {
+        if keep || blocking.is_empty() {
             break;
         }
         laid.retain(|pair| {
@@ -497,19 +502,25 @@ fn pairs_first(input: &Input, project: &Path, rounds: usize) -> Result<Option<Ca
 /// Route a board with the declared pairs first. `ordinary` routes it without
 /// that priority. It only runs if the first result has opens or errors, and
 /// wins unless the pairs-first board is at least as clean.
+///
+/// With `keep_pairs`, a pairs-first result is taken as it is, opens and all:
+/// `ordinary` and the pass that retries single pairs only run if no pair
+/// could be laid first.
 pub fn route_pairs(
     unrouted: &Board,
     project: &Path,
     resolved: Resolved,
     classes: &[String],
     rounds: usize,
+    keep_pairs: bool,
     ordinary: impl FnOnce() -> Result<(Board, OceanSummary)>,
 ) -> Result<PairRoute> {
     let start = Instant::now();
     let input = Input::new(unrouted, project, resolved, classes, rounds)?;
-    let first = pairs_first(&input, project, rounds)?;
+    let first = pairs_first(&input, project, rounds, keep_pairs)?;
+    let kept = keep_pairs && first.is_some();
     let clean = match &first {
-        Some(c) if c.state.checked.report.unconnected_count == 0 => {
+        Some(c) if !kept && c.state.checked.report.unconnected_count == 0 => {
             let bare = {
                 let mut board = input.board.clone();
                 board.strip_routes();
@@ -520,7 +531,7 @@ pub fn route_pairs(
         _ => false,
     };
     let (board, state, summary, reaches) = match first {
-        Some(c) if clean => finish(c, &input, start),
+        Some(c) if kept || clean => finish(c, &input, start),
         first => {
             let (board, summary) = ordinary()?;
             let state = verify_local(&board, project)?;
@@ -533,7 +544,11 @@ pub fn route_pairs(
             }
         }
     };
-    let board = improve(&input, project, reload(&board, project)?, state, reaches, rounds)?;
+    let mut board = reload(&board, project)?;
+    // The retry pass routes and refills the board once per unsettled pair.
+    if !kept {
+        board = improve(&input, project, board, state, reaches, rounds)?;
+    }
     let pairs = report(&input.pairs, None, &board);
     Ok(PairRoute { board, summary, pairs })
 }
