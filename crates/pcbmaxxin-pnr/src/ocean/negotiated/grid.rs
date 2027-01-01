@@ -542,7 +542,7 @@ fn merge_views(profiles: &[(Profile, usize)], budget: usize) -> (Vec<Profile>, V
 
 /// How many views of `holes` each routing may keep at once. A large board
 /// gets a bigger total, so that it still has at least four and does not route
-/// every net at the widest class. A view takes about 24 bytes per hole.
+/// every net at the widest class. A view takes 24 to 29 bytes per hole.
 fn views_that_fit(holes: usize) -> usize {
     let budget = if holes <= LARGE_HOLES { MAX_HOLES } else { 4 * MAX_HOLES };
     budget / holes.max(1)
@@ -591,7 +591,9 @@ impl ClassViews {
 }
 
 impl Grid {
-    /// Number of complete class views that fit at this sampling pitch.
+    /// Number of class views that share `MAX_HOLES` at this sampling pitch.
+    /// Pitch selection prefers such grids to a large one, which gets the
+    /// bigger budget of `views_that_fit`.
     pub(super) fn view_capacity(board: &Board, pitch: f64) -> usize {
         Self::window_holes(board, pitch, board.outline).map_or(0, |holes| MAX_HOLES / holes)
     }
@@ -600,13 +602,15 @@ impl Grid {
     /// a tenth, or by more than the views at `coarse` already do.
     pub(super) fn keeps_classes(board: &Board, classes: Option<&NetClasses>, pitch: f64, coarse: f64) -> bool {
         let [capacity, before] = [pitch, coarse].map(|p| Self::view_capacity(board, p));
-        // A single view routes every net, Default too, at the largest
-        // dimensions. Accept that only where it is already the case.
+        // A finer pitch must not turn a small grid with classes into a large one.
         if capacity < before.clamp(1, if classes.is_some() { 2 } else { 1 }) {
             return false;
         }
         classes.is_none_or(|classes| {
-            let [next, now] = [capacity, before].map(|n| ClassViews::new_for(classes, n, None));
+            let [next, now] = [pitch, coarse].map(|p| {
+                let views = Self::window_holes(board, p, board.outline).map_or(0, views_that_fit);
+                ClassViews::new_for(classes, views, None)
+            });
             let sizes = |p: Profile| [p.width, p.gap, p.diameter];
             next.routed().zip(now.routed()).all(|((own, next), (_, now))| {
                 let limits = sizes(own).into_iter().zip(sizes(now));
@@ -1873,6 +1877,23 @@ mod tests {
         assert_eq!(views_that_fit(14_274_912), 4);
         assert_eq!(views_that_fit(LARGE_HOLES + 1), 7);
         assert_eq!(views_that_fit(MAX_HOLES), 4);
+    }
+
+    #[test]
+    fn a_finer_pitch_keeps_the_class_views_of_a_large_board() {
+        let mut board = Board::load(Path::new("tests/fixtures/rectangle.kicad_pcb")).unwrap();
+        board.outline = Rect { x0: 0., y0: 0., x1: 200., y1: 130. };
+        let profile = |width| Profile { width, diameter: 0.7, drill: 0.3, gap: 0.2 };
+        let classes = NetClasses {
+            normal: profile(0.2),
+            exceptions: [0.3, 0.5, 0.8, 1.2, 2.].iter().zip(1..).map(|(&w, id)| (id, profile(w))).collect(),
+        };
+        let keeps = |pitch, coarse| Grid::keeps_classes(&board, Some(&classes), pitch, coarse);
+        // Six layers: room for every class at 0.135 mm, for only three at 0.105 mm.
+        assert!(!keeps(0.105, 0.135));
+        assert!(keeps(0.134, 0.135));
+        // A small board stays small.
+        assert!(!keeps(0.135, 0.15));
     }
 
     #[test]
