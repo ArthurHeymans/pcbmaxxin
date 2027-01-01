@@ -453,7 +453,11 @@ fn step_from_indices(nx: usize, area: usize, a: usize, b: usize) -> Option<Step>
     Step::canonical(a, b, dx, dy)
 }
 
+/// Most holes (cells on all routing layers) one routing view may have.
 pub(super) const MAX_HOLES: usize = 16_000_000;
+/// A view with more holes than this leaves no room for a second one in
+/// `MAX_HOLES`, and its board counts as large.
+pub(super) const LARGE_HOLES: usize = MAX_HOLES / 2;
 pub(super) const MAX_LAYERS: usize = 31;
 
 fn grid_dims(
@@ -534,6 +538,14 @@ fn merge_views(profiles: &[(Profile, usize)], budget: usize) -> (Vec<Profile>, V
     }
     views.reverse();
     (views, of)
+}
+
+/// How many views of `holes` each routing may keep at once. A large board
+/// gets a bigger total, so that it still has at least four and does not route
+/// every net at the widest class. A view takes about 24 bytes per hole.
+fn views_that_fit(holes: usize) -> usize {
+    let budget = if holes <= LARGE_HOLES { MAX_HOLES } else { 4 * MAX_HOLES };
+    budget / holes.max(1)
 }
 
 /// The class profiles with their net counts, and the view each one routes
@@ -675,22 +687,12 @@ impl Grid {
                 .assigned()
                 .filter(|&(id, _)| active.is_none_or(|set| set.contains(&id)))
         };
-        let top = active_assigned().fold(classes.normal, |p, (_, e)| p.max(e));
         let mut grid = Self::build(board, rules, Some(classes.normal), layers, region, deadline)?;
-        // A grid too large for one bank per class routes every net with
-        // the largest active class dimensions.
-        if grid.holes > MAX_HOLES / 2 {
-            eprintln!(
-                "[grid] {} cells exceeds 8M multi-view cap; falling back to widest class (w={:.3} gap={:.3})",
-                grid.holes, top.width, top.gap
-            );
-            return Self::build(board, rules, Some(top), grid.layers, region, deadline);
-        }
         // Bound total cell count. If every class cannot have its own view,
         // merge neighbours. Each net takes the view its class was merged
         // into, never the default.
         let ClassViews { profiles, views, of } =
-            ClassViews::new_for(classes, MAX_HOLES / grid.holes, active);
+            ClassViews::new_for(classes, views_that_fit(grid.holes), active);
         for profile in views {
             let view =
                 Self::build(board, rules, Some(profile), grid.layers.clone(), region, deadline)?;
@@ -1859,6 +1861,18 @@ mod tests {
         let (views, of) = merge_views(&busy, 3);
         assert_eq!(of, [0, 0, 1, 1, 2]);
         assert_eq!(views.iter().map(|v| v.width).collect::<Vec<_>>(), [0.325, 0.4, 0.5]);
+    }
+
+    #[test]
+    fn large_boards_keep_class_views() {
+        // Small boards share MAX_HOLES as before.
+        assert_eq!(views_that_fit(1_000_000), 16);
+        assert_eq!(views_that_fit(LARGE_HOLES), 2);
+        // A 222 x 130 mm four-signal-layer grid at 0.09 mm has room for
+        // Default and three classes instead of one shared view.
+        assert_eq!(views_that_fit(14_274_912), 4);
+        assert_eq!(views_that_fit(LARGE_HOLES + 1), 7);
+        assert_eq!(views_that_fit(MAX_HOLES), 4);
     }
 
     #[test]
