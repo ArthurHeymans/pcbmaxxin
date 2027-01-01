@@ -367,7 +367,7 @@ pub(in crate::ocean::negotiated) fn leads(
         return false;
     }
     let layers = solver.grid.layers.clone();
-    let polygons = grid::polygon_boxes(board, rules.pitch);
+    let polygons = grid::polygon_boxes(board);
     let around = widen::Surroundings::new(board, rules);
     let mut space: Option<widen::SegmentSpace<'_>> = None;
     let mut placed = Vec::<PlacedRef>::new();

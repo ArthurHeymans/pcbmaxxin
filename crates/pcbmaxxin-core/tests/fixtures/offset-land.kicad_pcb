@@ -1,0 +1,266 @@
+(kicad_pcb
+	(version 20260206)
+	(generator "pcbnew")
+	(generator_version "10.0")
+	(general
+		(thickness 1.6)
+		(legacy_teardrops no)
+	)
+	(paper "A4")
+	(layers
+		(0 "F.Cu" signal)
+		(2 "B.Cu" signal)
+		(25 "Edge.Cuts" user)
+		(27 "Margin" user)
+		(31 "F.CrtYd" user "F.Courtyard")
+		(29 "B.CrtYd" user "B.Courtyard")
+	)
+	(setup
+		(pad_to_mask_clearance 0)
+		(allow_soldermask_bridges_in_footprints no)
+		(tenting
+			(front yes)
+			(back yes)
+		)
+		(covering
+			(front no)
+			(back no)
+		)
+		(plugging
+			(front no)
+			(back no)
+		)
+		(capping no)
+		(filling no)
+		(pcbplotparams
+			(layerselection 0x00000000_00000000_55555555_5755f5ff)
+			(plot_on_all_layers_selection 0x00000000_00000000_00000000_00000000)
+			(disableapertmacros no)
+			(usegerberextensions no)
+			(usegerberattributes yes)
+			(usegerberadvancedattributes yes)
+			(creategerberjobfile yes)
+			(dashed_line_dash_ratio 12)
+			(dashed_line_gap_ratio 3)
+			(svgprecision 4)
+			(plotframeref no)
+			(mode 1)
+			(useauxorigin no)
+			(pdf_front_fp_property_popups yes)
+			(pdf_back_fp_property_popups yes)
+			(pdf_metadata yes)
+			(pdf_single_document no)
+			(dxfpolygonmode yes)
+			(dxfimperialunits yes)
+			(dxfusepcbnewfont yes)
+			(psnegative no)
+			(psa4output no)
+			(plot_black_and_white yes)
+			(sketchpadsonfab no)
+			(plotpadnumbers no)
+			(hidednponfab no)
+			(sketchdnponfab yes)
+			(crossoutdnponfab yes)
+			(subtractmaskfromsilk no)
+			(outputformat 1)
+			(mirror no)
+			(drillshape 1)
+			(scaleselection 1)
+			(outputdirectory "")
+		)
+	)
+	(footprint "OffsetRing"
+		(layer "F.Cu")
+		(uuid "0b8f1e63-2c1e-4d0a-9c59-1f6c2a7e0001")
+		(at 8 10)
+		(property "Reference" "H1"
+			(at 0 -4.5 0)
+			(layer "F.SilkS")
+			(uuid "0b8f1e63-2c1e-4d0a-9c59-1f6c2a7e0002")
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Value" ""
+			(at 0 0 0)
+			(layer "F.Fab")
+			(uuid "6eadd615-5581-4f5e-9aeb-0110aab67922")
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Datasheet" ""
+			(at 0 0 0)
+			(layer "F.Fab")
+			(hide yes)
+			(uuid "30ddf4d2-421f-4bc1-8aed-70b0d72952e3")
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Description" ""
+			(at 0 0 0)
+			(layer "F.Fab")
+			(hide yes)
+			(uuid "3433986d-7072-4ace-89a0-e077295296d2")
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(duplicate_pad_numbers_are_jumpers no)
+		(pad "1" smd custom
+			(at 2.425 0)
+			(size 2 0.65)
+			(drill
+				(offset 3 0)
+			)
+			(layers "F.Cu" "F.Mask")
+			(net "GND")
+			(options
+				(clearance outline)
+				(anchor circle)
+			)
+			(primitives
+				(gr_line
+					(start 0 0)
+					(end 0 -0.95)
+					(width 0.1)
+				)
+			)
+			(uuid "0b8f1e63-2c1e-4d0a-9c59-1f6c2a7e0004")
+		)
+		(embedded_fonts no)
+	)
+	(footprint "TestPoint"
+		(layer "F.Cu")
+		(uuid "0b8f1e63-2c1e-4d0a-9c59-1f6c2a7e0005")
+		(at 13.425 4.5)
+		(property "Reference" "TP1"
+			(at 0 -1.5 0)
+			(layer "F.SilkS")
+			(uuid "0b8f1e63-2c1e-4d0a-9c59-1f6c2a7e0006")
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Value" ""
+			(at 0 0 0)
+			(layer "F.Fab")
+			(uuid "be118522-d3fb-414b-8a0b-34ddae04a695")
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Datasheet" ""
+			(at 0 0 0)
+			(layer "F.Fab")
+			(hide yes)
+			(uuid "ad271054-d0c4-4c5f-b872-cef4b5d0a57f")
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Description" ""
+			(at 0 0 0)
+			(layer "F.Fab")
+			(hide yes)
+			(uuid "b1f5a461-09e5-42c3-9f97-788472fb5bc7")
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(duplicate_pad_numbers_are_jumpers no)
+		(pad "1" smd circle
+			(at 0 0)
+			(size 0.6 0.6)
+			(layers "F.Cu" "F.Mask")
+			(net "SIG")
+			(uuid "0b8f1e63-2c1e-4d0a-9c59-1f6c2a7e0007")
+		)
+		(embedded_fonts no)
+	)
+	(footprint "TestPoint"
+		(layer "F.Cu")
+		(uuid "0b8f1e63-2c1e-4d0a-9c59-1f6c2a7e0008")
+		(at 13.425 15.5)
+		(property "Reference" "TP2"
+			(at 0 -1.5 0)
+			(layer "F.SilkS")
+			(uuid "0b8f1e63-2c1e-4d0a-9c59-1f6c2a7e0009")
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Value" ""
+			(at 0 0 0)
+			(layer "F.Fab")
+			(uuid "110b551b-5437-4157-8b55-830a7aaf7881")
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Datasheet" ""
+			(at 0 0 0)
+			(layer "F.Fab")
+			(hide yes)
+			(uuid "7875c49f-6e11-4c58-b4d9-1b1773ad85bc")
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Description" ""
+			(at 0 0 0)
+			(layer "F.Fab")
+			(hide yes)
+			(uuid "240d9b88-1432-4dfa-9f8a-f6b56419b4a0")
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(duplicate_pad_numbers_are_jumpers no)
+		(pad "1" smd circle
+			(at 0 0)
+			(size 0.6 0.6)
+			(layers "F.Cu" "F.Mask")
+			(net "SIG")
+			(uuid "0b8f1e63-2c1e-4d0a-9c59-1f6c2a7e000a")
+		)
+		(embedded_fonts no)
+	)
+	(gr_rect
+		(start 2 3)
+		(end 26 17)
+		(stroke
+			(width 0.1)
+			(type default)
+		)
+		(fill no)
+		(layer "Edge.Cuts")
+		(uuid "0b8f1e63-2c1e-4d0a-9c59-1f6c2a7e000b")
+	)
+	(embedded_fonts no)
+)

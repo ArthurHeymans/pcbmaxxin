@@ -181,9 +181,10 @@ fn tie_ends(board: &Board, layer: &str, rect: Rect) -> Option<[TieEnd; 2]> {
     None
 }
 
-// A custom land with a tiny anchor is not symmetric about its pin.
-// Keep the anchor as the terminal but center the keepout on the polygon.
-pub(super) fn polygon_boxes(board: &Board, pitch: f64) -> std::collections::BTreeMap<(usize, usize), Rect> {
+// A custom land need not be symmetric about its pin. Keep the anchor as the
+// terminal but put the keepout around the anchor and the drawn copper. Lands
+// with other primitives keep the symmetric bound of `polygon_half_size`.
+pub(super) fn polygon_boxes(board: &Board) -> std::collections::BTreeMap<(usize, usize), Rect> {
     use kiutils_sexpr::{Atom, Node};
     fn text(n: &Node) -> Option<&str> {
         match n {
@@ -202,55 +203,69 @@ pub(super) fn polygon_boxes(board: &Board, pitch: f64) -> std::collections::BTre
             _ => None,
         })
     }
+    fn point(n: &[Node]) -> Option<Point> {
+        let x = text(n.get(1)?)?.parse::<f64>().ok()?;
+        let y = text(n.get(2)?)?.parse::<f64>().ok()?;
+        (x.is_finite() && y.is_finite()).then_some((x, y))
+    }
     fn bounds(pad: &[Node], hx: f64, hy: f64) -> Option<Rect> {
-        let primitives = lists(pad, "primitives").next()?;
-        if primitives.len() != 2 {
-            return None;
-        }
-        let rect = lists(primitives, "gr_rect").next();
-        let shape = rect.or_else(|| lists(primitives, "gr_poly").next())?;
-        let half = lists(shape, "width")
-            .next()?
-            .get(1)
-            .and_then(text)?
-            .parse::<f64>()
-            .ok()?
-            * 0.5;
-        if !half.is_finite() || half < 0. {
-            return None;
-        }
+        // KiCad draws every other anchor as a circle as wide as the first size.
+        let rect = lists(pad, "options")
+            .flat_map(|o| lists(o, "anchor"))
+            .any(|a| a.get(1).and_then(text) == Some("rect"));
+        let hy = if rect { hy } else { hx };
         let mut r = Rect {
             x0: -hx,
             y0: -hy,
             x1: hx,
             y1: hy,
         };
-        let corners: Vec<_> = if rect.is_some() {
-            lists(shape, "start").chain(lists(shape, "end")).collect()
-        } else {
-            let pts = lists(shape, "pts").next()?;
-            let corners: Vec<_> = lists(pts, "xy").collect();
-            if corners.len() < 3 || corners.len() + 1 != pts.len() {
+        // The first item is the `primitives` keyword.
+        for node in lists(pad, "primitives").next()?.iter().skip(1) {
+            let Node::List { items: shape, .. } = node else {
+                return None;
+            };
+            let half = lists(shape, "width")
+                .next()?
+                .get(1)
+                .and_then(text)?
+                .parse::<f64>()
+                .ok()?
+                * 0.5;
+            if !half.is_finite() || half < 0. {
                 return None;
             }
-            corners
-        };
-        for xy in &corners {
-            let x = text(xy.get(1)?)?.parse::<f64>().ok()?;
-            let y = text(xy.get(2)?)?.parse::<f64>().ok()?;
-            if !x.is_finite() || !y.is_finite() {
-                return None;
+            let mut cover = |(x, y): Point, reach: f64| {
+                r.x0 = r.x0.min(x - reach);
+                r.x1 = r.x1.max(x + reach);
+                r.y0 = r.y0.min(y - reach);
+                r.y1 = r.y1.max(y + reach);
+            };
+            let find = |key| lists(shape, key).next().and_then(point);
+            match shape.first().and_then(text)? {
+                "gr_rect" | "gr_line" => {
+                    cover(find("start")?, half);
+                    cover(find("end")?, half);
+                }
+                "gr_circle" => {
+                    let (x, y) = find("center")?;
+                    let (u, v) = find("end")?;
+                    cover((x, y), (x - u).hypot(y - v) + half);
+                }
+                "gr_poly" => {
+                    let pts = lists(shape, "pts").next()?;
+                    // An arc inside the outline can leave the hull of its corners.
+                    if lists(pts, "xy").count() + 1 != pts.len() {
+                        return None;
+                    }
+                    for xy in lists(pts, "xy") {
+                        cover(point(xy)?, half);
+                    }
+                }
+                _ => return None,
             }
-            r.x0 = r.x0.min(x - half);
-            r.x1 = r.x1.max(x + half);
-            r.y0 = r.y0.min(y - half);
-            r.y1 = r.y1.max(y + half);
         }
-        (corners.len() >= 2).then_some(r)
-    }
-    // Rectangles extend one side of a land of any size, as on QFN corner pins.
-    fn has_rect(pad: &[Node]) -> bool {
-        lists(pad, "primitives").any(|p| lists(p, "gr_rect").next().is_some())
+        Some(r)
     }
     let mut boxes = std::collections::BTreeMap::new();
     let Some(Node::List { items, .. }) = board.doc.cst().nodes.first() else {
@@ -287,21 +302,26 @@ pub(super) fn polygon_boxes(board: &Board, pitch: f64) -> std::collections::BTre
             if raw.get(1).and_then(text) != Some(p.name.as_str()) {
                 continue;
             }
+            // Moves the copper, but not the position, of any pad.
+            let offset =
+                lists(raw, "drill").flat_map(|d| lists(d, "offset")).next().and_then(point);
             if !p.thru_hole
-                && (p.size_x.max(p.size_y) < pitch || has_rect(raw))
                 && raw.get(3).and_then(text) == Some("custom")
-                && let Some(rect) = bounds(raw, p.size_x * 0.5, p.size_y * 0.5)
+                && let Some(r) = bounds(raw, p.size_x * 0.5, p.size_y * 0.5)
             {
-                boxes.insert((fi, pi), rect);
+                let (ox, oy) = offset.unwrap_or_default();
+                boxes.insert(
+                    (fi, pi),
+                    Rect {
+                        x0: r.x0 + ox,
+                        y0: r.y0 + oy,
+                        x1: r.x1 + ox,
+                        y1: r.y1 + oy,
+                    },
+                );
             } else if p.thru_hole
                 && raw.get(3).and_then(text) != Some("custom")
-                && let Some(offset) = lists(raw, "drill")
-                    .flat_map(|d| lists(d, "offset"))
-                    .next()
-                && let (Some(ox), Some(oy)) = (
-                    offset.get(1).and_then(text).and_then(|s| s.parse::<f64>().ok()),
-                    offset.get(2).and_then(text).and_then(|s| s.parse::<f64>().ok()),
-                )
+                && let Some((ox, oy)) = offset
             {
                 let (dx, dy) = lists(raw, "rect_delta")
                     .next()
@@ -895,7 +915,7 @@ impl Grid {
         let via = profile.diameter / 2.;
         let clr = rules.clearance;
         let bit_all = (1u32 << grid.layers.len()) - 1;
-        let boxes = polygon_boxes(board, pitch);
+        let boxes = polygon_boxes(board);
         for (fi, fp) in board.footprints.iter().enumerate() {
             if expired() {
                 return None;
@@ -1831,11 +1851,34 @@ mod tests {
     use std::path::Path;
 
     #[test]
+    fn a_ring_land_blocks_only_the_ring() {
+        // A solder nut's ring, anchored on one side of it. A box symmetric
+        // about the anchor reached 4.85 mm past the far side of the ring.
+        let file = Path::new("../pcbmaxxin-core/tests/fixtures/ring-land.kicad_pcb");
+        let board = Board::load(file).unwrap();
+        let r = polygon_boxes(&board)[&(0, 1)];
+        for (got, want) in [r.x0, r.y0, r.x1, r.y1].into_iter().zip([-5.175, -2.75, 0.325, 2.75]) {
+            assert!((got - want).abs() < 1e-9, "{r:?}");
+        }
+    }
+
+    #[test]
+    fn a_keepout_covers_an_offset_land_and_its_round_anchor() {
+        // A 2 x 0.65 mm pad with a circle anchor. KiCad 10.0.8 plots a 2 mm
+        // disk with its center 3 mm to the right of the pad position.
+        let file = Path::new("../pcbmaxxin-core/tests/fixtures/offset-land.kicad_pcb");
+        let r = polygon_boxes(&Board::load(file).unwrap())[&(0, 0)];
+        for (got, want) in [r.x0, r.y0, r.x1, r.y1].into_iter().zip([2., -1., 4., 1.]) {
+            assert!((got - want).abs() < 1e-9, "{r:?}");
+        }
+    }
+
+    #[test]
     fn a_rectangular_toe_blocks_only_its_own_side() {
         // A box symmetric about the pin would cover the channel of pad 9.
         let file = Path::new("../pcbmaxxin-core/tests/fixtures/rect-land.kicad_pcb");
         let board = Board::load(file).unwrap();
-        let boxes = polygon_boxes(&board, 0.07);
+        let boxes = polygon_boxes(&board);
         assert_eq!(boxes.len(), 1);
         let r = boxes[&(0, 1)];
         assert_eq!([r.x0, r.y0, r.x1, r.y1], [-0.3, -0.5, 0.3, 0.15]);
