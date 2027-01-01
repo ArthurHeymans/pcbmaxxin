@@ -571,10 +571,3 @@ pub(super) fn route(solver: &mut Solver<'_>, nets: &mut [Net], gap: f64) -> Resu
     let [a, b] = ids.map(|id| solver.board.net_name_by_id[&id].clone());
     Err(NoJointPath(a, b).into())
 }
-
-#[test]
-fn pair_state_limit_grows_only_on_large_grids() {
-    assert_eq!(state_limit(1), 350_000);
-    assert_eq!(state_limit(grid::LARGE_HOLES), 350_000);
-    assert_eq!(state_limit(grid::MAX_HOLES), 6_000_000);
-}

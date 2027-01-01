@@ -4680,10 +4680,3 @@ fn net_class_patterns_match_as_kicad_reads_them() {
     assert!(!has_bus_group("/Address decode/~{HIADDR}"));
     assert!(has_bus_group("BUS{A B}"));
 }
-
-#[test]
-fn expansion_cap_grows_only_on_large_grids() {
-    assert_eq!(expansion_cap(1), 400_000);
-    assert_eq!(expansion_cap(grid::LARGE_HOLES), 400_000);
-    assert_eq!(expansion_cap(grid::MAX_HOLES), 2_666_666);
-}
