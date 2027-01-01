@@ -414,7 +414,8 @@ fn lay(prepared: &Prepared<'_>, pairs: &[&Pair], pass: &mut Pass<'_>) -> Vec<Lai
 
 /// Route the declared pairs before anything else. When a connection stays
 /// open, the pair nearest to it gives way and is routed as plain signals,
-/// unless `keep` holds on to every pair and accepts the first result.
+/// unless `keep` holds on to every pair and accepts the first result. Then a
+/// rest that cannot be routed is an error, not a reason to drop the pairs.
 /// Returns the board with the fewest opens, or `None` if no pair stayed.
 fn pairs_first(input: &Input, project: &Path, rounds: usize, keep: bool) -> Result<Option<Candidate>> {
     // Short pairs have the fewest ways around an obstacle.
@@ -458,6 +459,9 @@ fn pairs_first(input: &Input, project: &Path, rounds: usize, keep: bool) -> Resu
         let fixed = laid.iter().flat_map(|p| p.ids).collect();
         let rest = match group(&mut board, &prepared.base, None, &fixed, &mut pass) {
             Ok(rest) => rest,
+            Err(e) if keep => {
+                return Err(format!("cannot route around the {} pairs laid first: {e}", laid.len()).into());
+            }
             Err(e) => {
                 eprintln!("[couple] {} pairs first: {e}", laid.len());
                 break;
