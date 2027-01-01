@@ -279,6 +279,12 @@ pcbmaxxin ocean board.kicad_pcb -o routed.kicad_pcb --taper-class POWER --pair-c
 
 Check three values for each pair in `coupled`. `coupled_percent` is the share of both legs' length running parallel within 0.01 mm of the declared gap. `at_width_percent` is the share at the declared pair width. A pair routed as two signals takes the class's `track_width` instead, which can be the same number. `vias` counts each leg. A pair can end at 0% coupled. None of this computes an impedance, and stale pair defaults in an old project are taken at face value. A pairs-first route with no opens and no new errors is taken even if it has more `isolated_copper` warnings than an ordinary route would, so compare that count yourself.
 
+On a dense board, a few opens can cost nearly every pair: pairs give way, and the ordinary route wins because it connects more. `--keep-pairs` keeps every pair laid first instead. It takes the first pairs-first route with whatever opens and errors it has, and runs neither the ordinary route nor the last retry pass. Only if no pair can be laid first does the run continue as without the option. Check `failed_connections` and `drc`, then finish the open connections by hand or with `preview --stream`.
+
+```sh
+pcbmaxxin ocean board.kicad_pcb -o routed.kicad_pcb --pair-class USB --keep-pairs --drc
+```
+
 `widen --net +5V=0.6` and `couple --class USB` work on a board that is already routed. `couple` can move neighbouring signals and add vias to reconnect pour fragments it cut off.
 
 `repair-planes` can add tracks and through vias to join copper islands or restore missing thermal spokes after a KiCad refill. When KiCad identifies a zone, the thermal repair targets that zone's filled copper, even if another zone on the same net overlaps it.

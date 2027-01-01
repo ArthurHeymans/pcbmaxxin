@@ -175,6 +175,10 @@ enum Cmd {
         /// class's pair width and gap. Repeat for more classes.
         #[arg(long, value_name = "CLASS", conflicts_with_all = ["quality", "checkpoint", "resume", "knobs", "pair_gap", "auto_feedback", "plane_feedback"])]
         pair_class: Vec<String>,
+        /// Keep every pair --pair-class lays first, even if that leaves more
+        /// connections open, and skip the passes that would trade pairs away.
+        #[arg(long, requires = "pair_class")]
+        keep_pairs: bool,
         /// Saved KiCad refill for locating zone-to-zone opens in the report.
         #[arg(long, requires = "plane_feedback")]
         plane_snapshot: Option<PathBuf>,
@@ -785,6 +789,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             pair_gap,
             taper_class,
             pair_class,
+            keep_pairs,
             plane_snapshot,
             escape_shift_mm,
             drc,
@@ -887,7 +892,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     Ok((board, summary))
                 };
                 let resolved = Resolved { knobs: knobs.clone(), rules: rules.clone(), targets: targets.clone() };
-                let run = route_pairs(&board, &board_path, resolved, &pair_class, rounds, ordinary)?;
+                let run = route_pairs(&board, &board_path, resolved, &pair_class, rounds, keep_pairs, ordinary)?;
                 board = run.board;
                 coupled = run.pairs;
                 run.summary
@@ -1081,4 +1086,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keep_pairs_needs_a_pair_class() {
+        let ocean = ["pcbmaxxin", "ocean", "in.kicad_pcb", "-o", "out.kicad_pcb", "--keep-pairs"];
+        assert!(Cli::try_parse_from(ocean).is_err());
+        assert!(Cli::try_parse_from(ocean.into_iter().chain(["--pair-class", "USB"])).is_ok());
+    }
 }
