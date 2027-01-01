@@ -209,6 +209,11 @@ pub(super) fn polygon_boxes(board: &Board) -> std::collections::BTreeMap<(usize,
         (x.is_finite() && y.is_finite()).then_some((x, y))
     }
     fn bounds(pad: &[Node], hx: f64, hy: f64) -> Option<Rect> {
+        // KiCad draws every other anchor as a circle as wide as the first size.
+        let rect = lists(pad, "options")
+            .flat_map(|o| lists(o, "anchor"))
+            .any(|a| a.get(1).and_then(text) == Some("rect"));
+        let hy = if rect { hy } else { hx };
         let mut r = Rect {
             x0: -hx,
             y0: -hy,
@@ -297,20 +302,26 @@ pub(super) fn polygon_boxes(board: &Board) -> std::collections::BTreeMap<(usize,
             if raw.get(1).and_then(text) != Some(p.name.as_str()) {
                 continue;
             }
+            // Moves the copper, but not the position, of any pad.
+            let offset =
+                lists(raw, "drill").flat_map(|d| lists(d, "offset")).next().and_then(point);
             if !p.thru_hole
                 && raw.get(3).and_then(text) == Some("custom")
-                && let Some(rect) = bounds(raw, p.size_x * 0.5, p.size_y * 0.5)
+                && let Some(r) = bounds(raw, p.size_x * 0.5, p.size_y * 0.5)
             {
-                boxes.insert((fi, pi), rect);
+                let (ox, oy) = offset.unwrap_or_default();
+                boxes.insert(
+                    (fi, pi),
+                    Rect {
+                        x0: r.x0 + ox,
+                        y0: r.y0 + oy,
+                        x1: r.x1 + ox,
+                        y1: r.y1 + oy,
+                    },
+                );
             } else if p.thru_hole
                 && raw.get(3).and_then(text) != Some("custom")
-                && let Some(offset) = lists(raw, "drill")
-                    .flat_map(|d| lists(d, "offset"))
-                    .next()
-                && let (Some(ox), Some(oy)) = (
-                    offset.get(1).and_then(text).and_then(|s| s.parse::<f64>().ok()),
-                    offset.get(2).and_then(text).and_then(|s| s.parse::<f64>().ok()),
-                )
+                && let Some((ox, oy)) = offset
             {
                 let (dx, dy) = lists(raw, "rect_delta")
                     .next()
@@ -1847,6 +1858,17 @@ mod tests {
         let board = Board::load(file).unwrap();
         let r = polygon_boxes(&board)[&(0, 1)];
         for (got, want) in [r.x0, r.y0, r.x1, r.y1].into_iter().zip([-5.175, -2.75, 0.325, 2.75]) {
+            assert!((got - want).abs() < 1e-9, "{r:?}");
+        }
+    }
+
+    #[test]
+    fn a_keepout_covers_an_offset_land_and_its_round_anchor() {
+        // A 2 x 0.65 mm pad with a circle anchor. KiCad 10.0.8 plots a 2 mm
+        // disk with its center 3 mm to the right of the pad position.
+        let file = Path::new("../pcbmaxxin-core/tests/fixtures/offset-land.kicad_pcb");
+        let r = polygon_boxes(&Board::load(file).unwrap())[&(0, 0)];
+        for (got, want) in [r.x0, r.y0, r.x1, r.y1].into_iter().zip([2., -1., 4., 1.]) {
             assert!((got - want).abs() < 1e-9, "{r:?}");
         }
     }
