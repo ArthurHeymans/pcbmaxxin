@@ -492,6 +492,13 @@ const DETOURS: &[Detour] = &[
     },
 ];
 
+/// Cells one search may expand on a grid of `holes`. Routes on a large board
+/// are longer and pass more cells, so the cap grows there, to about 2.7
+/// million at `MAX_HOLES`.
+fn expansion_cap(holes: usize) -> usize {
+    (holes.saturating_sub(grid::LARGE_HOLES) / 3).max(400_000)
+}
+
 /// How a layer change is priced in search. `Default` prices a via as 2 mm of
 /// wire travel and permits post-route via reduction; `Length` honors an
 /// explicit via price without running via-reduction polish.
@@ -1334,7 +1341,10 @@ impl Rules {
                 smd_via_penalty: 0,
             },
             via_cost: ViaCost::Default,
-            expansions: 400_000,
+            // A grid past MAX_HOLES is coarsened to fit before routing.
+            expansions: expansion_cap(
+                Grid::window_holes(board, pitch, board.outline).unwrap_or(grid::MAX_HOLES),
+            ),
             tolerance: 1e-7,
         }, targets))
     }
@@ -3682,7 +3692,9 @@ impl<'a> Solver<'a> {
                     .iter()
                     .any(|&(t, cause)| t == task && cause == RouteFailure::ExpansionCap);
                 rules.expansions = if capped {
-                    (self.grid.holes * 2).min(1_600_000).max(rules.expansions)
+                    (self.grid.holes * 2)
+                        .min(4 * expansion_cap(self.grid.holes))
+                        .max(rules.expansions)
                 } else {
                     rules.expansions.div_ceil(4)
                 };
@@ -4681,4 +4693,11 @@ fn net_class_patterns_match_as_kicad_reads_them() {
     }
     assert!(!has_bus_group("/Address decode/~{HIADDR}"));
     assert!(has_bus_group("BUS{A B}"));
+}
+
+#[test]
+fn expansion_cap_grows_only_on_large_grids() {
+    assert_eq!(expansion_cap(1), 400_000);
+    assert_eq!(expansion_cap(grid::LARGE_HOLES), 400_000);
+    assert_eq!(expansion_cap(grid::MAX_HOLES), 2_666_666);
 }

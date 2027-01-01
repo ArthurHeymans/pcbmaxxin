@@ -1,6 +1,6 @@
 //! Joint search on two trace tips. Both move together on the trunk; one
 //! tip may wait at a launch or bend. Layer changes always move both tips.
-use super::super::{Grid, Path, Pin, Rules};
+use super::super::{Grid, Path, Pin, Rules, grid};
 use super::{Goal, Net, Result, Solver};
 use std::{
     cmp::Reverse,
@@ -145,6 +145,13 @@ enum Heuristic {
     Octile,
 }
 
+/// Joint states one pair search may create on a grid of `holes`. A long pair
+/// on a large board visits far more than a small board holds: up to 6 million
+/// at `MAX_HOLES`, at roughly 100 bytes each.
+fn state_limit(holes: usize) -> usize {
+    (holes.saturating_sub(grid::LARGE_HOLES) / 4 * 3).max(350_000)
+}
+
 fn search(
     solver: &Solver<'_>,
     ids: [u32; 2],
@@ -204,6 +211,7 @@ fn search(
                 0
             }
     };
+    let limit = state_limit(g.holes);
     let mut steps = Vec::new();
     let mut best = HashMap::new();
     let mut open = BinaryHeap::new();
@@ -257,7 +265,7 @@ fn search(
             eprintln!("[pair] found after {} states", steps.len());
             return Some(paths);
         }
-        if steps.len() >= 350_000 {
+        if steps.len() >= limit {
             break;
         }
         let previous = parent.map(|p| steps[p].tips);
@@ -562,4 +570,11 @@ pub(super) fn route(solver: &mut Solver<'_>, nets: &mut [Net], gap: f64) -> Resu
     }
     let [a, b] = ids.map(|id| solver.board.net_name_by_id[&id].clone());
     Err(NoJointPath(a, b).into())
+}
+
+#[test]
+fn pair_state_limit_grows_only_on_large_grids() {
+    assert_eq!(state_limit(1), 350_000);
+    assert_eq!(state_limit(grid::LARGE_HOLES), 350_000);
+    assert_eq!(state_limit(grid::MAX_HOLES), 6_000_000);
 }
