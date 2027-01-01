@@ -348,7 +348,7 @@ pub(super) fn widen_with(
         .enumerate()
         .filter(|(i, _)| !locked.contains(i))
         .collect();
-    let polygons = polygon_boxes(&board, rules.pitch);
+    let polygons = polygon_boxes(&board);
     let around = Surroundings::new(&board, rules);
     // Later nets see the widened copper of earlier ones.
     let mut edits: Vec<Edit> = Vec::new();

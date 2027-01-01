@@ -1,0 +1,98 @@
+(kicad_pcb
+	(version 20241229)
+	(generator "pcbnew")
+	(generator_version "9.0")
+	(general
+		(thickness 1.6)
+	)
+	(paper "A4")
+	(layers
+		(0 "F.Cu" signal)
+		(2 "B.Cu" signal)
+		(25 "Edge.Cuts" user)
+	)
+	(net 0 "")
+	(net 1 "GND")
+	(net 2 "SIG")
+	(footprint "SolderNut"
+		(layer "F.Cu")
+		(uuid "0b8f1e62-2c1e-4d0a-9c59-1f6c2a7e0001")
+		(at 10 10)
+		(property "Reference" "H1"
+			(at 0 -4.5 0)
+			(layer "F.SilkS")
+			(uuid "0b8f1e62-2c1e-4d0a-9c59-1f6c2a7e0002")
+		)
+		(pad "" np_thru_hole circle
+			(at 0 0)
+			(size 3.7 3.7)
+			(drill 3.7)
+			(layers "*.Cu" "*.Mask")
+			(uuid "0b8f1e62-2c1e-4d0a-9c59-1f6c2a7e0003")
+		)
+		(pad "1" smd custom
+			(at 2.425 0)
+			(size 0.65 0.65)
+			(layers "F.Cu" "F.Mask")
+			(net 1 "GND")
+			(options
+				(clearance outline)
+				(anchor circle)
+			)
+			(primitives
+				(gr_circle
+					(center -2.425 0)
+					(end 0 0)
+					(width 0.65)
+					(fill no)
+				)
+			)
+			(uuid "0b8f1e62-2c1e-4d0a-9c59-1f6c2a7e0004")
+		)
+	)
+	(footprint "TestPoint"
+		(layer "F.Cu")
+		(uuid "0b8f1e62-2c1e-4d0a-9c59-1f6c2a7e0005")
+		(at 15 10)
+		(property "Reference" "TP1"
+			(at 0 -1.5 0)
+			(layer "F.SilkS")
+			(uuid "0b8f1e62-2c1e-4d0a-9c59-1f6c2a7e0006")
+		)
+		(pad "1" smd circle
+			(at 0 0)
+			(size 0.6 0.6)
+			(layers "F.Cu" "F.Mask")
+			(net 2 "SIG")
+			(uuid "0b8f1e62-2c1e-4d0a-9c59-1f6c2a7e0007")
+		)
+	)
+	(footprint "TestPoint"
+		(layer "F.Cu")
+		(uuid "0b8f1e62-2c1e-4d0a-9c59-1f6c2a7e0008")
+		(at 22 10)
+		(property "Reference" "TP2"
+			(at 0 -1.5 0)
+			(layer "F.SilkS")
+			(uuid "0b8f1e62-2c1e-4d0a-9c59-1f6c2a7e0009")
+		)
+		(pad "1" smd circle
+			(at 0 0)
+			(size 0.6 0.6)
+			(layers "F.Cu" "F.Mask")
+			(net 2 "SIG")
+			(uuid "0b8f1e62-2c1e-4d0a-9c59-1f6c2a7e000a")
+		)
+	)
+	(gr_rect
+		(start 2 3)
+		(end 26 17)
+		(stroke
+			(width 0.1)
+			(type default)
+		)
+		(fill no)
+		(layer "Edge.Cuts")
+		(uuid "0b8f1e62-2c1e-4d0a-9c59-1f6c2a7e000b")
+	)
+)
