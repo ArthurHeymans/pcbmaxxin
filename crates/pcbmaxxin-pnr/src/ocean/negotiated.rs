@@ -779,18 +779,19 @@ impl Rules {
         if width_mm.is_none() && via.is_none() {
             return Ok(self.clone());
         }
-        let pro = project.with_extension("kicad_pro");
-        let json: serde_json::Value = if pro.try_exists()? {
-            serde_json::from_slice(&std::fs::read(pro)?)?
-        } else {
-            serde_json::Value::Null
-        };
-        let limits = &json["board"]["design_settings"]["rules"];
-        let min = |key: &str, default: f64| limits[key].as_f64().unwrap_or(default);
-        let min_width = min("min_track_width", 0.).max(min("min_connection", 0.));
-        let min_drill = min("min_through_hole_diameter", 0.3);
-        let min_ring = min("min_via_annular_width", 0.1);
-        let min_dia = min("min_via_diameter", 0.4);
+        let project_file = pcbmaxxin_core::project::ProjectFile::load_for_board(project)?;
+        let limits = project_file
+            .as_ref()
+            .map(|p| &p.board.design_settings.rules);
+        let min_width = limits
+            .and_then(|r| r.min_track_width)
+            .unwrap_or(0.)
+            .max(limits.and_then(|r| r.min_connection).unwrap_or(0.));
+        let min_drill = limits
+            .and_then(|r| r.min_through_hole_diameter)
+            .unwrap_or(0.3);
+        let min_ring = limits.and_then(|r| r.min_via_annular_width).unwrap_or(0.1);
+        let min_dia = limits.and_then(|r| r.min_via_diameter).unwrap_or(0.4);
         let width = width_mm.unwrap_or(self.width);
         let [diameter, drill] = via.unwrap_or([self.diameter, self.drill]);
         if !(0.01..=5.).contains(&width)
@@ -817,8 +818,10 @@ impl Rules {
         } else {
             Annulus::Separate
         };
-        rules.hole_clearance =
-            min("min_hole_clearance", 0.25).max(if close { rules.clearance } else { 0. });
+        rules.hole_clearance = limits
+            .and_then(|r| r.min_hole_clearance)
+            .unwrap_or(0.25)
+            .max(if close { rules.clearance } else { 0. });
         if let Some(classes) = &self.classes {
             let patch = |p: Profile| Profile {
                 width: width_mm.unwrap_or(p.width),
@@ -864,27 +867,35 @@ impl Rules {
         let inferred = matches!(source, Dimensions::FromBoard | Dimensions::Declared);
         let k = &knobs.route;
         let pro = project.with_extension("kicad_pro");
-        let json: serde_json::Value = if pro.try_exists()? {
-            serde_json::from_slice(&std::fs::read(pro)?)?
+        let (json, project_file) = if pro.try_exists()? {
+            let bytes = std::fs::read(&pro)?;
+            let json: serde_json::Value = serde_json::from_slice(&bytes)?;
+            let parsed: pcbmaxxin_core::project::ProjectFile = serde_json::from_slice(&bytes)?;
+            (json, Some(parsed))
         } else {
-            serde_json::Value::Null
+            (serde_json::Value::Null, None)
         };
-        let limits = &json["board"]["design_settings"]["rules"];
+        let limits = project_file
+            .as_ref()
+            .map(|p| &p.board.design_settings.rules);
         // Standalone boards use KiCad's default 0.20 mm width and gap.
         // Existing copper is not evidence that smaller widths are legal.
-        let standalone = !matches!(source, Dimensions::Explicit) && json.is_null();
+        let standalone = !matches!(source, Dimensions::Explicit) && project_file.is_none();
         let default_min = if standalone { 0.20 } else { 0. };
-        let min = |key: &str, default: f64| limits[key].as_f64().unwrap_or(default);
-        let min_drill = min("min_through_hole_diameter", 0.3);
-        let min_ring = min("min_via_annular_width", 0.1);
-        let min_dia = min("min_via_diameter", 0.4);
+        let min_track_width = limits.and_then(|r| r.min_track_width);
+        let min_connection = limits.and_then(|r| r.min_connection).unwrap_or(0.);
+        let min_drill = limits
+            .and_then(|r| r.min_through_hole_diameter)
+            .unwrap_or(0.3);
+        let min_ring = limits.and_then(|r| r.min_via_annular_width).unwrap_or(0.1);
+        let min_dia = limits.and_then(|r| r.min_via_diameter).unwrap_or(0.4);
         let mut width = k.trace_width_mm;
         let mut diameter = k.via_diameter_mm;
         let mut drill = k.via_drill_mm;
         if inferred {
             // One narrow neck on the input must not shrink every Default
             // track of a new route below the width its class declares.
-            if source == Dimensions::FromBoard || json.is_null() {
+            if source == Dimensions::FromBoard || project_file.is_none() {
                 for s in &board.segments {
                     if s.width >= 0.1 {
                         width = width.min(s.width);
@@ -898,7 +909,7 @@ impl Rules {
                 if v.drill >= 0.15 {
                     diameter = v.size;
                     drill = v.drill;
-                } else if v.drill > 0. && v.size >= min_dia && !json.is_null() {
+                } else if v.drill > 0. && v.size >= min_dia && project_file.is_some() {
                     // A tiny placeholder drill is not a usable through hole.
                     // Reuse the land size only, with the project drill floor
                     // and annulus check below. Never turn it into a microvia.
@@ -909,8 +920,8 @@ impl Rules {
         }
         if !matches!(source, Dimensions::Explicit) {
             width = width
-                .max(min("min_track_width", default_min))
-                .max(min("min_connection", 0.));
+                .max(min_track_width.unwrap_or(default_min))
+                .max(min_connection);
             drill = drill.max(min_drill);
             // A disabled annular-width check is not permission to emit
             // a via with no copper ring after raising the drill floor.
@@ -923,7 +934,7 @@ impl Rules {
             || !(0.01..=5.).contains(&k.clearance_mm)
             || requested_pitch <= 0.
             || !requested_pitch.is_finite()
-            || width < min("min_track_width", 0.)
+            || width < min_track_width.unwrap_or(0.)
             || drill < min_drill
             || diameter <= drill
             || diameter < min_dia
@@ -931,14 +942,18 @@ impl Rules {
         {
             return Err(format!(
                 "invalid routing dimensions or dimensions below fabrication limits: requested width {width}, via {diameter}/{drill} mm; minimum width {}, via {min_dia}, drill {min_drill}, annular ring {min_ring} mm",
-                min("min_track_width", 0.)
+                min_track_width.unwrap_or(0.)
             ).into());
         }
         let has_custom_dru = project.with_extension("kicad_dru").try_exists()?;
-        let floor = min("min_clearance", default_min);
+        let floor = limits
+            .and_then(|r| r.min_clearance)
+            .unwrap_or(default_min);
         let ring = if min_ring > 0. { min_ring } else { 0.1 };
         let gap = k.clearance_mm.max(floor);
-        let fab_min_width = min("min_track_width", default_min).max(min("min_connection", 0.));
+        let fab_min_width = min_track_width
+            .unwrap_or(default_min)
+            .max(min_connection);
         // Zero project minima disable KiCad's checks; keep safe fabrication
         // floors so neither dense-array fitting nor trapped leads emit
         // unmanufacturable tracks or microvias.
@@ -1021,8 +1036,8 @@ impl Rules {
             let drill = rule("via_drill", drill).max(min_drill);
             Profile {
                 width: rule("track_width", width)
-                    .max(min("min_track_width", 0.))
-                    .max(min("min_connection", 0.))
+                    .max(min_track_width.unwrap_or(0.))
+                    .max(min_connection)
                     .max(0.01),
                 diameter: rule("via_diameter", diameter)
                     .max(min_dia)
@@ -1331,9 +1346,15 @@ impl Rules {
             drill,
             // Keep copper at least a clearance from the outline even when
             // the project disables its edge check.
-            edge: min("min_copper_edge_clearance", 0.5).max(normal.gap),
-            hole_clearance: min("min_hole_clearance", 0.25).max(if close { clearance } else { 0. }),
-            drill_spacing: min("min_hole_to_hole", 0.25),
+            edge: limits
+                .and_then(|r| r.min_copper_edge_clearance)
+                .unwrap_or(0.5)
+                .max(normal.gap),
+            hole_clearance: limits
+                .and_then(|r| r.min_hole_clearance)
+                .unwrap_or(0.25)
+                .max(if close { clearance } else { 0. }),
+            drill_spacing: limits.and_then(|r| r.min_hole_to_hole).unwrap_or(0.25),
             pitch,
             search: SearchCosts {
                 weight: 12,

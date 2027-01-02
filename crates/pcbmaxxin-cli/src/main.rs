@@ -293,17 +293,23 @@ fn single_class_knobs(
         route.via_diameter_mm = preferred(class.via_diameter, route.via_diameter_mm);
         route.clearance_mm = preferred(class.clearance, route.clearance_mm);
     }
-    let width = rules.min_track_width.max(rules.min_connection);
+    let width = rules
+        .min_track_width
+        .unwrap_or_default()
+        .max(rules.min_connection.unwrap_or_default());
     let gap = project
         .net_settings
         .classes
         .iter()
         .filter_map(|c| c.clearance)
-        .fold(rules.min_clearance, f64::max);
-    let drill = route.via_drill_mm.max(rules.min_through_hole_diameter);
+        .fold(rules.min_clearance.unwrap_or_default(), f64::max);
+    let drill = route
+        .via_drill_mm
+        .max(rules.min_through_hole_diameter.unwrap_or_default());
     let diameter = rules
         .min_via_diameter
-        .max(drill + 2.0 * rules.min_via_annular_width);
+        .unwrap_or_default()
+        .max(drill + 2.0 * rules.min_via_annular_width.unwrap_or_default());
     if explicit.is_some()
         && (route.trace_width_mm < width
             || route.clearance_mm < gap

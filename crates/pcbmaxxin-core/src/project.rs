@@ -28,12 +28,15 @@ pub struct ProjectDesignSettings {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct ProjectRules {
-    pub min_track_width: f64,
-    pub min_connection: f64,
-    pub min_clearance: f64,
-    pub min_through_hole_diameter: f64,
-    pub min_via_diameter: f64,
-    pub min_via_annular_width: f64,
+    pub min_track_width: Option<f64>,
+    pub min_connection: Option<f64>,
+    pub min_clearance: Option<f64>,
+    pub min_through_hole_diameter: Option<f64>,
+    pub min_via_diameter: Option<f64>,
+    pub min_via_annular_width: Option<f64>,
+    pub min_hole_clearance: Option<f64>,
+    pub min_hole_to_hole: Option<f64>,
+    pub min_copper_edge_clearance: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
