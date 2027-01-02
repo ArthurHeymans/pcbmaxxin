@@ -327,11 +327,9 @@ pub(super) fn fit(
                             .iter()
                             .chain(&right[1..right.len() - 1])
                             .all(clear)
-                            || left.iter().any(|a| {
-                                right
-                                    .iter()
-                                    .any(|b| separation(a, b) + 1e-7 < coupled)
-                            })
+                            || left
+                                .iter()
+                                .any(|a| right.iter().any(|b| separation(a, b) + 1e-7 < coupled))
                         {
                             continue;
                         }

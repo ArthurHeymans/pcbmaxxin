@@ -179,7 +179,10 @@ impl Snapshot {
     fn validate(&self, board: &Board, key: &str) -> Result<()> {
         if self.key != key
             || self.positions.len() != board.footprints.len()
-            || self.positions.iter().any(|&(x, y)| !x.is_finite() || !y.is_finite())
+            || self
+                .positions
+                .iter()
+                .any(|&(x, y)| !x.is_finite() || !y.is_finite())
         {
             return Err("board, rules, settings or binary changed".into());
         }
@@ -204,8 +207,7 @@ impl Snapshot {
                 || !v.size.is_finite()
                 || v.drill <= 0.
                 || v.size <= v.drill
-        })
-            || self.summary.total_segments != self.tracks.len()
+        }) || self.summary.total_segments != self.tracks.len()
             || self
                 .summary
                 .signal_vias

@@ -158,10 +158,7 @@ impl OctiChain {
             if segs.last().is_some_and(|last| last.heading == h) {
                 continue;
             }
-            segs.push(OctiSeg {
-                heading: h,
-                offset,
-            });
+            segs.push(OctiSeg { heading: h, offset });
         }
 
         if segs.is_empty() {

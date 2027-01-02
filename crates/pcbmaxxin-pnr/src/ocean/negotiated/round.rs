@@ -59,7 +59,15 @@ impl Pass<'_> {
         let (paths, failures, seen, directed) = search.with_tolls(rivals, |search| {
             search.hide(halo, true);
             let mut route = |rules| {
-                search.route_tasks(grid, board, rules, net, &net.routable, self.mode, self.reverse)
+                search.route_tasks(
+                    grid,
+                    board,
+                    rules,
+                    net,
+                    &net.routable,
+                    self.mode,
+                    self.reverse,
+                )
             };
             let (rules, fallback) = match self.directed {
                 Some(rules) if biased => (rules, None),
@@ -79,14 +87,21 @@ impl Pass<'_> {
                 }
             }
             let own = grid.for_net(net.id);
-            let seen =
-                paths.iter().flat_map(Path::used).map(|id| search.cell(own, id).demand).collect();
+            let seen = paths
+                .iter()
+                .flat_map(Path::used)
+                .map(|id| search.cell(own, id).demand)
+                .collect();
             search.hide(halo, false);
             (paths, failures, seen, directed)
         });
         let mut route = search.stamp_paths(grid, net.id, paths);
         route.failures = failures;
-        Trial { route, seen, directed }
+        Trial {
+            route,
+            seen,
+            directed,
+        }
     }
 }
 
@@ -105,7 +120,9 @@ impl Solver<'_> {
         let mut queue: VecDeque<usize> = order
             .iter()
             .copied()
-            .filter(|&i| nets[i].is_contested() || nets[i].route.paths.len() != nets[i].routable.len())
+            .filter(|&i| {
+                nets[i].is_contested() || nets[i].route.paths.len() != nets[i].routable.len()
+            })
             .collect();
         let size = (queue.len() / SHARE).clamp(1, BATCH);
         while !queue.is_empty() {
@@ -118,13 +135,20 @@ impl Solver<'_> {
                 let cells = &self.grid.for_net(net.id).cells;
                 // Nothing precedes the first net of a batch, so it always
                 // commits and the queue shrinks.
-                let crowded = trial.route.used().zip(&trial.seen).any(|(id, &d)| cells[id].demand > d);
+                let crowded = trial
+                    .route
+                    .used()
+                    .zip(&trial.seen)
+                    .any(|(id, &d)| cells[id].demand > d);
                 if crowded {
                     again.push(idx);
                 } else if trial.route.paths.len() >= net.route.paths.len() {
                     if trial.directed {
                         biased.insert(idx);
-                        eprintln!("[negotiate] directed retry improved {}", self.board.net_name_by_id[&net.id]);
+                        eprintln!(
+                            "[negotiate] directed retry improved {}",
+                            self.board.net_name_by_id[&net.id]
+                        );
                     }
                     net.route = trial.route;
                 }
@@ -163,15 +187,20 @@ impl Solver<'_> {
             std::iter::from_fn(|| {
                 let at = next.fetch_add(1, Ordering::Relaxed);
                 let &idx = batch.get(at)?;
-                Some((at, pass.search(search, grid, board, nets, idx, biased.contains(&idx))))
+                Some((
+                    at,
+                    pass.search(search, grid, board, nets, idx, biased.contains(&idx)),
+                ))
             })
             .collect::<Vec<_>>()
         };
         let mut trials: Vec<_> = if threads == 1 {
             work(&mut self.search)
         } else {
-            let mut searches: Vec<_> =
-                std::iter::once(&mut self.search).chain(helpers).take(threads).collect();
+            let mut searches: Vec<_> = std::iter::once(&mut self.search)
+                .chain(helpers)
+                .take(threads)
+                .collect();
             searches.par_iter_mut().flat_map_iter(|s| work(s)).collect()
         };
         trials.sort_unstable_by_key(|(at, _)| *at);

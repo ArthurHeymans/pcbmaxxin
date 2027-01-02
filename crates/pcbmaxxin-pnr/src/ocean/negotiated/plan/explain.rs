@@ -37,8 +37,8 @@ pub(super) fn probe(input: &Path, mut board: Board, net: &str, layers: &[String]
     board.strip_nets(&HashSet::from([id]))?;
     let scope = super::super::RoutingScope::for_task(&board, &rules, HashSet::from([id]), None)
         .ok_or("unsupported layer stack or grid too large")?;
-    let mut solver = Solver::new_in(&board, &scope, None)
-        .ok_or("unsupported layer stack or grid too large")?;
+    let mut solver =
+        Solver::new_in(&board, &scope, None).ok_or("unsupported layer stack or grid too large")?;
     solver.grid.seal_forbidden();
     for layer in layers {
         if !solver.grid.layers.contains(layer) {

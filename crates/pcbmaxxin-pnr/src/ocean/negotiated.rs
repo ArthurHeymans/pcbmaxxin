@@ -2,20 +2,19 @@
 //! of lattice resources they reserve. A round revisits only competing nets.
 //! Temporary overlap is allowed during search, never during legalization.
 pub mod checkpoint;
-mod netclass;
-mod rules;
 mod custom;
 mod escape;
 mod grid;
 pub(super) mod islands;
 mod local;
+mod netclass;
 pub mod plan;
 pub mod quality;
 mod round;
+mod rules;
 mod search;
 mod toll;
 mod widen;
-pub use widen::{Targets, Widened, widen};
 use super::{Board, Circuit, Knobs, OceanSummary, Pin2Pin, TrackSegment, Via};
 pub use escape::shift_passives;
 use grid::{CopperRef, Grid, Resource, Step};
@@ -26,6 +25,7 @@ use pcbmaxxin_core::{
 use search::{Mode, ProbeCosts, ProbePolicy, RouteFailure, Search};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::Instant;
+pub use widen::{Targets, Widened, widen};
 
 type Point = (f64, f64);
 
@@ -43,13 +43,12 @@ enum SearchOrder {
     EscapeDenseArray,
 }
 
+pub(super) use netclass::Profile;
 use netclass::{NetClasses, PairClass, PairClasses};
 #[cfg(test)]
 use netclass::{has_bus_group, net_selector};
-pub(super) use netclass::Profile;
 pub use rules::Rules;
 pub(super) use rules::{PadExits, PlanePolicy, ViaCost};
-
 
 // Retry increasingly direct escapes through the remaining signal layers.
 // Weights are in tenths. Via costs are equivalent wire lengths in mm.
@@ -622,9 +621,12 @@ impl Net {
     }
 
     pub(super) fn used_leads(&self) -> impl Iterator<Item = &quality::access::Lead> {
-        self.leads
-            .iter()
-            .filter(|lead| self.route.paths.iter().any(|p| p.nodes.contains(&lead.node)))
+        self.leads.iter().filter(|lead| {
+            self.route
+                .paths
+                .iter()
+                .any(|p| p.nodes.contains(&lead.node))
+        })
     }
 
     pub(super) fn extend_used_leads(&self, tracks: &mut Vec<TrackSegment>) {
@@ -649,12 +651,7 @@ use pcbmaxxin_core::geometry::{
 /// True when two copper pads of the same footprint physically touch or overlap.
 /// Uses exact rounded-OBB distance to avoid false positives on diagonal round
 /// pads (e.g. BGA balls) and false negatives on crossing rotated lands.
-fn pads_overlap(
-    ca: Point,
-    a: &pcbmaxxin_core::Pad,
-    cb: Point,
-    b: &pcbmaxxin_core::Pad,
-) -> bool {
+fn pads_overlap(ca: Point, a: &pcbmaxxin_core::Pad, cb: Point, b: &pcbmaxxin_core::Pad) -> bool {
     if (ca.0 - cb.0).hypot(ca.1 - cb.1) < 1e-6 {
         return true;
     }
@@ -822,9 +819,11 @@ fn selected_requests(
                     cell,
                     mask: pin_mask,
                 };
-                let better = best_pin.as_ref().is_none_or(|&(b_ok, b_layers, b_area, _)| {
-                    (ok, pin_mask.count_ones(), area_score) > (b_ok, b_layers, b_area)
-                });
+                let better = best_pin
+                    .as_ref()
+                    .is_none_or(|&(b_ok, b_layers, b_area, _)| {
+                        (ok, pin_mask.count_ones(), area_score) > (b_ok, b_layers, b_area)
+                    });
                 if better {
                     best_pin = Some((ok, pin_mask.count_ones(), area_score, candidate));
                 }
@@ -1005,10 +1004,19 @@ fn coarsen_pitch(
 impl RoutingScope {
     /// The search cap follows the grid this scope builds, which can be a
     /// window of the board or coarser than the resolved pitch.
-    fn new(board: &Board, bounds: Rect, mut rules: Rules, active_nets: Option<HashSet<u32>>) -> Self {
+    fn new(
+        board: &Board,
+        bounds: Rect,
+        mut rules: Rules,
+        active_nets: Option<HashSet<u32>>,
+    ) -> Self {
         rules.expansions =
             expansion_cap(Grid::window_holes(board, rules.pitch, bounds).unwrap_or_default());
-        Self { bounds, rules, active_nets }
+        Self {
+            bounds,
+            rules,
+            active_nets,
+        }
     }
 
     pub(super) fn bounds(&self) -> Rect {
@@ -1039,7 +1047,10 @@ impl RoutingScope {
         if Grid::window_holes(board, rules.pitch, board.outline).is_some() {
             return Some(Self::full(board, rules.clone()));
         }
-        Some(Self::full(board, rules.fit_budget(board, board.outline, 1)?))
+        Some(Self::full(
+            board,
+            rules.fit_budget(board, board.outline, 1)?,
+        ))
     }
 
     /// Selective task scope bounded by the active nets' pads (and optional
@@ -1121,7 +1132,12 @@ impl RoutingScope {
         };
         for views in (1..=needed).rev() {
             if fits(rules, board.outline, views) {
-                return Some(Self::new(board, board.outline, rules.clone(), Some(active_nets)));
+                return Some(Self::new(
+                    board,
+                    board.outline,
+                    rules.clone(),
+                    Some(active_nets),
+                ));
             }
             if let Some(window) = pick_window(rules, views) {
                 return Some(Self::new(board, window, rules.clone(), Some(active_nets)));
@@ -1132,7 +1148,12 @@ impl RoutingScope {
                 .or_else(|| rules.fit_budget(board, board.outline, views));
             if let Some(coarsened) = coarsened {
                 if fits(&coarsened, board.outline, views) {
-                    return Some(Self::new(board, board.outline, coarsened, Some(active_nets)));
+                    return Some(Self::new(
+                        board,
+                        board.outline,
+                        coarsened,
+                        Some(active_nets),
+                    ));
                 }
                 if let Some(window) = pick_window(&coarsened, views) {
                     return Some(Self::new(board, window, coarsened, Some(active_nets)));
@@ -1223,9 +1244,15 @@ impl<'a> Solver<'a> {
         reverse: bool,
         rules: &Rules,
     ) -> NetRoute {
-        let (paths, failures) = self
-            .search
-            .route_tasks(&self.grid, self.board, rules, net, &net.routable, mode, reverse);
+        let (paths, failures) = self.search.route_tasks(
+            &self.grid,
+            self.board,
+            rules,
+            net,
+            &net.routable,
+            mode,
+            reverse,
+        );
         let mut route = self.stamp_paths(net.id, paths);
         route.failures = failures;
         route
@@ -1289,9 +1316,12 @@ impl<'a> Solver<'a> {
         for (idx, net) in nets.iter_mut().enumerate() {
             loop {
                 let id = net.id;
-                if !net.route.paths.iter().any(|p| {
-                    self.grid.for_net(id).path_clips(&p.nodes)
-                }) {
+                if !net
+                    .route
+                    .paths
+                    .iter()
+                    .any(|p| self.grid.for_net(id).path_clips(&p.nodes))
+                {
                     break;
                 }
                 let mut mask = ProbeCosts::new(self.grid.for_net(id));
@@ -1357,7 +1387,11 @@ impl<'a> Solver<'a> {
                         .copied()
                         .filter(|(t, _)| !replace_tasks.contains(t))
                         .collect();
-                    failures.extend(replace_tasks.iter().map(|&t| (t, RouteFailure::KeepoutDrop)));
+                    failures.extend(
+                        replace_tasks
+                            .iter()
+                            .map(|&t| (t, RouteFailure::KeepoutDrop)),
+                    );
                     net.route = self.stamp_paths(id, paths);
                     net.route.failures = failures;
                 }
@@ -1832,7 +1866,13 @@ impl<'a> Solver<'a> {
         let mut flat_rounds = 0usize;
         let mut schedule = first..rounds;
         while let Some(round) = schedule.next() {
-            if self.search.deadline.is_some_and(|end| Instant::now() >= end) { break; }
+            if self
+                .search
+                .deadline
+                .is_some_and(|end| Instant::now() >= end)
+            {
+                break;
+            }
             if round == RESTART && matches!(phase, Phase::Initial | Phase::Quality) {
                 self.restart(nets, &saved);
                 tolls.clear();
@@ -1865,7 +1905,9 @@ impl<'a> Solver<'a> {
                         overlap += 1;
                         for cells in self.grid.banks_mut() {
                             let c = &mut cells[id];
-                            c.history = c.history.max(c.history.saturating_add(increment).min(grid::MAX_HISTORY));
+                            c.history = c
+                                .history
+                                .max(c.history.saturating_add(increment).min(grid::MAX_HISTORY));
                         }
                     }
                 }
@@ -2819,13 +2861,13 @@ fn route_automatic_pass(
 ) -> Result<(local::Candidate, f64, bool), Box<dyn std::error::Error>> {
     use super::planes::repair_checked;
     let start = Instant::now();
-    let scope = RoutingScope::for_board(board, rules)
-        .ok_or("unsupported layer stack or grid too large")?;
+    let scope =
+        RoutingScope::for_board(board, rules).ok_or("unsupported layer stack or grid too large")?;
     let rules = scope.rules();
     let mut verification_ms = 0.;
     let (seed, high_plane_cost) = {
-        let mut initial =
-            Solver::new_in(board, &scope, None).ok_or("unsupported layer stack or grid too large")?;
+        let mut initial = Solver::new_in(board, &scope, None)
+            .ok_or("unsupported layer stack or grid too large")?;
         let high_plane_cost = initial.grid.has_high_plane_cost();
         let mut nets = requests(&initial.grid, board, rules);
         quality::access::leads(
@@ -2892,9 +2934,13 @@ fn route_automatic_pass(
     let mut best: Option<local::Candidate> = None;
     for pass in 0..3 {
         let mut trial = board.clone();
-        let Some((summary, nets)) =
-            solve(&mut trial, rules, rounds, Run::Board(&feedback, Some(&seed)), custom)
-        else {
+        let Some((summary, nets)) = solve(
+            &mut trial,
+            rules,
+            rounds,
+            Run::Board(&feedback, Some(&seed)),
+            custom,
+        ) else {
             break;
         };
         routing_ms += summary.total_ms;
@@ -2978,7 +3024,10 @@ pub fn route_project(
     project: &std::path::Path,
 ) -> Result<Option<OceanSummary>, Box<dyn std::error::Error>> {
     let custom = custom::Spacing::load(board, project)?;
-    Ok(solve(board, rules, rounds, Run::Board(feedback, None), &custom).map(|(summary, _)| summary))
+    Ok(
+        solve(board, rules, rounds, Run::Board(feedback, None), &custom)
+            .map(|(summary, _)| summary),
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -3229,12 +3278,20 @@ fn tiny_tapeout_full_width_pad_access() {
     let trapped: usize = nets.iter().map(|n| n.tasks.len() - n.routable.len()).sum();
     assert_eq!(trapped, 0);
     for (name, width) in [("uio0", 0.245), ("+3V3", 0.25), ("GND", 0.25)] {
-        let n = nets.iter().find(|n| board.net_name_by_id[&n.id] == name).unwrap();
+        let n = nets
+            .iter()
+            .find(|n| board.net_name_by_id[&n.id] == name)
+            .unwrap();
         assert_eq!(solver.grid.for_net(n.id).profile.width, width);
     }
     solver.compete(&mut nets, 1, Phase::Quality);
     for net in nets {
-        assert_eq!(net.route.paths.len(), net.tasks.len(), "{}", board.net_name_by_id[&net.id]);
+        assert_eq!(
+            net.route.paths.len(),
+            net.tasks.len(),
+            "{}",
+            board.net_name_by_id[&net.id]
+        );
     }
 }
 
@@ -3245,8 +3302,18 @@ fn net_in_several_classes_takes_the_highest_ranked_width() {
         "/tests/fixtures/bl616-vdd33.kicad_pcb"
     )))
     .unwrap();
-    let net = board.nets.iter().find(|n| n.name.contains("VDD33")).unwrap().id;
-    let normal = Profile { width: 0.25, diameter: 0.6, drill: 0.3, gap: 0.2 };
+    let net = board
+        .nets
+        .iter()
+        .find(|n| n.name.contains("VDD33"))
+        .unwrap()
+        .id;
+    let normal = Profile {
+        width: 0.25,
+        diameter: 0.6,
+        drill: 0.3,
+        gap: 0.2,
+    };
     let width = |classes: serde_json::Value| {
         let settings = serde_json::json!({
             "meta": {"version": 4},
@@ -3260,10 +3327,13 @@ fn net_in_several_classes_takes_the_highest_ranked_width() {
             width: c["track_width"].as_f64().unwrap_or(normal.width),
             ..normal
         };
-        let classes = NetClasses::resolve(&board, &settings, normal, class, &[]).unwrap().classes;
+        let classes = NetClasses::resolve(&board, &settings, normal, class, &[])
+            .unwrap()
+            .classes;
         classes.exception(net).unwrap_or(normal).width
     };
-    let rail = |priority| serde_json::json!({"name": "Rail", "track_width": 0.5, "priority": priority});
+    let rail =
+        |priority| serde_json::json!({"name": "Rail", "track_width": 0.5, "priority": priority});
     let fine = serde_json::json!({"name": "Fine", "track_width": 0.1525, "priority": 1});
     // Both narrower and wider than Default, in either order.
     assert_eq!(width(serde_json::json!([rail(2), fine])), 0.1525);
@@ -3296,7 +3366,11 @@ fn net_class_patterns_match_as_kicad_reads_them() {
         ("/CPU/~{RESET}", "/CPU/~{RESET}", true),
         ("/CPU/~{RESET}", "/CPU/~{RST}", false),
         ("/Clocks & CRTC/~{3CY}", "/Clocks & CRTC/~{3CY}", true),
-        ("/Address decode/~{HIADDR}", "/Address decode/~{HIADDR}", true),
+        (
+            "/Address decode/~{HIADDR}",
+            "/Address decode/~{HIADDR}",
+            true,
+        ),
         ("HT", "HT2", false),
         // Tiny Tapeout uses numbered signals and a hierarchy prefix.
         (r"uio\d+", "uio7", true),

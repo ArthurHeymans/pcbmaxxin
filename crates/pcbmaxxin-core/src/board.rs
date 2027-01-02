@@ -576,7 +576,9 @@ impl Board {
                         .unwrap_or(side);
                     PadCopper::Smd(face)
                 };
-                let cst_net = fp_cst_nets.and_then(|v| v.get(pad_idx)).and_then(Option::as_ref);
+                let cst_net = fp_cst_nets
+                    .and_then(|v| v.get(pad_idx))
+                    .and_then(Option::as_ref);
                 let net_id = if let Some(PadNet::Quoted(name)) = cst_net {
                     intern_net(name)?
                 } else if let Some(code) = p.net.as_ref().and_then(|n| n.code) {
@@ -603,10 +605,7 @@ impl Board {
                     heatsink: p.property.as_deref() == Some("pad_prop_heatsink"),
                     mask_margin: p.solder_mask_margin.unwrap_or_default(),
                     clearance: p.clearance.or(fp_clearance).unwrap_or_default(),
-                    polygon_half_size: custom
-                        .get(&(index, pad_idx))
-                        .copied()
-                        .unwrap_or_default(),
+                    polygon_half_size: custom.get(&(index, pad_idx)).copied().unwrap_or_default(),
                     rot_deg: pad_rot,
                     net_id,
                     copper,
@@ -1437,7 +1436,13 @@ impl Board {
                             .ok_or_else(mismatch)?;
                         let layer = field("layer").and_then(atom_str).ok_or_else(mismatch)?;
                         let mut chords = Vec::new();
-                        append_arc(&mut chords, COPPER_SAGITTA_MM, point("start")?, point("mid")?, point("end")?);
+                        append_arc(
+                            &mut chords,
+                            COPPER_SAGITTA_MM,
+                            point("start")?,
+                            point("mid")?,
+                            point("end")?,
+                        );
                         // Inflate by the chord error on both sides. These are
                         // search obstacles only; save keeps the original arc.
                         arc_obstacles.extend(chords.into_iter().map(|(x0, y0, x1, y1)| {
@@ -1543,9 +1548,10 @@ impl Board {
                             .and_then(|src| src.rotation)
                             .unwrap_or_default();
                         let rot_delta = fp.rot_deg - orig_rot;
-                        let moved_or_rotated = self.doc.ast().footprints.get(fp_idx).is_none_or(|src| {
-                            src.at != Some([fp.x, fp.y]) || rot_delta.abs() > 1e-6
-                        });
+                        let moved_or_rotated =
+                            self.doc.ast().footprints.get(fp_idx).is_none_or(|src| {
+                                src.at != Some([fp.x, fp.y]) || rot_delta.abs() > 1e-6
+                            });
                         if (!matches!(self.copper_edit, CopperEdit::Selected(_))
                             || moved_or_rotated)
                             && let Some(at_span) = find_child(node, "at").map(node_span)
@@ -1565,14 +1571,26 @@ impl Board {
                         // KiCad stores pad rotations in absolute world degrees, so rotating a
                         // footprint must also shift each pad's `(at x y [rot])`.
                         if rot_delta.abs() > 1e-6
-                            && let Node::List { items: fp_items, .. } = node
+                            && let Node::List {
+                                items: fp_items, ..
+                            } = node
                         {
                             for pad_items in children(fp_items, "pad") {
-                                if let Some(pad_at) = pad_items.iter().find(|c| list_head(c) == Some("at"))
-                                    && let Node::List { items: at_items, span: pad_at_span } = pad_at
+                                if let Some(pad_at) =
+                                    pad_items.iter().find(|c| list_head(c) == Some("at"))
+                                    && let Node::List {
+                                        items: at_items,
+                                        span: pad_at_span,
+                                    } = pad_at
                                     && let (Some(px), Some(py)) = (
-                                        at_items.get(1).and_then(atom_str).and_then(|s| s.parse::<f64>().ok()),
-                                        at_items.get(2).and_then(atom_str).and_then(|s| s.parse::<f64>().ok()),
+                                        at_items
+                                            .get(1)
+                                            .and_then(atom_str)
+                                            .and_then(|s| s.parse::<f64>().ok()),
+                                        at_items
+                                            .get(2)
+                                            .and_then(atom_str)
+                                            .and_then(|s| s.parse::<f64>().ok()),
                                     )
                                 {
                                     let orig_pad_rot = at_items
@@ -1759,12 +1777,7 @@ impl Pour {
     /// Only edges crossing a scanline contribute, including those of cutouts.
     pub fn rasterize(&self, origin: (f64, f64), pitch: f64, width: usize, pixels: &mut [bool]) {
         let (x0, y0) = origin;
-        if width == 0
-            || !pitch.is_finite()
-            || pitch <= 0.
-            || !x0.is_finite()
-            || !y0.is_finite()
-        {
+        if width == 0 || !pitch.is_finite() || pitch <= 0. || !x0.is_finite() || !y0.is_finite() {
             return;
         }
         let height = pixels.len() / width;
@@ -1928,8 +1941,10 @@ mod tests {
     #[test]
     fn kicad10_quoted_numeric_net_names_share_one_id_and_reject_negative_codes() {
         let load_str = |name: &str, text: &str| {
-            let path = std::env::temp_dir()
-                .join(format!("pcbmaxxin-test-{}-{name}.kicad_pcb", std::process::id()));
+            let path = std::env::temp_dir().join(format!(
+                "pcbmaxxin-test-{}-{name}.kicad_pcb",
+                std::process::id()
+            ));
             std::fs::write(&path, text).unwrap();
             let result = Board::load(&path);
             let _ = std::fs::remove_file(&path);
@@ -2016,7 +2031,11 @@ mod tests {
             layer: "F.Cu".into(),
             priority: 0,
             rules: ZoneRules::default(),
-            contours: vec![vec![(f64::NAN, 0.0), (f64::INFINITY, 5.0), (5.0, f64::NEG_INFINITY)]],
+            contours: vec![vec![
+                (f64::NAN, 0.0),
+                (f64::INFINITY, 5.0),
+                (5.0, f64::NEG_INFINITY),
+            ]],
         };
         bad_pour.rasterize((0.0, 0.0), 1.0, 10, &mut pixels);
         assert_eq!(pixels, snapshot);

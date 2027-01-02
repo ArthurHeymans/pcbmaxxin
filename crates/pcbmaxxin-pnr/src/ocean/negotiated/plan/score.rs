@@ -1,9 +1,9 @@
 //! Copper inventory, not an electrical pass/fail score. Compare by net name
 //! and geometry, independent of UUIDs, segment direction and net numbering.
 mod geom;
-use geom::{Point, is_bend};
 #[cfg(kani)]
 use geom::delta;
+use geom::{Point, is_bend};
 
 use pcbmaxxin_core::Board;
 use serde::Serialize;
@@ -259,7 +259,10 @@ mod proofs {
         let b: i64 = kani::any();
         let (s, mag) = delta(a, b);
         assert!(s == 1 || s == -1);
-        assert_eq!(i128::from(s) * i128::from(mag), i128::from(a) - i128::from(b));
+        assert_eq!(
+            i128::from(s) * i128::from(mag),
+            i128::from(a) - i128::from(b)
+        );
         let (sr, magr) = delta(b, a);
         assert_eq!(mag, magr);
         if a != b {

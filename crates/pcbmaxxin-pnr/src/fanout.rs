@@ -146,67 +146,74 @@ pub fn run_template_fanout(board: &Board, knobs: &Knobs) -> FanoutResult {
             && y <= board.outline.y1 - m
     };
 
-    let via_clear = |x: f64, y: f64, net_id: u32, placed_vias: &[Via], placed_segs: &[TrackSegment]| -> bool {
-        if !in_board(x, y, 0.55 + via_r) {
-            return false;
-        }
-        if board
-            .edge_cuts
-            .iter()
-            .any(|&(ax, ay, bx, by)| point_segment_distance((x, y), (ax, ay), (bx, by)) < 0.52 + via_r)
-        {
-            return false;
-        }
-        if placed_vias
-            .iter()
-            .chain(board.vias.iter())
-            .any(|v| (v.x - x).hypot(v.y - y) < via_r + 0.5 * v.size + clr + 0.02)
-        {
-            return false;
-        }
-        if placed_segs
-            .iter()
-            .chain(board.segments.iter())
-            .any(|s| s.net_id != net_id && point_segment_distance((x, y), (s.x0, s.y0), (s.x1, s.y1)) < via_r + 0.5 * s.width + clr + 0.02)
-        {
-            return false;
-        }
-        let env = AABB::from_corners([x - via_pad_clr, y - via_pad_clr], [x + via_pad_clr, y + via_pad_clr]);
-        for o in tree.locate_in_envelope_intersecting(env) {
-            if o.net_id == net_id {
-                continue;
-            }
-            let dx = ((o.x0 - x).max(x - o.x1) + o.radius).max(0.0);
-            let dy = ((o.y0 - y).max(y - o.y1) + o.radius).max(0.0);
-            let dist = dx.hypot(dy) - o.radius;
-            if dist < via_pad_clr {
+    let via_clear =
+        |x: f64, y: f64, net_id: u32, placed_vias: &[Via], placed_segs: &[TrackSegment]| -> bool {
+            if !in_board(x, y, 0.55 + via_r) {
                 return false;
             }
-        }
-        true
-    };
+            if board.edge_cuts.iter().any(|&(ax, ay, bx, by)| {
+                point_segment_distance((x, y), (ax, ay), (bx, by)) < 0.52 + via_r
+            }) {
+                return false;
+            }
+            if placed_vias
+                .iter()
+                .chain(board.vias.iter())
+                .any(|v| (v.x - x).hypot(v.y - y) < via_r + 0.5 * v.size + clr + 0.02)
+            {
+                return false;
+            }
+            if placed_segs.iter().chain(board.segments.iter()).any(|s| {
+                s.net_id != net_id
+                    && point_segment_distance((x, y), (s.x0, s.y0), (s.x1, s.y1))
+                        < via_r + 0.5 * s.width + clr + 0.02
+            }) {
+                return false;
+            }
+            let env = AABB::from_corners(
+                [x - via_pad_clr, y - via_pad_clr],
+                [x + via_pad_clr, y + via_pad_clr],
+            );
+            for o in tree.locate_in_envelope_intersecting(env) {
+                if o.net_id == net_id {
+                    continue;
+                }
+                let dx = ((o.x0 - x).max(x - o.x1) + o.radius).max(0.0);
+                let dy = ((o.y0 - y).max(y - o.y1) + o.radius).max(0.0);
+                let dist = dx.hypot(dy) - o.radius;
+                if dist < via_pad_clr {
+                    return false;
+                }
+            }
+            true
+        };
 
-    let seg_clear_with_vias = |x0: f64, y0: f64, x1: f64, y1: f64, net_id: u32, layer_name: &str, lbit: u32, placed_vias: &[Via], placed_segs: &[TrackSegment]| -> bool {
+    let seg_clear_with_vias = |x0: f64,
+                               y0: f64,
+                               x1: f64,
+                               y1: f64,
+                               net_id: u32,
+                               layer_name: &str,
+                               lbit: u32,
+                               placed_vias: &[Via],
+                               placed_segs: &[TrackSegment]|
+     -> bool {
         if !in_board(x1, y1, 0.55 + 0.5 * tw) {
             return false;
         }
-        if placed_vias
-            .iter()
-            .chain(board.vias.iter())
-            .any(|v| v.net_id != net_id && point_segment_distance((v.x, v.y), (x0, y0), (x1, y1)) < 0.5 * v.size + seg_clr + 0.02)
-        {
+        if placed_vias.iter().chain(board.vias.iter()).any(|v| {
+            v.net_id != net_id
+                && point_segment_distance((v.x, v.y), (x0, y0), (x1, y1))
+                    < 0.5 * v.size + seg_clr + 0.02
+        }) {
             return false;
         }
-        if placed_segs
-            .iter()
-            .chain(board.segments.iter())
-            .any(|s| {
-                s.net_id != net_id
-                    && s.layer == layer_name
-                    && segment_segment_distance((x0, y0), (x1, y1), (s.x0, s.y0), (s.x1, s.y1))
-                        < 0.5 * s.width + seg_clr
-            })
-        {
+        if placed_segs.iter().chain(board.segments.iter()).any(|s| {
+            s.net_id != net_id
+                && s.layer == layer_name
+                && segment_segment_distance((x0, y0), (x1, y1), (s.x0, s.y0), (s.x1, s.y1))
+                    < 0.5 * s.width + seg_clr
+        }) {
             return false;
         }
         let env = AABB::from_corners(
@@ -255,12 +262,10 @@ pub fn run_template_fanout(board: &Board, knobs: &Knobs) -> FanoutResult {
             ];
             let pad_layer_name = &layers[pad_layer];
             let zone_hit_other_layer = |x: f64, y: f64| -> bool {
-                board
-                    .pours
-                    .get(&pad.net_id)
-                    .is_some_and(|zs| zs.iter().any(|z| {
-                        z.layer != *pad_layer_name && z.contains_disk(x, y, via_r)
-                    }))
+                board.pours.get(&pad.net_id).is_some_and(|zs| {
+                    zs.iter()
+                        .any(|z| z.layer != *pad_layer_name && z.contains_disk(x, y, via_r))
+                })
             };
             let mut best_cand: Option<(f64, f64, f64)> = None;
             for dist in [0.56, 0.65, 0.90, 1.15, 1.45, 1.80] {
@@ -269,11 +274,22 @@ pub fn run_template_fanout(board: &Board, knobs: &Knobs) -> FanoutResult {
                     let vy = wy + dy * dist;
                     if zone_hit_other_layer(vx, vy)
                         && via_clear(vx, vy, pad.net_id, &vias, &segments)
-                        && seg_clear_with_vias(wx, wy, vx, vy, pad.net_id, pad_layer_name, lbit, &vias, &segments)
+                        && seg_clear_with_vias(
+                            wx,
+                            wy,
+                            vx,
+                            vy,
+                            pad.net_id,
+                            pad_layer_name,
+                            lbit,
+                            &vias,
+                            &segments,
+                        )
                     {
                         // Prefer placing the power via on the open side away from nearby foreign pads!
                         let probe = 1.6;
-                        let env = AABB::from_corners([vx - probe, vy - probe], [vx + probe, vy + probe]);
+                        let env =
+                            AABB::from_corners([vx - probe, vy - probe], [vx + probe, vy + probe]);
                         let mut min_clr = probe;
                         for o in tree.locate_in_envelope_intersecting(env) {
                             if o.net_id == pad.net_id {
@@ -362,11 +378,18 @@ pub fn run_template_fanout(board: &Board, knobs: &Knobs) -> FanoutResult {
         };
         let is_bga = interior_balls >= 12;
         if is_bga {
-            let uniq_x: HashSet<i32> = smd_coords.iter().map(|&(x, _)| (x * 10.0).round() as i32).collect();
+            let uniq_x: HashSet<i32> = smd_coords
+                .iter()
+                .map(|&(x, _)| (x * 10.0).round() as i32)
+                .collect();
             // Estimate BGA ball pitch from sorted unique X coordinates.
             let mut xs: Vec<f64> = uniq_x.iter().map(|&v| v as f64 / 10.0).collect();
             xs.sort_by(|a, b| a.total_cmp(b));
-            let mut diffs: Vec<f64> = xs.windows(2).map(|w| w[1] - w[0]).filter(|&d| (0.35..=1.5).contains(&d)).collect();
+            let mut diffs: Vec<f64> = xs
+                .windows(2)
+                .map(|w| w[1] - w[0])
+                .filter(|&d| (0.35..=1.5).contains(&d))
+                .collect();
             diffs.sort_by(|a, b| a.total_cmp(b));
             let bga_pitch = diffs.get(diffs.len() / 2).copied().unwrap_or(0.80);
             let half_p = 0.5 * bga_pitch;
@@ -400,7 +423,17 @@ pub fn run_template_fanout(board: &Board, knobs: &Knobs) -> FanoutResult {
                     let vx = wx + dx * half_p;
                     let vy = wy + dy * half_p;
                     if via_clear(vx, vy, pad.net_id, &all_placed_vias, &segments)
-                        && seg_clear_with_vias(wx, wy, vx, vy, pad.net_id, &layers[pad_layer], lbit, &all_placed_vias, &segments)
+                        && seg_clear_with_vias(
+                            wx,
+                            wy,
+                            vx,
+                            vy,
+                            pad.net_id,
+                            &layers[pad_layer],
+                            lbit,
+                            &all_placed_vias,
+                            &segments,
+                        )
                     {
                         segments.push(TrackSegment {
                             x0: wx,
@@ -470,7 +503,17 @@ pub fn run_template_fanout(board: &Board, knobs: &Knobs) -> FanoutResult {
                 let len = 0.5 * pad_long + extra;
                 let ex = wx + ux * len;
                 let ey = wy + uy * len;
-                if seg_clear_with_vias(wx, wy, ex, ey, pad.net_id, &layers[pad_layer], lbit, &all_placed_vias, &segments) {
+                if seg_clear_with_vias(
+                    wx,
+                    wy,
+                    ex,
+                    ey,
+                    pad.net_id,
+                    &layers[pad_layer],
+                    lbit,
+                    &all_placed_vias,
+                    &segments,
+                ) {
                     segments.push(TrackSegment {
                         x0: wx,
                         y0: wy,
@@ -510,7 +553,17 @@ pub fn run_template_fanout(board: &Board, knobs: &Knobs) -> FanoutResult {
                         let vx = wx + dx * dist;
                         let vy = wy + dy * dist;
                         if via_clear(vx, vy, pad.net_id, &all_placed_vias, &segments)
-                            && seg_clear_with_vias(wx, wy, vx, vy, pad.net_id, &layers[pad_layer], lbit, &all_placed_vias, &segments)
+                            && seg_clear_with_vias(
+                                wx,
+                                wy,
+                                vx,
+                                vy,
+                                pad.net_id,
+                                &layers[pad_layer],
+                                lbit,
+                                &all_placed_vias,
+                                &segments,
+                            )
                         {
                             let v = Via {
                                 x: vx,

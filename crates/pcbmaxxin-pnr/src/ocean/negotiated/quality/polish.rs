@@ -100,7 +100,9 @@ impl State {
     fn exchange_limit(&self, base_mm: f64, saved: usize) -> f64 {
         match self.policy {
             Policy::WholeBoard { .. } => self.room.min(5. * saved as f64),
-            Policy::PerVia { mm_per_via, .. } => (mm_per_via * saved as f64).min(base_mm * 2. + 10.),
+            Policy::PerVia { mm_per_via, .. } => {
+                (mm_per_via * saved as f64).min(base_mm * 2. + 10.)
+            }
         }
     }
 
@@ -364,14 +366,15 @@ fn exchange(
 }
 
 fn search_exhausted(solver: &Solver) -> bool {
-    solver.search.remaining == 0
-        || solver
-            .search
-            .deadline
-            .is_some_and(|d| Instant::now() >= d)
+    solver.search.remaining == 0 || solver.search.deadline.is_some_and(|d| Instant::now() >= d)
 }
 
-fn run_passes(solver: &mut Solver, rules: &Rules, entries: &mut [Entry], state: &mut State) -> bool {
+fn run_passes(
+    solver: &mut Solver,
+    rules: &Rules,
+    entries: &mut [Entry],
+    state: &mut State,
+) -> bool {
     let mut any_changed = false;
     let orders: &[Order] = if state.allow_tree {
         &[Order::Forward, Order::Reverse, Order::Tree]
@@ -510,9 +513,7 @@ fn pull_back_smd_vias(
             break;
         }
         let n = &mut *e.net;
-        if watched.contains(&n.id)
-            || n.tasks.is_empty()
-            || n.route.paths.len() != n.routable.len()
+        if watched.contains(&n.id) || n.tasks.is_empty() || n.route.paths.len() != n.routable.len()
         {
             continue;
         }
@@ -537,9 +538,9 @@ fn pull_back_smd_vias(
                 };
                 let score = PullbackScore::of(&solver.grid, n.id, &route.paths);
                 if score.improves(initial, state)
-                    && best.as_ref().is_none_or(|(b, _)| {
-                        (score.smd_near, score.cost) < (b.smd_near, b.cost)
-                    })
+                    && best
+                        .as_ref()
+                        .is_none_or(|(b, _)| (score.smd_near, score.cost) < (b.smd_near, b.cost))
                 {
                     best = Some((score, route));
                 }
@@ -570,9 +571,10 @@ fn pull_back_smd_vias(
             }
             let still_near = {
                 let g = solver.grid.for_net(n.id);
-                n.route.paths.iter().any(|p| {
-                    p.task == ti && p.drills.iter().any(|&d| g.smd_via_near[d - g.holes])
-                })
+                n.route
+                    .paths
+                    .iter()
+                    .any(|p| p.task == ti && p.drills.iter().any(|&d| g.smd_via_near[d - g.holes]))
             };
             if !still_near {
                 continue;
@@ -635,8 +637,7 @@ pub(in crate::ocean::negotiated) fn optimize(
         .map(|n| {
             let movable = eligible(solver.board, n, watched, scope);
             if !movable {
-                for (bank, (cells, halo)) in
-                    solver.grid.banks_mut().zip(&n.route.halos).enumerate()
+                for (bank, (cells, halo)) in solver.grid.banks_mut().zip(&n.route.halos).enumerate()
                 {
                     for &id in halo {
                         let cell = &mut cells[id as usize];

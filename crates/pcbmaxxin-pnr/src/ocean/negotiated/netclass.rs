@@ -215,19 +215,39 @@ impl NetClasses {
         // A tapered class starts at the Default width and is widened later.
         let tapered: Vec<_> = classes
             .iter()
-            .map(|c| c["name"].as_str().is_some_and(|n| taper.iter().any(|t| t == n)))
+            .map(|c| {
+                c["name"]
+                    .as_str()
+                    .is_some_and(|n| taper.iter().any(|t| t == n))
+            })
             .collect();
         let mut targets = widen::Targets::new();
         let class = |i: usize| {
             let p = class(&classes[i]);
-            if tapered[i] { Profile { width: p.width.min(normal.width), ..p } } else { p }
+            if tapered[i] {
+                Profile {
+                    width: p.width.min(normal.width),
+                    ..p
+                }
+            } else {
+                p
+            }
         };
         let full_width = |i: usize| classes[i]["track_width"].as_f64();
         // Lower numbers win. Before schema 4 KiCad ranks them in file order.
-        let rank = |i: usize| (classes[i]["priority"].as_i64().unwrap_or(i as i64), classes[i]["name"].as_str());
+        let rank = |i: usize| {
+            (
+                classes[i]["priority"].as_i64().unwrap_or(i as i64),
+                classes[i]["name"].as_str(),
+            )
+        };
         let index = |value: &serde_json::Value| {
-            let name = value.as_str().filter(|&s| !s.is_empty() && s != "Default")?;
-            classes.iter().position(|c| c["name"].as_str() == Some(name))
+            let name = value
+                .as_str()
+                .filter(|&s| !s.is_empty() && s != "Default")?;
+            classes
+                .iter()
+                .position(|c| c["name"].as_str() == Some(name))
         };
         // Schema 3 replaced the classes' member lists with patterns.
         // Older projects have only member lists, which KiCad migrates to
@@ -283,7 +303,8 @@ impl NetClasses {
         let mut pairs = PairClasses::new();
         for (&id, name) in &board.net_name_by_id {
             // A class may match as both a wildcard and a regular expression.
-            let mut hits: BTreeSet<_> = selectors.matches(name).iter().map(|i| indices[i]).collect();
+            let mut hits: BTreeSet<_> =
+                selectors.matches(name).iter().map(|i| indices[i]).collect();
             if let Some(assigned) = assignments.get(name) {
                 hits.extend(assigned.as_array()?.iter().filter_map(index));
             }
@@ -291,7 +312,10 @@ impl NetClasses {
                 continue;
             }
             non_default.push(id);
-            let target = hits.iter().filter(|&&i| tapered[i]).filter_map(|&i| full_width(i));
+            let target = hits
+                .iter()
+                .filter(|&&i| tapered[i])
+                .filter_map(|&i| full_width(i));
             if let Some(target) = target.reduce(f64::max).filter(|&w| w > normal.width) {
                 targets.insert(name.clone(), target);
             }
@@ -315,7 +339,10 @@ impl NetClasses {
                 .filter(|&&i| full_width(i).is_some_and(|w| w > 0.))
                 .min_by_key(|&&i| rank(i))
                 .map_or(normal.width, |&i| class(i).width);
-            let p = Profile { width, ..hits.iter().fold(normal, |p, &i| p.max(class(i))) };
+            let p = Profile {
+                width,
+                ..hits.iter().fold(normal, |p, &i| p.max(class(i)))
+            };
             if p != normal {
                 exceptions.push((id, p));
             }
@@ -323,7 +350,10 @@ impl NetClasses {
         non_default.sort_unstable();
         exceptions.sort_unstable_by_key(|&(id, _)| id);
         Some(Resolved {
-            classes: Self { normal, exceptions: exceptions.into() },
+            classes: Self {
+                normal,
+                exceptions: exceptions.into(),
+            },
             non_default: non_default.into(),
             pairs,
             targets,

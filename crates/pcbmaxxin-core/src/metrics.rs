@@ -56,11 +56,7 @@ pub struct PairMetrics {
 // Merge intervals so splitting a trace or overlapping a branch cannot
 // count the same reference length twice. 0.30 mm is a reporting threshold,
 // not an impedance target or a substitute for the design's clearance.
-fn parallel_overlap(
-    wire: &TrackSegment,
-    mates: &[&TrackSegment],
-    band: (f64, f64),
-) -> (f64, f64) {
+fn parallel_overlap(wire: &TrackSegment, mates: &[&TrackSegment], band: (f64, f64)) -> (f64, f64) {
     let (dx, dy) = (wire.x1 - wire.x0, wire.y1 - wire.y0);
     let len = dx.hypot(dy);
     if len == 0. {
@@ -157,7 +153,7 @@ pub struct ReferenceCoverage {
     pub largest_unbacked_region_mm: f64,
     /// Per signal layer: (sampled mm, backed mm).
     #[serde(default)]
-    pub by_layer: std::collections::BTreeMap<String, (f64,f64)>,
+    pub by_layer: std::collections::BTreeMap<String, (f64, f64)>,
 }
 
 pub fn reference_coverage(board: &Board, reference: &str) -> Option<ReferenceCoverage> {
@@ -175,12 +171,25 @@ pub fn net_reference_coverage(
     reference: &str,
     ids: &HashSet<u32>,
 ) -> Option<ReferenceCoverage> {
-    let fills=board.saved_fills();
-    coverage_from_fills(board,reference,ids,fills.iter().filter(|(name,_)|name==reference).map(|(_,p)|p))
+    let fills = board.saved_fills();
+    coverage_from_fills(
+        board,
+        reference,
+        ids,
+        fills
+            .iter()
+            .filter(|(name, _)| name == reference)
+            .map(|(_, p)| p),
+    )
 }
 
 /// Restrict the samples to a caller-selected subset of the refilled polygons.
-pub fn coverage_from_fills<'a>(board:&Board, reference:&str, ids:&HashSet<u32>, fills:impl Iterator<Item=&'a crate::board::Pour>) -> Option<ReferenceCoverage> {
+pub fn coverage_from_fills<'a>(
+    board: &Board,
+    reference: &str,
+    ids: &HashSet<u32>,
+    fills: impl Iterator<Item = &'a crate::board::Pour>,
+) -> Option<ReferenceCoverage> {
     const PITCH: f64 = 0.1;
     if ids.is_empty() {
         return None;
@@ -197,8 +206,7 @@ pub fn coverage_from_fills<'a>(board:&Board, reference:&str, ids:&HashSet<u32>, 
     let mut filled = vec![false; volume];
     let mut found = false;
     for polygon in fills {
-        if let Some(l) = layers.iter().position(|l| l.name == polygon.layer)
-        {
+        if let Some(l) = layers.iter().position(|l| l.name == polygon.layer) {
             polygon.rasterize(origin, PITCH, nx, &mut filled[l * area..(l + 1) * area]);
             found = true;
         }
@@ -214,13 +222,9 @@ pub fn coverage_from_fills<'a>(board:&Board, reference:&str, ids:&HashSet<u32>, 
         largest_unbacked_region_mm: 0.,
         by_layer: Default::default(),
     };
-    let mut tails=HashMap::<(u32,usize,i64,i64),f64>::new();
-    let mut joins=HashMap::<_,Vec<_>>::new();
-    for s in board
-        .segments
-        .iter()
-        .filter(|s| ids.contains(&s.net_id))
-    {
+    let mut tails = HashMap::<(u32, usize, i64, i64), f64>::new();
+    let mut joins = HashMap::<_, Vec<_>>::new();
+    for s in board.segments.iter().filter(|s| ids.contains(&s.net_id)) {
         let l = layers.iter().position(|l| l.name == s.layer)?;
         let (dx, dy) = (s.x1 - s.x0, s.y1 - s.y0);
         let length = dx.hypot(dy);
@@ -229,12 +233,19 @@ pub fn coverage_from_fills<'a>(board:&Board, reference:&str, ids:&HashSet<u32>, 
             continue;
         }
         let step = length / samples as f64;
-        let tally=result.by_layer.entry(s.layer.clone()).or_default();
+        let tally = result.by_layer.entry(s.layer.clone()).or_default();
         let mut unbacked: f64 = 0.;
-        let endpoint=|x:f64,y:f64|(s.net_id,l,(x*1e6).round() as i64,(y*1e6).round() as i64);
-        let start=endpoint(s.x0,s.y0);
-        let end=endpoint(s.x1,s.y1);
-        let mut prefix=true;
+        let endpoint = |x: f64, y: f64| {
+            (
+                s.net_id,
+                l,
+                (x * 1e6).round() as i64,
+                (y * 1e6).round() as i64,
+            )
+        };
+        let start = endpoint(s.x0, s.y0);
+        let end = endpoint(s.x1, s.y1);
+        let mut prefix = true;
         for k in 0..samples {
             let t = (k as f64 + 0.5) / samples as f64;
             let x = ((s.x0 + t * dx - origin.0) / PITCH).round() as isize;
@@ -245,13 +256,13 @@ pub fn coverage_from_fills<'a>(board:&Board, reference:&str, ids:&HashSet<u32>, 
                     .iter()
                     .any(|&i| i < layers.len() && filled[i * area + y as usize * nx + x as usize]);
             result.sampled_mm += step;
-            tally.0+=step;
+            tally.0 += step;
             if backed {
-                tally.1+=step;
+                tally.1 += step;
                 result.backed_mm += step;
                 if prefix {
-                    *tails.entry(start).or_default()+=unbacked;
-                    prefix=false;
+                    *tails.entry(start).or_default() += unbacked;
+                    prefix = false;
                 }
                 unbacked = 0.;
             } else {
@@ -259,7 +270,7 @@ pub fn coverage_from_fills<'a>(board:&Board, reference:&str, ids:&HashSet<u32>, 
                 result.longest_unbacked_run_mm = result.longest_unbacked_run_mm.max(unbacked);
             }
         }
-        *tails.entry(end).or_default()+=unbacked;
+        *tails.entry(end).or_default() += unbacked;
         if prefix {
             // Entire segment is unbacked. Count its length once, but link
             // both ends even if the adjacent track has reversed orientation.
@@ -268,17 +279,21 @@ pub fn coverage_from_fills<'a>(board:&Board, reference:&str, ids:&HashSet<u32>, 
             joins.entry(end).or_default().push(start);
         }
     }
-    result.largest_unbacked_region_mm=result.longest_unbacked_run_mm;
-    let mut seen=HashSet::new();
+    result.largest_unbacked_region_mm = result.longest_unbacked_run_mm;
+    let mut seen = HashSet::new();
     for &seed in tails.keys() {
-        let mut pending=vec![seed];
-        let mut mm=0.;
-        while let Some(p)=pending.pop() {
-            if !seen.insert(p) {continue;}
-            mm+=tails[&p];
-            if let Some(other)=joins.get(&p) {pending.extend(other);}
+        let mut pending = vec![seed];
+        let mut mm = 0.;
+        while let Some(p) = pending.pop() {
+            if !seen.insert(p) {
+                continue;
+            }
+            mm += tails[&p];
+            if let Some(other) = joins.get(&p) {
+                pending.extend(other);
+            }
         }
-        result.largest_unbacked_region_mm=result.largest_unbacked_region_mm.max(mm);
+        result.largest_unbacked_region_mm = result.largest_unbacked_region_mm.max(mm);
     }
     (result.sampled_mm > 0.).then_some(result)
 }
@@ -491,11 +506,7 @@ pub fn evaluate_board(board: &Board, knobs: &Knobs) -> (LayoutMetrics, Congestio
         })
         .count();
 
-    let routed_length_mm: f64 = board
-        .segments
-        .iter()
-        .map(crate::TrackSegment::length)
-        .sum();
+    let routed_length_mm: f64 = board.segments.iter().map(crate::TrackSegment::length).sum();
     let octilinear_length_mm: f64 = board
         .segments
         .iter()
@@ -1011,7 +1022,11 @@ impl NetGraph {
         out
     }
 
-    fn shortest_path(&self, starts: &[usize], goals: &HashSet<usize>) -> Option<(f64, usize, usize)> {
+    fn shortest_path(
+        &self,
+        starts: &[usize],
+        goals: &HashSet<usize>,
+    ) -> Option<(f64, usize, usize)> {
         if starts.is_empty() || goals.is_empty() {
             return None;
         }

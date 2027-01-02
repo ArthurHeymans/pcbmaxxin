@@ -28,12 +28,20 @@ pub fn render_board_png(
 
     let ox = (board.outline.x0 - pad_mm) as f32;
     let oy = (board.outline.y0 - pad_mm) as f32;
-    let to_px = |x: f64, y: f64| -> (f32, f32) { ((x as f32 - ox) * scale, (y as f32 - oy) * scale) };
+    let to_px =
+        |x: f64, y: f64| -> (f32, f32) { ((x as f32 - ox) * scale, (y as f32 - oy) * scale) };
 
     // Board substrate fill.
     let (bx0, by0) = to_px(board.outline.x0, board.outline.y0);
     let (bx1, by1) = to_px(board.outline.x1, board.outline.y1);
-    fill_rect(&mut pixmap, bx0, by0, bx1, by1, Color::from_rgba8(22, 46, 36, 255));
+    fill_rect(
+        &mut pixmap,
+        bx0,
+        by0,
+        bx1,
+        by1,
+        Color::from_rgba8(22, 46, 36, 255),
+    );
 
     // Optional RUDY congestion heatmap.
     if let Some(cg) = congestion {
@@ -63,8 +71,23 @@ pub fn render_board_png(
     for ko in &knobs.keepouts {
         let (x0, y0) = to_px(ko.x0_mm, ko.y0_mm);
         let (x1, y1) = to_px(ko.x1_mm, ko.y1_mm);
-        fill_rect(&mut pixmap, x0, y0, x1, y1, Color::from_rgba8(220, 60, 60, 70));
-        stroke_rect(&mut pixmap, x0, y0, x1, y1, 1.5, Color::from_rgba8(240, 90, 90, 220));
+        fill_rect(
+            &mut pixmap,
+            x0,
+            y0,
+            x1,
+            y1,
+            Color::from_rgba8(220, 60, 60, 70),
+        );
+        stroke_rect(
+            &mut pixmap,
+            x0,
+            y0,
+            x1,
+            y1,
+            1.5,
+            Color::from_rgba8(240, 90, 90, 220),
+        );
     }
 
     // Footprints (courtyard rectangles + pads).
@@ -123,7 +146,13 @@ pub fn render_board_png(
             let mut paint = Paint::default();
             paint.set_color(Color::from_rgba8(235, 235, 235, 255));
             paint.anti_alias = true;
-            pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+            pixmap.fill_path(
+                &path,
+                &paint,
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
         }
     }
 
@@ -154,7 +183,15 @@ pub fn render_board_png(
             let (ax, ay) = to_px(pts[0].0, pts[0].1);
             for &(bx, by) in &pts[1..] {
                 let (px, py) = to_px(bx, by);
-                stroke_line(&mut pixmap, ax, ay, px, py, 0.9, Color::from_rgba8(245, 245, 255, 75));
+                stroke_line(
+                    &mut pixmap,
+                    ax,
+                    ay,
+                    px,
+                    py,
+                    0.9,
+                    Color::from_rgba8(245, 245, 255, 75),
+                );
             }
         }
     }
@@ -202,15 +239,7 @@ fn stroke_rect(pixmap: &mut Pixmap, x0: f32, y0: f32, x1: f32, y1: f32, width: f
     pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
 }
 
-fn stroke_line(
-    pixmap: &mut Pixmap,
-    x0: f32,
-    y0: f32,
-    x1: f32,
-    y1: f32,
-    width: f32,
-    color: Color,
-) {
+fn stroke_line(pixmap: &mut Pixmap, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, color: Color) {
     let mut pb = PathBuilder::new();
     pb.move_to(x0, y0);
     pb.line_to(x1, y1);

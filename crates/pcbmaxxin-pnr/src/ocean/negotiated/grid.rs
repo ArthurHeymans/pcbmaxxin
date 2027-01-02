@@ -299,8 +299,10 @@ pub(super) fn polygon_boxes(board: &Board) -> std::collections::BTreeMap<(usize,
                 continue;
             }
             // Moves the copper, but not the position, of any pad.
-            let offset =
-                lists(raw, "drill").flat_map(|d| lists(d, "offset")).next().and_then(point);
+            let offset = lists(raw, "drill")
+                .flat_map(|d| lists(d, "offset"))
+                .next()
+                .and_then(point);
             if !p.is_thru_hole()
                 && raw.get(3).and_then(text) == Some("custom")
                 && let Some(r) = bounds(raw, p.size_x * 0.5, p.size_y * 0.5)
@@ -382,7 +384,9 @@ impl Stencil {
             .max((source.diameter + observer.drill) * 0.5 + hole)
             .max((observer.diameter + source.drill) * 0.5 + hole)
             .max((source.drill + observer.drill) * 0.5 + rules.drill_spacing);
-        let reach = [track_track, track_via, via_track, via_via].into_iter().fold(0., f64::max);
+        let reach = [track_track, track_via, via_track, via_via]
+            .into_iter()
+            .fold(0., f64::max);
         let range = stencil_radius(reach, pitch)?;
         let mut stencil = Self::default();
         for y in -range..=range {
@@ -513,7 +517,14 @@ fn grid_dims(
 }
 
 #[inline]
-fn offset_xy_index(x: isize, y: isize, nx: usize, ny: usize, dx: isize, dy: isize) -> Option<usize> {
+fn offset_xy_index(
+    x: isize,
+    y: isize,
+    nx: usize,
+    ny: usize,
+    dx: isize,
+    dy: isize,
+) -> Option<usize> {
     let xx = usize::try_from(x.checked_add(dx)?).ok()?;
     let yy = usize::try_from(y.checked_add(dy)?).ok()?;
     (xx < nx && yy < ny).then(|| yy * nx + xx)
@@ -526,7 +537,9 @@ fn merge_views(profiles: &[(Profile, usize)], budget: usize) -> (Vec<Profile>, V
     let n = profiles.len();
     let budget = budget.clamp(1, n.max(1));
     let span = |i: usize, j: usize| {
-        let top = profiles[i..j].iter().fold(profiles[i].0, |a, &(b, _)| a.max(b));
+        let top = profiles[i..j]
+            .iter()
+            .fold(profiles[i].0, |a, &(b, _)| a.max(b));
         let waste = profiles[i..j].iter().map(|&(p, nets)| {
             nets as f64 * (top.width - p.width + top.gap - p.gap + top.diameter - p.diameter)
         });
@@ -545,7 +558,9 @@ fn merge_views(profiles: &[(Profile, usize)], budget: usize) -> (Vec<Profile>, V
             }
         }
     }
-    let g = (1..=budget).min_by(|&a, &b| best[a][n].0.total_cmp(&best[b][n].0)).unwrap_or(1);
+    let g = (1..=budget)
+        .min_by(|&a, &b| best[a][n].0.total_cmp(&best[b][n].0))
+        .unwrap_or(1);
     let (mut views, mut of) = (Vec::new(), vec![0; n]);
     let (mut g, mut j) = (g, n);
     while j > 0 {
@@ -562,7 +577,11 @@ fn merge_views(profiles: &[(Profile, usize)], budget: usize) -> (Vec<Profile>, V
 /// gets a bigger total, so that it still has at least four and does not route
 /// every net at the widest class. A view takes 24 to 29 bytes per hole.
 fn views_that_fit(holes: usize) -> usize {
-    let budget = if holes <= LARGE_HOLES { MAX_HOLES } else { 4 * MAX_HOLES };
+    let budget = if holes <= LARGE_HOLES {
+        MAX_HOLES
+    } else {
+        4 * MAX_HOLES
+    };
     budget / holes.max(1)
 }
 
@@ -596,15 +615,25 @@ impl ClassViews {
         profiles.sort_by(|(a, _), (b, _)| {
             let key = |p: &Profile| [p.gap, p.width, p.diameter, p.drill];
             let (a, b) = (key(a), key(b));
-            a.iter().zip(&b).map(|(x, y)| x.total_cmp(y)).fold(std::cmp::Ordering::Equal, std::cmp::Ordering::then)
+            a.iter()
+                .zip(&b)
+                .map(|(x, y)| x.total_cmp(y))
+                .fold(std::cmp::Ordering::Equal, std::cmp::Ordering::then)
         });
         let (views, of) = merge_views(&profiles, capacity.saturating_sub(1).max(1));
-        Self { profiles, views, of }
+        Self {
+            profiles,
+            views,
+            of,
+        }
     }
 
     /// Every class profile with the one it routes at.
     fn routed(&self) -> impl Iterator<Item = (Profile, Profile)> + '_ {
-        self.profiles.iter().zip(&self.of).map(|(&(own, _), &i)| (own, self.views[i]))
+        self.profiles
+            .iter()
+            .zip(&self.of)
+            .map(|(&(own, _), &i)| (own, self.views[i]))
     }
 }
 
@@ -618,7 +647,12 @@ impl Grid {
 
     /// Whether the views that fit at `pitch` enlarge no class by more than
     /// a tenth, or by more than the views at `coarse` already do.
-    pub(super) fn keeps_classes(board: &Board, classes: Option<&NetClasses>, pitch: f64, coarse: f64) -> bool {
+    pub(super) fn keeps_classes(
+        board: &Board,
+        classes: Option<&NetClasses>,
+        pitch: f64,
+        coarse: f64,
+    ) -> bool {
         let [capacity, before] = [pitch, coarse].map(|p| Self::view_capacity(board, p));
         // A finer pitch must not turn a small grid with classes into a large one.
         if capacity < before.clamp(1, if classes.is_some() { 2 } else { 1 }) {
@@ -630,10 +664,15 @@ impl Grid {
                 ClassViews::new_for(classes, views, None)
             });
             let sizes = |p: Profile| [p.width, p.gap, p.diameter];
-            next.routed().zip(now.routed()).all(|((own, next), (_, now))| {
-                let limits = sizes(own).into_iter().zip(sizes(now));
-                sizes(next).into_iter().zip(limits).all(|(next, (own, now))| next <= now.max(own * 1.1))
-            })
+            next.routed()
+                .zip(now.routed())
+                .all(|((own, next), (_, now))| {
+                    let limits = sizes(own).into_iter().zip(sizes(now));
+                    sizes(next)
+                        .into_iter()
+                        .zip(limits)
+                        .all(|(next, (own, now))| next <= now.max(own * 1.1))
+                })
         })
     }
 
@@ -713,11 +752,20 @@ impl Grid {
         // Bound total cell count. If every class cannot have its own view,
         // merge neighbours. Each net takes the view its class was merged
         // into, never the default.
-        let ClassViews { profiles, views, of } =
-            ClassViews::new_for(classes, views_that_fit(grid.holes), active);
+        let ClassViews {
+            profiles,
+            views,
+            of,
+        } = ClassViews::new_for(classes, views_that_fit(grid.holes), active);
         for profile in views {
-            let view =
-                Self::build(board, rules, Some(profile), grid.layers.clone(), region, deadline)?;
+            let view = Self::build(
+                board,
+                rules,
+                Some(profile),
+                grid.layers.clone(),
+                region,
+                deadline,
+            )?;
             grid.wider.push(view);
         }
         for (&(profile, count), &index) in profiles.iter().zip(&of) {
@@ -725,8 +773,14 @@ impl Grid {
             if merged != profile {
                 eprintln!(
                     "[grid] cell budget merged {count} nets from w/d/dr/g {:.3}/{:.3}/{:.3}/{:.3} into {:.3}/{:.3}/{:.3}/{:.3} mm view (emitting at declared class)",
-                    profile.width, profile.diameter, profile.drill, profile.gap,
-                    merged.width, merged.diameter, merged.drill, merged.gap
+                    profile.width,
+                    profile.diameter,
+                    profile.drill,
+                    profile.gap,
+                    merged.width,
+                    merged.diameter,
+                    merged.drill,
+                    merged.gap
                 );
             }
         }
@@ -1129,7 +1183,9 @@ impl Grid {
                     if ko.no_vias && ko.intersects_disk(x, y, via + 0.001) {
                         cells[holes + id].block(0);
                     }
-                    if !ko.no_tracks {return;}
+                    if !ko.no_tracks {
+                        return;
+                    }
                     if ko.intersects_disk(x, y, cell) {
                         for (i, l) in grid.layers.iter().enumerate() {
                             if ko.matches_layer(l) {
@@ -1140,7 +1196,9 @@ impl Grid {
                     }
                     // Both adjacent cells may clear a corner while the
                     // segment between them clips the zone.
-                    if !ko.intersects_disk(x, y, reach) {return;}
+                    if !ko.intersects_disk(x, y, reach) {
+                        return;
+                    }
                     let (col, row) = ((id % nx) as isize, (id / nx) as isize);
                     for dir in Direction::ALL {
                         let (dx, dy) = dir.grid_delta();
@@ -1187,13 +1245,19 @@ impl Grid {
                 }
                 let lo = a.min(b);
                 let hi = a.max(b);
-                let r0 =
-                    (((lo - grid.origin.1) / pitch).floor() as isize).clamp(0, ny as isize) as usize;
-                let r1 = (((hi - grid.origin.1) / pitch).ceil() as isize).clamp(-1, ny as isize - 1);
+                let r0 = (((lo - grid.origin.1) / pitch).floor() as isize).clamp(0, ny as isize)
+                    as usize;
+                let r1 =
+                    (((hi - grid.origin.1) / pitch).ceil() as isize).clamp(-1, ny as isize - 1);
                 if r1 < r0 as isize {
                     continue;
                 }
-                for (row, bucket) in buckets.iter_mut().enumerate().take(r1 as usize + 1).skip(r0) {
+                for (row, bucket) in buckets
+                    .iter_mut()
+                    .enumerate()
+                    .take(r1 as usize + 1)
+                    .skip(r0)
+                {
                     let y = grid.xy(row * nx).1;
                     if (a > y) != (b > y) {
                         bucket.push(x + (y - a) * (u - x) / (b - a));
@@ -1263,7 +1327,10 @@ impl Grid {
         for &(x, y, u, v) in &board.edge_cuts {
             grid.visit(
                 ((x + u) / 2., (y + v) / 2.),
-                ((u - x).abs() * 0.5 + edge_reach, (v - y).abs() * 0.5 + edge_reach),
+                (
+                    (u - x).abs() * 0.5 + edge_reach,
+                    (v - y).abs() * 0.5 + edge_reach,
+                ),
                 |id, p| {
                     let d = pt_seg_dist(p, (x, y), (u, v));
                     if d < edge_track || d >= edge_reach {
@@ -1380,7 +1447,11 @@ impl Grid {
             });
         }
         for id in near {
-            self.cells[id].history = if id < self.holes { MAX_HISTORY } else { NECK_VIA_PRICE };
+            self.cells[id].history = if id < self.holes {
+                MAX_HISTORY
+            } else {
+                NECK_VIA_PRICE
+            };
             self.reserved.insert(id);
         }
         for grid in &mut self.wider {
@@ -1466,12 +1537,7 @@ impl Grid {
     }
 
     pub(super) fn freeze_repairs(&mut self, rules: &Rules, repairs: &super::islands::Bridge) {
-        self.freeze_copper(
-            rules,
-            &repairs.tracks,
-            &repairs.vias,
-            FreezeOwner::WireOnly,
-        );
+        self.freeze_copper(rules, &repairs.tracks, &repairs.vias, FreezeOwner::WireOnly);
     }
 
     fn freeze_copper(
@@ -1500,7 +1566,9 @@ impl Grid {
             match resource {
                 Resource::Wire(id) => cells[id].block(wire_owner),
                 Resource::Drill(id) => cells[id].block(drill_owner),
-                Resource::Step(s) => block_owner(&mut steps[s.from][s.direction as usize], wire_owner),
+                Resource::Step(s) => {
+                    block_owner(&mut steps[s.from][s.direction as usize], wire_owner)
+                }
             }
         });
         self.cells = cells;
@@ -1692,8 +1760,7 @@ impl Grid {
     }
     pub(super) fn path_clips(&self, nodes: &[usize]) -> bool {
         nodes.windows(2).any(|w| {
-            Step::from_cells(self, w[0], w[1])
-                .is_some_and(|s| self.forbidden_steps.contains(&s))
+            Step::from_cells(self, w[0], w[1]).is_some_and(|s| self.forbidden_steps.contains(&s))
         })
     }
     pub(super) fn mark_forbidden(&self, mask: &mut super::search::ProbeCosts) {
@@ -1759,21 +1826,37 @@ impl Grid {
             );
             return;
         }
-        if Self::span(x0.min(x1) - r, x0.max(x1) + r, self.origin.0, self.pitch, self.nx).is_none() {
+        if Self::span(
+            x0.min(x1) - r,
+            x0.max(x1) + r,
+            self.origin.0,
+            self.pitch,
+            self.nx,
+        )
+        .is_none()
+        {
             return;
         }
-        let Some(rows) =
-            Self::span(y0.min(y1) - r, y0.max(y1) + r, self.origin.1, self.pitch, self.ny)
-        else {
+        let Some(rows) = Self::span(
+            y0.min(y1) - r,
+            y0.max(y1) + r,
+            self.origin.1,
+            self.pitch,
+            self.ny,
+        ) else {
             return;
         };
         let project = |y: f64| x0 + dx * ((y - y0) / dy).clamp(0., 1.);
         for row in rows {
             let y = self.xy(row * self.nx).1;
             let (a, b) = (project(y - r), project(y + r));
-            let Some(cols) =
-                Self::span(a.min(b) - r, a.max(b) + r, self.origin.0, self.pitch, self.nx)
-            else {
+            let Some(cols) = Self::span(
+                a.min(b) - r,
+                a.max(b) + r,
+                self.origin.0,
+                self.pitch,
+                self.nx,
+            ) else {
                 continue;
             };
             let base = row * self.nx;
@@ -1869,7 +1952,10 @@ mod tests {
         let file = Path::new("../pcbmaxxin-core/tests/fixtures/ring-land.kicad_pcb");
         let board = Board::load(file).unwrap();
         let r = polygon_boxes(&board)[&(0, 1)];
-        for (got, want) in [r.x0, r.y0, r.x1, r.y1].into_iter().zip([-5.175, -2.75, 0.325, 2.75]) {
+        for (got, want) in [r.x0, r.y0, r.x1, r.y1]
+            .into_iter()
+            .zip([-5.175, -2.75, 0.325, 2.75])
+        {
             assert!((got - want).abs() < 1e-9, "{r:?}");
         }
     }
@@ -1898,7 +1984,12 @@ mod tests {
 
     #[test]
     fn merged_views_widen_few_nets() {
-        let profile = |width| Profile { width, diameter: 0.7, drill: 0.3, gap: 0.2 };
+        let profile = |width| Profile {
+            width,
+            diameter: 0.7,
+            drill: 0.3,
+            gap: 0.2,
+        };
         // Guide classes of a two-layer supply board, one net each. The
         // 0.8 mm class once routed at 2.75 mm and missed a SOT-23 land.
         let widths = [0.4, 0.5, 0.725, 0.8, 1.0, 1.25, 2.0, 2.75];
@@ -1910,10 +2001,19 @@ mod tests {
             assert!(views[of[i]].max(*p) == views[of[i]]);
         }
         // Busy narrow classes widen by a step, never to the rare widest.
-        let busy = [(profile(0.3), 40), (profile(0.325), 30), (profile(0.375), 20), (profile(0.4), 10), (profile(0.5), 1)];
+        let busy = [
+            (profile(0.3), 40),
+            (profile(0.325), 30),
+            (profile(0.375), 20),
+            (profile(0.4), 10),
+            (profile(0.5), 1),
+        ];
         let (views, of) = merge_views(&busy, 3);
         assert_eq!(of, [0, 0, 1, 1, 2]);
-        assert_eq!(views.iter().map(|v| v.width).collect::<Vec<_>>(), [0.325, 0.4, 0.5]);
+        assert_eq!(
+            views.iter().map(|v| v.width).collect::<Vec<_>>(),
+            [0.325, 0.4, 0.5]
+        );
     }
 
     #[test]
@@ -1931,11 +2031,25 @@ mod tests {
     #[test]
     fn a_finer_pitch_keeps_the_class_views_of_a_large_board() {
         let mut board = Board::load(Path::new("tests/fixtures/rectangle.kicad_pcb")).unwrap();
-        board.outline = Rect { x0: 0., y0: 0., x1: 200., y1: 130. };
-        let profile = |width| Profile { width, diameter: 0.7, drill: 0.3, gap: 0.2 };
+        board.outline = Rect {
+            x0: 0.,
+            y0: 0.,
+            x1: 200.,
+            y1: 130.,
+        };
+        let profile = |width| Profile {
+            width,
+            diameter: 0.7,
+            drill: 0.3,
+            gap: 0.2,
+        };
         let classes = NetClasses {
             normal: profile(0.2),
-            exceptions: [0.3, 0.5, 0.8, 1.2, 2.].iter().zip(1..).map(|(&w, id)| (id, profile(w))).collect(),
+            exceptions: [0.3, 0.5, 0.8, 1.2, 2.]
+                .iter()
+                .zip(1..)
+                .map(|(&w, id)| (id, profile(w)))
+                .collect(),
         };
         let keeps = |pitch, coarse| Grid::keeps_classes(&board, Some(&classes), pitch, coarse);
         // Six layers: room for every class at 0.135 mm, for only three at 0.105 mm.
@@ -2091,8 +2205,18 @@ mod tests {
         let file = Path::new("tests/fixtures/rectangle.kicad_pcb");
         let board = Board::load(file).unwrap();
         let rules = Rules::for_project(&board, &Knobs::default(), file, 0.08, false).unwrap();
-        let narrow = Profile { width: 0.15, diameter: 0.5, drill: 0.25, gap: 0.15 };
-        let wide = Profile { width: 0.40, diameter: 0.8, drill: 0.40, gap: 0.25 };
+        let narrow = Profile {
+            width: 0.15,
+            diameter: 0.5,
+            drill: 0.25,
+            gap: 0.15,
+        };
+        let wide = Profile {
+            width: 0.40,
+            diameter: 0.8,
+            drill: 0.40,
+            gap: 0.25,
+        };
         for (source, observer) in [(narrow, narrow), (narrow, wide), (wide, narrow)] {
             let stencil = Stencil::new(0.08, &rules, source, observer).unwrap();
             let stamp_at = |offsets: &[(isize, isize, bool)], ox: isize, oy: isize| {
@@ -2125,7 +2249,12 @@ mod tests {
 
     #[test]
     fn merge_views_matches_exhaustive_contiguous_partitions() {
-        let profile = |width| Profile { width, diameter: 0.7, drill: 0.3, gap: 0.2 };
+        let profile = |width| Profile {
+            width,
+            diameter: 0.7,
+            drill: 0.3,
+            gap: 0.2,
+        };
         let profiles = [
             (profile(0.20), 5),
             (profile(0.25), 20),
@@ -2138,7 +2267,8 @@ mod tests {
             slice
                 .iter()
                 .map(|&(p, nets)| {
-                    nets as f64 * (top.width - p.width + top.gap - p.gap + top.diameter - p.diameter)
+                    nets as f64
+                        * (top.width - p.width + top.gap - p.gap + top.diameter - p.diameter)
                 })
                 .sum::<f64>()
         };
@@ -2158,7 +2288,8 @@ mod tests {
                 .enumerate()
                 .map(|(i, &(p, nets))| {
                     let top = views[of[i]];
-                    nets as f64 * (top.width - p.width + top.gap - p.gap + top.diameter - p.diameter)
+                    nets as f64
+                        * (top.width - p.width + top.gap - p.gap + top.diameter - p.diameter)
                 })
                 .sum();
             // Enumerate all contiguous partitions into at most `budget` groups.
@@ -2178,7 +2309,10 @@ mod tests {
                 total += waste_of(&profiles[lo..n]);
                 best_waste = best_waste.min(total);
             }
-            assert!((got_waste - best_waste).abs() <= 1e-12, "budget={budget}: {got_waste} vs {best_waste}");
+            assert!(
+                (got_waste - best_waste).abs() <= 1e-12,
+                "budget={budget}: {got_waste} vs {best_waste}"
+            );
         }
     }
 
@@ -2210,7 +2344,12 @@ mod tests {
         assert_eq!(hits, 0);
 
         // Exact 1 um fit for a 200 x 100 mm, 10-layer board stays under 0.4 / 3.5 mm.
-        let large = Rect { x0: 0., y0: 0., x1: 200., y1: 100. };
+        let large = Rect {
+            x0: 0.,
+            y0: 0.,
+            x1: 200.,
+            y1: 100.,
+        };
         let pitch = Grid::min_pitch(large, 10, MAX_HOLES).unwrap();
         assert!(pitch <= 0.113, "expected <= 0.113 mm, got {pitch}");
         assert!(Grid::fits_region(large, 10, pitch, MAX_HOLES));
@@ -2223,12 +2362,32 @@ mod tests {
 
         let file = Path::new("tests/fixtures/rectangle.kicad_pcb");
         let mut board = Board::load(file).unwrap();
-        board.outline = Rect { x0: 0., y0: 0., x1: 200., y1: 130. };
+        board.outline = Rect {
+            x0: 0.,
+            y0: 0.,
+            x1: 200.,
+            y1: 130.,
+        };
         let mut rules = Rules::for_project(&board, &Knobs::default(), file, 0.15, false).unwrap();
         rules.pitch = 0.15;
-        let narrow = Profile { width: 0.13, diameter: 0.45, drill: 0.2, gap: 0.13 };
-        let wide = Profile { width: 0.4, diameter: 0.8, drill: 0.4, gap: 0.2 };
-        let normal = Profile { width: 0.2, diameter: 0.6, drill: 0.3, gap: 0.2 };
+        let narrow = Profile {
+            width: 0.13,
+            diameter: 0.45,
+            drill: 0.2,
+            gap: 0.13,
+        };
+        let wide = Profile {
+            width: 0.4,
+            diameter: 0.8,
+            drill: 0.4,
+            gap: 0.2,
+        };
+        let normal = Profile {
+            width: 0.2,
+            diameter: 0.6,
+            drill: 0.3,
+            gap: 0.2,
+        };
         let net_narrow = 1;
         let net_wide = 2;
         rules.classes = Some(NetClasses {
@@ -2246,7 +2405,11 @@ mod tests {
         let a = grid.at((1.0, 1.0));
         let b = a + 1;
         let c = b + grid.area;
-        let path = RoutePath { task: 0, nodes: vec![a, b, c], drills: vec![b % grid.area] };
+        let path = RoutePath {
+            task: 0,
+            nodes: vec![a, b, c],
+            drills: vec![b % grid.area],
+        };
         let mut edges = Edges::new(std::slice::from_ref(&path));
         let (mut tracks, mut vias) = (Vec::new(), Vec::new());
         path.emit(net_narrow, &grid, &mut tracks, &mut vias, &mut edges);

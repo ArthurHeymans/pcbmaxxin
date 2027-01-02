@@ -4,9 +4,9 @@ use std::collections::{HashMap, HashSet};
 
 use kiutils_sexpr::{Atom, Node};
 
+use super::{Footprint, KeepoutZone, Pad, Pour, Rect, net_code_to_id};
 use crate::CoreError;
 use crate::sexpr::{atom_str, children, list_head, node_xy};
-use super::{Footprint, KeepoutZone, Pad, Pour, Rect, net_code_to_id};
 
 pub(super) fn format_mm(v: f64) -> String {
     let rounded = (v * 1_000_000.0).round() / 1_000_000.0;
@@ -246,7 +246,6 @@ pub(super) fn zone_rules(zone: &[Node]) -> ZoneRules {
     }
 }
 
-
 /// The body of a quoted KiCad token with `\n` decoded as a line break.
 /// Other escapes keep their next character, which can only widen a label.
 pub(super) fn unescape(body: &str) -> String {
@@ -265,7 +264,11 @@ pub(super) fn unescape(body: &str) -> String {
     out
 }
 
-type ZoneMap = (HashSet<u32>, HashMap<u32, Vec<String>>, HashMap<u32, Vec<Pour>>);
+type ZoneMap = (
+    HashSet<u32>,
+    HashMap<u32, Vec<String>>,
+    HashMap<u32, Vec<Pour>>,
+);
 
 pub(super) fn extract_zone_layers_from_cst(
     root: Option<&Node>,
@@ -747,4 +750,3 @@ pub(super) fn fallback_outline(footprints: &[Footprint]) -> Rect {
     );
     Rect { x0, y0, x1, y1 }
 }
-

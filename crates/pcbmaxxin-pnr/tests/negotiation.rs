@@ -30,10 +30,16 @@ fn a_round_outline_keeps_its_parts_on_the_board() {
     let file = Path::new("tests/fixtures/round.kicad_pcb");
     let mut board = Board::load(file).unwrap();
     let o = &board.outline;
-    assert_eq!([o.x0, o.y0, o.x1, o.y1].map(|v| v.round()), [56., 52., 76., 72.]);
+    assert_eq!(
+        [o.x0, o.y0, o.x1, o.y1].map(|v| v.round()),
+        [56., 52., 76., 72.]
+    );
     let rules = Rules::for_project(&board, &Knobs::default(), file, 0.1, false).unwrap();
     let report = route(&mut board, &rules, 4).unwrap();
-    assert_eq!((report.routed_connections, report.failed_connections), (1, 0));
+    assert_eq!(
+        (report.routed_connections, report.failed_connections),
+        (1, 0)
+    );
 }
 
 #[test]
@@ -110,24 +116,43 @@ fn stitch_floating_cm5_copper_without_moving_signals() {
     let original_vias = board.vias.len();
     let added = pcbmaxxin_pnr::ocean::repair_planes(&mut board, &input, &knobs).unwrap();
     assert_eq!(added, 0);
-    assert_eq!(board.vias.len(), original_vias, "floating fill must be opt-in");
+    assert_eq!(
+        board.vias.len(),
+        original_vias,
+        "floating fill must be opt-in"
+    );
     let added = pcbmaxxin_pnr::ocean::repair_planes_with_stitches(
-        &mut board, &input, &knobs, &["GND".into()],
-    ).unwrap();
+        &mut board,
+        &input,
+        &knobs,
+        &["GND".into()],
+    )
+    .unwrap();
     assert_eq!(added.segments, 0);
     let stitches = board.vias.len() - original_vias;
     assert!(stitches > 0 && stitches == added.vias);
-    assert!(board.vias[original_vias..].iter().all(|v| board.net_name_by_id[&v.net_id] == "GND"));
+    assert!(
+        board.vias[original_vias..]
+            .iter()
+            .all(|v| board.net_name_by_id[&v.net_id] == "GND")
+    );
 
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("stitched.kicad_pcb");
-    std::fs::copy(input.with_extension("kicad_pro"), out.with_extension("kicad_pro")).unwrap();
+    std::fs::copy(
+        input.with_extension("kicad_pro"),
+        out.with_extension("kicad_pro"),
+    )
+    .unwrap();
     board.save(&out).unwrap();
     let checked = pcbmaxxin_pnr::drc::compare(&input, &out).unwrap();
     assert_eq!(checked["before"]["unconnected_count"], 0);
     assert_eq!(checked["after"]["unconnected_count"], 0);
     assert_eq!(checked["added"], serde_json::json!([]));
-    let removed: u64 = checked["removed"].as_array().unwrap().iter()
+    let removed: u64 = checked["removed"]
+        .as_array()
+        .unwrap()
+        .iter()
         .filter(|item| item["kind"] == "isolated_copper")
         .map(|item| item["count"].as_u64().unwrap())
         .sum();

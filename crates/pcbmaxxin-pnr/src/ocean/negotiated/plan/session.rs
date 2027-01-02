@@ -159,20 +159,33 @@ impl PreviewSession {
 
     pub fn repair(&mut self, request: super::Repair) -> Result<serde_json::Value> {
         let start = Instant::now();
-        if request.revision.is_some_and(|r| r != self.history.revision()) {
+        if request
+            .revision
+            .is_some_and(|r| r != self.history.revision())
+        {
             return Err("stale preview revision".into());
         }
         let deadline = request.deadline(start)?;
         self.check_source()?;
         let current = self.current()?;
-        let plan = self.history.last().and_then(|old| old.origin.plan()).cloned();
+        let plan = self
+            .history
+            .last()
+            .and_then(|old| old.origin.plan())
+            .cloned();
         let super::repair::Candidate {
             board: actual,
             export,
             patch,
             mut report,
             ..
-        } = request.run(&current, &self.input, self.rounds, deadline, plan.as_deref())?;
+        } = request.run(
+            &current,
+            &self.input,
+            self.rounds,
+            deadline,
+            plan.as_deref(),
+        )?;
         super::repair::check_plan(plan.as_deref(), &actual)?;
         let assessment = super::score::assess(&current, &actual);
         report["diff"] = assessment.diff;
@@ -331,7 +344,8 @@ impl PreviewSession {
                 Board::load(candidate.export.path())?.with_checked_fills(&refilled)?
             }
         };
-        let tasks = plan.into_iter()
+        let tasks = plan
+            .into_iter()
             .flat_map(|plan| &plan.tasks)
             .map(|t| t.measure(&refilled))
             .collect::<Result<Vec<_>>>()?;

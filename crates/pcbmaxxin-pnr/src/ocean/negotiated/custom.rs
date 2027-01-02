@@ -310,13 +310,7 @@ impl Spacing {
         let maximum = self.rules.iter().map(|(_, d)| *d).fold(0., f64::max);
         let mut index = SpacingIndex::new(&circuit, nets.len(), maximum);
         for (i, n) in nets.iter().enumerate() {
-            self.update(
-                &mut index,
-                &circuit,
-                i,
-                n.id,
-                emit(n, &solver.grid),
-            );
+            self.update(&mut index, &circuit, i, n.id, emit(n, &solver.grid));
         }
         checks.index = Some(index);
         let (initial, changed, remaining) =
@@ -381,13 +375,7 @@ impl Spacing {
                     continue;
                 };
                 let prior = std::mem::replace(&mut net.route, trial);
-                let old = self.update(
-                    index,
-                    circuit,
-                    idx,
-                    net.id,
-                    emit(net, &solver.grid),
-                );
+                let old = self.update(index, circuit, idx, net.id, emit(net, &solver.grid));
                 if retry.is_some() {
                     checks.scans += 1;
                 }
@@ -431,13 +419,7 @@ impl Spacing {
                 let n = &nets[i];
                 (
                     i,
-                    self.update(
-                        index,
-                        &circuit,
-                        i,
-                        n.id,
-                        emit(n, &solver.grid),
-                    ),
+                    self.update(index, &circuit, i, n.id, emit(n, &solver.grid)),
                 )
             })
             .collect();
@@ -463,11 +445,7 @@ impl Spacing {
 
     // Rebuild clearance masks from current routes for the final exact
     // keepout repair after the custom legalization index is done.
-    pub(super) fn emit_routes(
-        &self,
-        grid: &Grid,
-        nets: &[Net],
-    ) -> Vec<Copper> {
+    pub(super) fn emit_routes(&self, grid: &Grid, nets: &[Net]) -> Vec<Copper> {
         nets.iter().map(|n| emit(n, grid)).collect()
     }
 
@@ -629,9 +607,10 @@ fn wildcard_named_and_gap_symmetry() {
     let g2 = Nets::from([2]);
     let mut spacing = Spacing::default();
     spacing.rules.push((Selector::Between(g1, g2), 0.4));
-    spacing
-        .rules
-        .push((Selector::UncoupledTracks(Nets::from([3, 4]), Layers::Inner), 0.25));
+    spacing.rules.push((
+        Selector::UncoupledTracks(Nets::from([3, 4]), Layers::Inner),
+        0.25,
+    ));
     spacing.pairs.insert(3, 4);
     spacing.pairs.insert(4, 3);
     assert_eq!(spacing.gap(1, 2, None), spacing.gap(2, 1, None));

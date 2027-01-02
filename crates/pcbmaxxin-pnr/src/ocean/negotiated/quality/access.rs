@@ -18,7 +18,9 @@ pub(super) fn align(board: &Board, rules: &mut Rules) -> bool {
     let mut rows = Vec::new();
     for fp in &board.footprints {
         for (i, p) in fp.pads.iter().enumerate() {
-            if p.is_thru_hole() || p.net_id == 0 || p.size_x.max(p.size_y) < LAND * p.size_x.min(p.size_y)
+            if p.is_thru_hole()
+                || p.net_id == 0
+                || p.size_x.max(p.size_y) < LAND * p.size_x.min(p.size_y)
             {
                 continue;
             }
@@ -134,9 +136,7 @@ impl PadExit<'_> {
                 continue;
             }
             for q in &ofp.pads {
-                if q.net_id == self.id
-                    || q.smd_side().is_some_and(|side| side != self.pad_side)
-                {
+                if q.net_id == self.id || q.smd_side().is_some_and(|side| side != self.pad_side) {
                     continue;
                 }
                 let (qx, qy) = ofp.pad_world_pos(q);
@@ -194,10 +194,7 @@ impl PadExit<'_> {
             }
             for near in [0.06, 0.15, 0.30] {
                 if near + cross.abs() < along - 1e-5 {
-                    let b0 = (
-                        self.edge.0 + self.u.0 * near,
-                        self.edge.1 + self.u.1 * near,
-                    );
+                    let b0 = (self.edge.0 + self.u.0 * near, self.edge.1 + self.u.1 * near);
                     let b1 = (
                         b0.0 + self.u.0 * cross.abs() + self.perp.0 * cross,
                         b0.1 + self.u.1 * cross.abs() + self.perp.1 * cross,
@@ -212,10 +209,7 @@ impl PadExit<'_> {
                 let start_slot = near + sc.abs();
                 let end_slot = along - jog_out;
                 if start_slot < end_slot - 1e-4 {
-                    let b0 = (
-                        self.edge.0 + self.u.0 * near,
-                        self.edge.1 + self.u.1 * near,
-                    );
+                    let b0 = (self.edge.0 + self.u.0 * near, self.edge.1 + self.u.1 * near);
                     let b1 = (
                         self.edge.0 + self.u.0 * start_slot + self.perp.0 * sc,
                         self.edge.1 + self.u.1 * start_slot + self.perp.1 * sc,
@@ -443,9 +437,7 @@ pub(in crate::ocean::negotiated) fn leads(
                                 id,
                                 layer,
                                 pin.cell,
-                                other
-                                    .filter(|o| pin.mask & o.mask != 0)
-                                    .map(|o| o.cell),
+                                other.filter(|o| pin.mask & o.mask != 0).map(|o| o.cell),
                                 512,
                             )
                     };

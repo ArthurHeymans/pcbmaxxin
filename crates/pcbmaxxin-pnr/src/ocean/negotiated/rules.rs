@@ -242,8 +242,14 @@ impl Rules {
         requested_pitch: f64,
         taper: &[String],
     ) -> Result<(Self, Targets), Box<dyn std::error::Error>> {
-        let (rules, targets) =
-            Self::resolve(board, knobs, project, requested_pitch, Dimensions::Declared, taper)?;
+        let (rules, targets) = Self::resolve(
+            board,
+            knobs,
+            project,
+            requested_pitch,
+            Dimensions::Declared,
+            taper,
+        )?;
         if targets.is_empty() {
             return Err(format!("no net is in any of the classes {taper:?}").into());
         }
@@ -265,16 +271,25 @@ impl Rules {
     }
 
     pub(super) fn net_gap(&self, net: u32) -> f64 {
-        self.classes.as_ref().map_or(self.clearance, |c| c.profile(net).gap)
+        self.classes
+            .as_ref()
+            .map_or(self.clearance, |c| c.profile(net).gap)
     }
 
     /// The clearance most nets keep, and the nets that keep another one.
     pub(in super::super) fn net_gaps(&self) -> (f64, std::collections::HashMap<u32, f64>) {
-        self.classes.as_ref().map_or((self.clearance, Default::default()), |c| {
-            // Like the grid, reserve the maximum around unassigned pads.
-            let special = std::iter::once((0, self.clearance));
-            (c.normal.gap, special.chain(c.assigned().map(|(id, p)| (id, p.gap))).collect())
-        })
+        self.classes
+            .as_ref()
+            .map_or((self.clearance, Default::default()), |c| {
+                // Like the grid, reserve the maximum around unassigned pads.
+                let special = std::iter::once((0, self.clearance));
+                (
+                    c.normal.gap,
+                    special
+                        .chain(c.assigned().map(|(id, p)| (id, p.gap)))
+                        .collect(),
+                )
+            })
     }
 
     /// Apply partial task overrides without downgrading unoverridden netclass
@@ -355,7 +370,10 @@ impl Rules {
             if !matches!(rules.pad_exits, PadExits::Disabled) {
                 rules.pad_exits = PadExits::FullWidth;
             }
-            let gap = rules.classes.as_ref().map_or(rules.clearance, |c| c.normal.gap);
+            let gap = rules
+                .classes
+                .as_ref()
+                .map_or(rules.clearance, |c| c.normal.gap);
             let limit = (width + gap) * 0.999;
             if rules.pitch > limit {
                 rules.pitch = limit;
@@ -455,14 +473,10 @@ impl Rules {
             ).into());
         }
         let has_custom_dru = project.with_extension("kicad_dru").try_exists()?;
-        let floor = limits
-            .and_then(|r| r.min_clearance)
-            .unwrap_or(default_min);
+        let floor = limits.and_then(|r| r.min_clearance).unwrap_or(default_min);
         let ring = if min_ring > 0. { min_ring } else { 0.1 };
         let gap = k.clearance_mm.max(floor);
-        let fab_min_width = min_track_width
-            .unwrap_or(default_min)
-            .max(min_connection);
+        let fab_min_width = min_track_width.unwrap_or(default_min).max(min_connection);
         // Zero project minima disable KiCad's checks; keep safe fabrication
         // floors so neither dense-array fitting nor trapped leads emit
         // unmanufacturable tracks or microvias.
@@ -512,7 +526,12 @@ impl Rules {
                 if fitted != base {
                     eprintln!(
                         "[rules] dense array escape fit: Default track {:.3} -> {:.3} mm, via {:.3}/{:.3} -> {:.3}/{:.3} mm",
-                        base.width, fitted.width, base.diameter, base.drill, fitted.diameter, fitted.drill
+                        base.width,
+                        fitted.width,
+                        base.diameter,
+                        base.drill,
+                        fitted.diameter,
+                        fitted.drill
                     );
                     if fitted.width + 1e-6 < base.width {
                         fitted_from_width = Some(base.width);
@@ -603,16 +622,24 @@ impl Rules {
             PadExits::FullWidth
         };
         for name in taper {
-            let mut found = json["net_settings"]["classes"].as_array().into_iter().flatten();
+            let mut found = json["net_settings"]["classes"]
+                .as_array()
+                .into_iter()
+                .flatten();
             let Some(wide) = found.find(|c| c["name"] == **name) else {
                 return Err(format!("the project has no net class {name:?}").into());
             };
-            if wide["track_width"].as_f64().is_none_or(|w| w <= normal.width) {
+            if wide["track_width"]
+                .as_f64()
+                .is_none_or(|w| w <= normal.width)
+            {
                 return Err(format!("net class {name:?} is no wider than Default").into());
             }
         }
         if !taper.is_empty() && resolved.is_none() {
-            return Err("cannot tell which nets are in a class: unsupported net class patterns".into());
+            return Err(
+                "cannot tell which nets are in a class: unsupported net class patterns".into(),
+            );
         }
         // Without per-net classes every net shares one profile. A project
         // whose assignments this router cannot read routes every net with
@@ -695,7 +722,9 @@ impl Rules {
             5.
         };
         let pitch_limit = classes.as_ref().map_or(normal.width + normal.gap, |c| {
-            c.assigned().map(|(_, p)| p.width + p.gap).fold(normal.width + normal.gap, f64::min)
+            c.assigned()
+                .map(|(_, p)| p.width + p.gap)
+                .fold(normal.width + normal.gap, f64::min)
         }) * 0.999;
         let pitch = requested_pitch
             .min(if dense { 0.1 } else { 0.095 })
@@ -759,8 +788,7 @@ impl Rules {
         };
         let close = 0.5 * (diameter - drill) + 1e-7 < clearance;
         // Keep the conservative floor on unresolved class assignments.
-        let pad_floor = if inferred
-            && (classes.is_some() || clearance <= k.clearance_mm.max(floor))
+        let pad_floor = if inferred && (classes.is_some() || clearance <= k.clearance_mm.max(floor))
         {
             floor
         } else {
@@ -804,7 +832,11 @@ impl Rules {
                 let required = c.view_count();
                 let current = Grid::view_capacity(board, pitch).min(required);
                 match capacity.min(required).cmp(&current) {
-                    std::cmp::Ordering::Greater if aligned <= requested_pitch.min(diameter / 3.5) => aligned,
+                    std::cmp::Ordering::Greater
+                        if aligned <= requested_pitch.min(diameter / 3.5) =>
+                    {
+                        aligned
+                    }
                     std::cmp::Ordering::Less => pitch,
                     _ => pitch.min(aligned),
                 }
@@ -818,64 +850,61 @@ impl Rules {
         let mut pitch = pitch.min(pitch_limit);
         if inferred
             && !dense
-            && let Some((aligned, phase)) = escape::align_leads(
-                board,
-                pitch,
-                width,
-                clearance,
-                pad_floor,
-                classes.as_ref(),
-            )
+            && let Some((aligned, phase)) =
+                escape::align_leads(board, pitch, width, clearance, pad_floor, classes.as_ref())
         {
             pitch = aligned;
             lead_phase = phase;
         }
-        Ok((Self {
-            pad_floor,
-            lead_phase,
-            classes,
-            pairs: pairs.into(),
-            pair_gap: None,
-            order: if dense || fine_leads {
-                SearchOrder::EscapeDenseArray
-            } else {
-                SearchOrder::Alternate
+        Ok((
+            Self {
+                pad_floor,
+                lead_phase,
+                classes,
+                pairs: pairs.into(),
+                pair_gap: None,
+                order: if dense || fine_leads {
+                    SearchOrder::EscapeDenseArray
+                } else {
+                    SearchOrder::Alternate
+                },
+                annulus: if close {
+                    Annulus::AllowContact
+                } else {
+                    Annulus::Separate
+                },
+                plane_policy: PlanePolicy::Strict,
+                pad_exits,
+                fitted_power_targets,
+                width,
+                clearance,
+                diameter,
+                drill,
+                // Keep copper at least a clearance from the outline even when
+                // the project disables its edge check.
+                edge: limits
+                    .and_then(|r| r.min_copper_edge_clearance)
+                    .unwrap_or(0.5)
+                    .max(normal.gap),
+                hole_clearance: limits
+                    .and_then(|r| r.min_hole_clearance)
+                    .unwrap_or(0.25)
+                    .max(if close { clearance } else { 0. }),
+                drill_spacing: limits.and_then(|r| r.min_hole_to_hole).unwrap_or(0.25),
+                pitch,
+                search: SearchCosts {
+                    weight: 12,
+                    via_pressure: 10,
+                    blocked_layers: 0,
+                    smd_via_penalty: 0,
+                },
+                via_cost: ViaCost::Default,
+                // `RoutingScope` raises this for a large grid.
+                expansions: 400_000,
+                tolerance: 1e-7,
             },
-            annulus: if close {
-                Annulus::AllowContact
-            } else {
-                Annulus::Separate
-            },
-            plane_policy: PlanePolicy::Strict,
-            pad_exits,
-            fitted_power_targets,
-            width,
-            clearance,
-            diameter,
-            drill,
-            // Keep copper at least a clearance from the outline even when
-            // the project disables its edge check.
-            edge: limits
-                .and_then(|r| r.min_copper_edge_clearance)
-                .unwrap_or(0.5)
-                .max(normal.gap),
-            hole_clearance: limits
-                .and_then(|r| r.min_hole_clearance)
-                .unwrap_or(0.25)
-                .max(if close { clearance } else { 0. }),
-            drill_spacing: limits.and_then(|r| r.min_hole_to_hole).unwrap_or(0.25),
-            pitch,
-            search: SearchCosts {
-                weight: 12,
-                via_pressure: 10,
-                blocked_layers: 0,
-                smd_via_penalty: 0,
-            },
-            via_cost: ViaCost::Default,
-            // `RoutingScope` raises this for a large grid.
-            expansions: 400_000,
-            tolerance: 1e-7,
-        }, targets))
+            targets,
+        ))
     }
     pub(in super::super) fn for_repair(
         board: &Board,
@@ -902,14 +931,22 @@ impl Rules {
 
     /// Coarsen pitch within legal spacing limits so `views` views of `region`
     /// fit inside the grid cell budget.
-    pub(in super::super) fn fit_budget(&self, board: &Board, region: Rect, views: usize) -> Option<Self> {
+    pub(in super::super) fn fit_budget(
+        &self,
+        board: &Board,
+        region: Rect,
+        views: usize,
+    ) -> Option<Self> {
         let region = region.intersect(board.outline)?;
         let layers = Grid::routing_layers(board).count();
         let (min_spacing, normal_spacing) = self.classes.as_ref().map_or(
             (self.width + self.clearance, self.width + self.clearance),
             |c| {
                 let normal = c.normal.width + c.normal.gap;
-                let min = c.assigned().map(|(_, p)| p.width + p.gap).fold(normal, f64::min);
+                let min = c
+                    .assigned()
+                    .map(|(_, p)| p.width + p.gap)
+                    .fold(normal, f64::min);
                 (min, normal)
             },
         );
@@ -962,7 +999,12 @@ impl Rules {
     }
 
     pub(in super::super) fn layer_plane_cost(&self, board: &Board, name: &str) -> u32 {
-        let inner_idx = |l: &str| l.strip_prefix("In")?.strip_suffix(".Cu")?.parse::<u32>().ok();
+        let inner_idx = |l: &str| {
+            l.strip_prefix("In")?
+                .strip_suffix(".Cu")?
+                .parse::<u32>()
+                .ok()
+        };
         let Some(inner_num) = inner_idx(name) else {
             return 0;
         };
@@ -1047,4 +1089,3 @@ impl Rules {
         })
     }
 }
-

@@ -52,7 +52,11 @@ fn separated(
             Via,
         }
         let next_contact = if via { Contact::Via } else { Contact::Wire };
-        let old_contact = if land || dropped { Contact::Via } else { Contact::Wire };
+        let old_contact = if land || dropped {
+            Contact::Via
+        } else {
+            Contact::Wire
+        };
         let radius = match (next_contact, old_contact) {
             (Contact::Via, Contact::Via) => r.via_via(),
             (Contact::Wire, Contact::Wire) => {
@@ -330,9 +334,7 @@ fn search(
                 }
                 let n = layer * g.area + y * g.nx + x;
                 let diag = dx != 0 && dy != 0;
-                if !g.free_for_wire(n, ids[i])
-                    || !g.permits_step(tips[i], n, dx, dy, ids[i])
-                {
+                if !g.free_for_wire(n, ids[i]) || !g.permits_step(tips[i], n, dx, dy, ids[i]) {
                     continue;
                 }
                 let bend = previous.is_some_and(|p| p[i] + n != 2 * tips[i]);
@@ -352,8 +354,12 @@ fn search(
             c.demand == 0 && (c.owner == 0 || c.owner == ids[i])
         }) {
             // The step below charges the landing cells, not the drills.
-            let necks = tips.iter().map(|t| g.holes + t % g.area).filter(|&hole| g.is_reserved(hole))
-                .map(|hole| u32::from(g.cells[hole].history)).sum::<u32>();
+            let necks = tips
+                .iter()
+                .map(|t| g.holes + t % g.area)
+                .filter(|&hole| g.is_reserved(hole))
+                .map(|hole| u32::from(g.cells[hole].history))
+                .sum::<u32>();
             for l in 0..g.layers.len() {
                 if l == layer {
                     continue;
@@ -534,7 +540,9 @@ pub(super) fn route(solver: &mut Solver<'_>, nets: &mut [Net], gap: f64) -> Resu
             }
             net.route.occupy(&mut solver.grid, false);
             let mut paths = std::mem::take(&mut net.route.paths);
-            solver.search.reserve(solver.grid.for_net(net.id), &paths[0], true);
+            solver
+                .search
+                .reserve(solver.grid.for_net(net.id), &paths[0], true);
             for (j, job) in net.tasks.iter().enumerate() {
                 if j == trunk {
                     continue;
@@ -552,7 +560,9 @@ pub(super) fn route(solver: &mut Solver<'_>, nets: &mut [Net], gap: f64) -> Resu
                     break;
                 };
                 stub.task = j;
-                solver.search.reserve(solver.grid.for_net(net.id), &stub, true);
+                solver
+                    .search
+                    .reserve(solver.grid.for_net(net.id), &stub, true);
                 paths.push(stub);
             }
             for p in &paths {

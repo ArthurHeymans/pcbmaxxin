@@ -266,7 +266,14 @@ fn build_place_problem(board: &Board, knobs: &Knobs) -> GpuPlaceProblem {
     let keepouts: Vec<f32> = knobs
         .keepouts
         .iter()
-        .flat_map(|k| [k.x0_mm as f32, k.y0_mm as f32, k.x1_mm as f32, k.y1_mm as f32])
+        .flat_map(|k| {
+            [
+                k.x0_mm as f32,
+                k.y0_mm as f32,
+                k.x1_mm as f32,
+                k.y1_mm as f32,
+            ]
+        })
         .collect();
 
     GpuPlaceProblem {
@@ -312,16 +319,42 @@ fn run_cpu_place(problem: &GpuPlaceProblem, seeds: usize) -> (usize, f32, Vec<f3
                     if problem.fixed[i] != 0 {
                         continue;
                     }
-                    let u = hash_u01((seed as u32).wrapping_mul(747_796_405).wrapping_add((i as u32).wrapping_mul(2_891_336_453)).wrapping_add(17));
-                    let v = hash_u01((seed as u32).wrapping_mul(1_664_525).wrapping_add((i as u32).wrapping_mul(1_013_904_223)).wrapping_add(31));
+                    let u = hash_u01(
+                        (seed as u32)
+                            .wrapping_mul(747_796_405)
+                            .wrapping_add((i as u32).wrapping_mul(2_891_336_453))
+                            .wrapping_add(17),
+                    );
+                    let v = hash_u01(
+                        (seed as u32)
+                            .wrapping_mul(1_664_525)
+                            .wrapping_add((i as u32).wrapping_mul(1_013_904_223))
+                            .wrapping_add(31),
+                    );
                     let hw = problem.half_w[i];
                     let hh = problem.half_h[i];
                     if seed % 2 == 1 {
-                        px[i] = clamp_in_bounds(px[i] + (u - 0.5) * 0.35 * bw, problem.x0 + hw, problem.x1 - hw);
-                        py[i] = clamp_in_bounds(py[i] + (v - 0.5) * 0.35 * bh, problem.y0 + hh, problem.y1 - hh);
+                        px[i] = clamp_in_bounds(
+                            px[i] + (u - 0.5) * 0.35 * bw,
+                            problem.x0 + hw,
+                            problem.x1 - hw,
+                        );
+                        py[i] = clamp_in_bounds(
+                            py[i] + (v - 0.5) * 0.35 * bh,
+                            problem.y0 + hh,
+                            problem.y1 - hh,
+                        );
                     } else {
-                        px[i] = clamp_in_bounds(problem.x0 + hw + u * (bw - 2.0 * hw).max(0.1), problem.x0 + hw, problem.x1 - hw);
-                        py[i] = clamp_in_bounds(problem.y0 + hh + v * (bh - 2.0 * hh).max(0.1), problem.y0 + hh, problem.y1 - hh);
+                        px[i] = clamp_in_bounds(
+                            problem.x0 + hw + u * (bw - 2.0 * hw).max(0.1),
+                            problem.x0 + hw,
+                            problem.x1 - hw,
+                        );
+                        py[i] = clamp_in_bounds(
+                            problem.y0 + hh + v * (bh - 2.0 * hh).max(0.1),
+                            problem.y0 + hh,
+                            problem.y1 - hh,
+                        );
                     }
                 }
             }
@@ -410,9 +443,13 @@ fn run_cpu_place(problem: &GpuPlaceProblem, seeds: usize) -> (usize, f32, Vec<f3
                         let oy = (hh + khh) - dy.abs();
                         if ox > 0.0 && oy > 0.0 {
                             if ox < oy {
-                                gx[i] -= problem.boundary_weight * ox * if dx >= 0.0 { 1.0 } else { -1.0 };
+                                gx[i] -= problem.boundary_weight
+                                    * ox
+                                    * if dx >= 0.0 { 1.0 } else { -1.0 };
                             } else {
-                                gy[i] -= problem.boundary_weight * oy * if dy >= 0.0 { 1.0 } else { -1.0 };
+                                gy[i] -= problem.boundary_weight
+                                    * oy
+                                    * if dy >= 0.0 { 1.0 } else { -1.0 };
                             }
                         }
                     }

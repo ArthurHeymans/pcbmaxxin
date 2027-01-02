@@ -55,7 +55,11 @@ impl Tip {
         // Only at a flat end may the centreline stop outside the land.
         // The round cap must overlap it by at least half the trace radius.
         let flat = pad.size_x.min(pad.size_y) * 0.5 - pad.corner_radius;
-        let allowance = if across.abs() <= flat { width * 0.25 } else { 0. };
+        let allowance = if across.abs() <= flat {
+            width * 0.25
+        } else {
+            0.
+        };
         (along < 0., allowance)
     }
 }
@@ -150,7 +154,10 @@ pub(super) fn align_leads(
             .count()
     };
     let old_phase = Grid::pad_phase(board, pitch);
-    let before: usize = [0, 1].map(|axis| blocked(pitch, axis, old_phase[axis])).iter().sum();
+    let before: usize = [0, 1]
+        .map(|axis| blocked(pitch, axis, old_phase[axis]))
+        .iter()
+        .sum();
     if before == 0 {
         return None;
     }
@@ -167,7 +174,9 @@ pub(super) fn align_leads(
         let axes = [0, 1].map(|axis| {
             let mut votes = BTreeMap::new();
             for &(_, _, pos, _) in critical.iter().filter(|c| c.1 == axis) {
-                *votes.entry((pos * steps).rem_euclid(period)).or_insert(0usize) += 1;
+                *votes
+                    .entry((pos * steps).rem_euclid(period))
+                    .or_insert(0usize) += 1;
             }
             votes
                 .into_iter()
@@ -176,15 +185,24 @@ pub(super) fn align_leads(
                     (blocked(fine, axis, phase), std::cmp::Reverse(count), phase)
                 })
                 .min_by_key(|&(blocked, count, _)| (blocked, count))
-                .map_or((blocked(fine, axis, fallback[axis]), None), |(n, _, phase)| (n, Some(phase)))
+                .map_or(
+                    (blocked(fine, axis, fallback[axis]), None),
+                    |(n, _, phase)| (n, Some(phase)),
+                )
         });
-        Fit { sealed: axes[0].0 + axes[1].0, pitch: fine, phase: axes.map(|(_, phase)| phase) }
+        Fit {
+            sealed: axes[0].0 + axes[1].0,
+            pitch: fine,
+            phase: axes.map(|(_, phase)| phase),
+        }
     };
     let mut best: Option<Fit> = None;
     for steps in (period + nm(pitch) - 1) / nm(pitch).. {
         let next = fit(steps);
         // Four times the cells is the most a few more pins may cost.
-        if next.pitch < (pitch / 2.).max(0.025) || !Grid::keeps_classes(board, classes, next.pitch, pitch) {
+        if next.pitch < (pitch / 2.).max(0.025)
+            || !Grid::keeps_classes(board, classes, next.pitch, pitch)
+        {
             break;
         }
         let done = next.sealed == 0;
@@ -218,7 +236,12 @@ const LANE_AXES: [super::Point; 4] = {
 /// Retained tracks need not lie on any pad row, so a lane between two of
 /// them can miss every line of the ordinary lattice. Return lattices that
 /// reach the most such length on `layers`, or on all if empty, coarsest first.
-pub(super) fn align_lanes(board: &Board, rules: &Rules, nets: &HashSet<u32>, layers: &[String]) -> Vec<Rules> {
+pub(super) fn align_lanes(
+    board: &Board,
+    rules: &Rules,
+    nets: &HashSet<u32>,
+    layers: &[String],
+) -> Vec<Rules> {
     struct Wall {
         at: f64,
         span: [f64; 2],
@@ -227,52 +250,89 @@ pub(super) fn align_lanes(board: &Board, rules: &Rules, nets: &HashSet<u32>, lay
     }
     const MIN_LANE_MM: f64 = 0.2;
     // Nets of one class need its lanes. A mixed group gets the Default ones.
-    let (width, gap) = rules.classes.as_ref().map_or((rules.width, rules.clearance), |c| {
-        let mut own = nets.iter().map(|&n| c.exception(n).unwrap_or(c.normal));
-        let first = own.next().unwrap_or(c.normal);
-        let p = if own.all(|p| p == first) { first } else { c.normal };
-        (p.width, p.gap)
-    });
+    let (width, gap) = rules
+        .classes
+        .as_ref()
+        .map_or((rules.width, rules.clearance), |c| {
+            let mut own = nets.iter().map(|&n| c.exception(n).unwrap_or(c.normal));
+            let first = own.next().unwrap_or(c.normal);
+            let p = if own.all(|p| p == first) {
+                first
+            } else {
+                c.normal
+            };
+            (p.width, p.gap)
+        });
     let reach = |net: u32, half: f64| half + rules.net_gap(net).max(gap) + width / 2.;
     let dot = |a: super::Point, b: super::Point| a.0 * b.0 + a.1 * b.1;
     let mut lanes = [const { Vec::<Lane>::new() }; 4];
     let allowed = |l: &&String| layers.is_empty() || layers.contains(l);
-    for layer in Grid::routing_layers(board).map(|i| &board.copper_layers[i].name).filter(allowed) {
+    for layer in Grid::routing_layers(board)
+        .map(|i| &board.copper_layers[i].name)
+        .filter(allowed)
+    {
         for (axis, &normal) in LANE_AXES.iter().enumerate() {
             let along = (-normal.1, normal.0);
-            let tracks = board.segments.iter().filter(|s| s.layer == *layer).filter_map(|s| {
-                let (a, b) = ((s.x0, s.y0), (s.x1, s.y1));
-                let (p, q) = (dot(a, normal), dot(b, normal));
-                let (u, v) = (dot(a, along), dot(b, along));
-                // Coordinates are whole nanometres at best and often microns.
-                ((p - q).abs() < 0.002 && (u - v).abs() > MIN_LANE_MM).then(|| Wall {
-                    at: (p + q) / 2., span: [u.min(v), u.max(v)], reach: reach(s.net_id, s.width / 2.), track: true,
-                })
-            });
+            let tracks = board
+                .segments
+                .iter()
+                .filter(|s| s.layer == *layer)
+                .filter_map(|s| {
+                    let (a, b) = ((s.x0, s.y0), (s.x1, s.y1));
+                    let (p, q) = (dot(a, normal), dot(b, normal));
+                    let (u, v) = (dot(a, along), dot(b, along));
+                    // Coordinates are whole nanometres at best and often microns.
+                    ((p - q).abs() < 0.002 && (u - v).abs() > MIN_LANE_MM).then(|| Wall {
+                        at: (p + q) / 2.,
+                        span: [u.min(v), u.max(v)],
+                        reach: reach(s.net_id, s.width / 2.),
+                        track: true,
+                    })
+                });
             let vias = board.vias.iter().map(|v| {
                 let (p, u) = (dot((v.x, v.y), normal), dot((v.x, v.y), along));
-                Wall { at: p, span: [u, u], reach: reach(v.net_id, v.size / 2.), track: false }
+                Wall {
+                    at: p,
+                    span: [u, u],
+                    reach: reach(v.net_id, v.size / 2.),
+                    track: false,
+                }
             });
             let mut walls: Vec<_> = tracks.chain(vias).collect();
             walls.sort_by(|a, b| a.at.total_cmp(&b.at));
             let widest = walls.iter().map(|w| w.reach).fold(0., f64::max);
             for (i, a) in walls.iter().enumerate() {
-                for b in walls[i + 1..].iter().take_while(|b| b.at - a.at < 2. * widest + rules.pitch) {
+                for b in walls[i + 1..]
+                    .iter()
+                    .take_while(|b| b.at - a.at < 2. * widest + rules.pitch)
+                {
                     let (lo, hi) = (a.at + a.reach, b.at - b.reach);
                     let slack = hi - lo;
                     let span = [a.span[0].max(b.span[0]), a.span[1].min(b.span[1])];
-                    if !(a.track || b.track) || slack < -LANE_TOLERANCE || slack >= rules.pitch || span[1] < span[0] {
+                    if !(a.track || b.track)
+                        || slack < -LANE_TOLERANCE
+                        || slack >= rules.pitch
+                        || span[1] < span[0]
+                    {
                         continue;
                     }
                     let at = (lo + hi) / 2.;
                     // Something else may already run down the middle.
                     let near = walls.partition_point(|w| w.at < at - widest);
-                    let taken = walls[near..].iter().take_while(|w| w.at <= at + widest).any(|w| {
-                        (w.at - at).abs() < w.reach - slack.max(0.) / 2. - LANE_TOLERANCE
-                            && w.span[0] <= span[1] && w.span[1] >= span[0]
-                    });
+                    let taken = walls[near..]
+                        .iter()
+                        .take_while(|w| w.at <= at + widest)
+                        .any(|w| {
+                            (w.at - at).abs() < w.reach - slack.max(0.) / 2. - LANE_TOLERANCE
+                                && w.span[0] <= span[1]
+                                && w.span[1] >= span[0]
+                        });
                     if !taken {
-                        lanes[axis].push(Lane { at, slack, length: (span[1] - span[0]).max(MIN_LANE_MM) });
+                        lanes[axis].push(Lane {
+                            at,
+                            slack,
+                            length: (span[1] - span[0]).max(MIN_LANE_MM),
+                        });
                     }
                 }
             }
@@ -289,10 +349,22 @@ pub(super) fn align_lanes(board: &Board, rules: &Rules, nets: &HashSet<u32>, lay
         let pads = Grid::pad_phase(board, pitch);
         let fine = pitch * std::f64::consts::FRAC_1_SQRT_2;
         let score = |x: f64, y: f64| {
-            let phases = [(x, pitch), (y, pitch), (dot((x, y), LANE_AXES[2]), fine), (dot((x, y), LANE_AXES[3]), fine)];
-            lanes.iter().zip(phases).flat_map(|(lanes, (phase, pitch))| {
-                lanes.iter().filter(move |l| hit(l, pitch, phase)).map(|l| l.length)
-            }).sum::<f64>()
+            let phases = [
+                (x, pitch),
+                (y, pitch),
+                (dot((x, y), LANE_AXES[2]), fine),
+                (dot((x, y), LANE_AXES[3]), fine),
+            ];
+            lanes
+                .iter()
+                .zip(phases)
+                .flat_map(|(lanes, (phase, pitch))| {
+                    lanes
+                        .iter()
+                        .filter(move |l| hit(l, pitch, phase))
+                        .map(|l| l.length)
+                })
+                .sum::<f64>()
         };
         // Lanes drawn as a bundle share a phase. Try each one once.
         let distinct = |at: &mut dyn Iterator<Item = f64>| {
@@ -304,7 +376,10 @@ pub(super) fn align_lanes(board: &Board, rules: &Rules, nets: &HashSet<u32>, lay
         let mut best = (0., [0.; 2]);
         for x in distinct(&mut lanes[0].iter().map(|l| l.at).chain([pads[0]])) {
             // A diagonal lane fixes y once x is chosen.
-            let ys = lanes[1].iter().map(|l| l.at).chain([pads[1]])
+            let ys = lanes[1]
+                .iter()
+                .map(|l| l.at)
+                .chain([pads[1]])
                 .chain(lanes[2].iter().map(|l| x - l.at * std::f64::consts::SQRT_2))
                 .chain(lanes[3].iter().map(|l| l.at * std::f64::consts::SQRT_2 - x));
             for y in distinct(&mut { ys }) {
@@ -440,7 +515,8 @@ pub fn shift_passives(
     }
     let scope = super::RoutingScope::for_board(board, rules)
         .ok_or("unsupported layer stack or grid too large")?;
-    let grid = Grid::new(board, scope.rules()).ok_or("unsupported layer stack or grid too large")?;
+    let grid =
+        Grid::new(board, scope.rules()).ok_or("unsupported layer stack or grid too large")?;
     let initial = blocked(board, &grid);
     if initial.is_empty() {
         return Ok(());

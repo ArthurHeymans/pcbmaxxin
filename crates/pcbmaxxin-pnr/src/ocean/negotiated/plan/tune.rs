@@ -23,13 +23,7 @@ impl SkewMetric<'_> {
         let mut vias = Vec::new();
         let mut edges = Edges::new(&n.route.paths);
         for path in &n.route.paths {
-            path.emit(
-                n.id,
-                &solver.grid,
-                &mut tracks,
-                &mut vias,
-                &mut edges,
-            );
+            path.emit(n.id, &solver.grid, &mut tracks, &mut vias, &mut edges);
         }
         match self {
             Self::Length(_) => Ok(tracks
