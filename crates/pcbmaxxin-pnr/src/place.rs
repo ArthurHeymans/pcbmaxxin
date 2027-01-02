@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Instant;
 
 use pcbmaxxin_core::{Board, BoardEdge, Knobs, Side};
@@ -27,6 +27,43 @@ pub fn run_placement(
     use_gpu: bool,
 ) -> Result<PlaceSummary, PnrError> {
     let seeds = seeds.max(1);
+
+    // Apply explicit anchor rotations and fixed coordinates before building the
+    // solver problem so footprint extents and edge anchors reflect the final
+    // orientation and fixed poses never lose precision through an `f32` round-trip.
+    let by_ref: HashMap<String, usize> = board
+        .footprints
+        .iter()
+        .enumerate()
+        .map(|(i, f)| (f.refdes.clone(), i))
+        .collect();
+    let margin = knobs.place.courtyard_margin_mm;
+    for anchor in &knobs.anchors {
+        if let Some(&idx) = by_ref.get(&anchor.refdes) {
+            let fp = &mut board.footprints[idx];
+            if let Some(rot) = anchor.rot_deg {
+                fp.set_rotation(rot);
+            }
+            if let Some(x) = anchor.x_mm {
+                fp.x = x;
+            }
+            if let Some(y) = anchor.y_mm {
+                fp.y = y;
+            }
+            if let Some(edge) = anchor.edge {
+                let bbox = fp.world_bbox(margin);
+                let hw = 0.5 * bbox.width();
+                let hh = 0.5 * bbox.height();
+                match edge {
+                    BoardEdge::Left => fp.x = board.outline.x0 + hw,
+                    BoardEdge::Right => fp.x = board.outline.x1 - hw,
+                    BoardEdge::Top => fp.y = board.outline.y0 + hh,
+                    BoardEdge::Bottom => fp.y = board.outline.y1 - hh,
+                }
+            }
+        }
+    }
+
     let problem = build_place_problem(board, knobs);
 
     let (backend, best_seed, best_loss, xs, ys, solver_ms) = if use_gpu {
@@ -52,28 +89,20 @@ pub fn run_placement(
         )
     };
 
-    for (fp, (&x, &y)) in board.footprints.iter_mut().zip(xs.iter().zip(ys.iter())) {
-        fp.x = x as f64;
-        fp.y = y as f64;
-    }
-
-    // Apply explicit anchor rotations if specified.
-    let by_ref: HashMap<String, usize> = board
+    for ((fp, &is_fixed), (&x, &y)) in board
         .footprints
-        .iter()
-        .enumerate()
-        .map(|(i, f)| (f.refdes.clone(), i))
-        .collect();
-    for anchor in &knobs.anchors {
-        if let Some(&idx) = by_ref.get(&anchor.refdes)
-            && let Some(rot) = anchor.rot_deg
-        {
-            board.footprints[idx].rot_deg = rot;
+        .iter_mut()
+        .zip(problem.fixed.iter())
+        .zip(xs.iter().zip(ys.iter()))
+    {
+        if is_fixed == 0 {
+            fp.x = x as f64;
+            fp.y = y as f64;
         }
     }
 
     let t_leg = Instant::now();
-    legalize_overlaps(board, &problem.fixed, knobs.place.courtyard_margin_mm);
+    legalize_overlaps(board, &problem.fixed, &knobs.keepouts, margin);
     let legalize_ms = t_leg.elapsed().as_secs_f64() * 1000.0;
 
     Ok(PlaceSummary {
@@ -91,8 +120,8 @@ fn build_place_problem(board: &Board, knobs: &Knobs) -> GpuPlaceProblem {
     let margin = knobs.place.courtyard_margin_mm;
     let by_ref = board.footprint_index_by_refdes();
 
-    let mut init_x: Vec<f32> = board.footprints.iter().map(|f| f.x as f32).collect();
-    let mut init_y: Vec<f32> = board.footprints.iter().map(|f| f.y as f32).collect();
+    let init_x: Vec<f32> = board.footprints.iter().map(|f| f.x as f32).collect();
+    let init_y: Vec<f32> = board.footprints.iter().map(|f| f.y as f32).collect();
     let half_w: Vec<f32> = board
         .footprints
         .iter()
@@ -111,30 +140,20 @@ fn build_place_problem(board: &Board, knobs: &Knobs) -> GpuPlaceProblem {
             Side::Back => 1,
         })
         .collect();
-    let mut fixed = vec![0u32; num_fp];
+    let mut fixed: Vec<u32> = board
+        .footprints
+        .iter()
+        .map(|f| u32::from(f.locked))
+        .collect();
 
     for anchor in &knobs.anchors {
         if let Some(&idx) = by_ref.get(anchor.refdes.as_str()) {
             fixed[idx] = 1;
-            if let Some(x) = anchor.x_mm {
-                init_x[idx] = x as f32;
-            }
-            if let Some(y) = anchor.y_mm {
-                init_y[idx] = y as f32;
-            }
-            if let Some(edge) = anchor.edge {
-                match edge {
-                    BoardEdge::Left => init_x[idx] = (board.outline.x0 as f32) + half_w[idx],
-                    BoardEdge::Right => init_x[idx] = (board.outline.x1 as f32) - half_w[idx],
-                    BoardEdge::Top => init_y[idx] = (board.outline.y0 as f32) + half_h[idx],
-                    BoardEdge::Bottom => init_y[idx] = (board.outline.y1 as f32) - half_h[idx],
-                }
-            }
         }
     }
 
     let ignored: HashSet<&str> = knobs.route.ignore_nets.iter().map(String::as_str).collect();
-    let mut net_fps: HashMap<u32, Vec<usize>> = HashMap::new();
+    let mut net_fps: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
     for (fp_idx, fp) in board.footprints.iter().enumerate() {
         for pad in &fp.pads {
             if pad.net_id == 0 {
@@ -374,6 +393,23 @@ fn run_cpu_place(problem: &GpuPlaceProblem, seeds: usize) -> (usize, f32, Vec<f3
                     }
                     let hw = problem.half_w[i];
                     let hh = problem.half_h[i];
+                    for &[kx0, ky0, kx1, ky1] in problem.keepouts.as_chunks::<4>().0 {
+                        let kcx = 0.5 * (kx0 + kx1);
+                        let kcy = 0.5 * (ky0 + ky1);
+                        let khw = 0.5 * (kx1 - kx0);
+                        let khh = 0.5 * (ky1 - ky0);
+                        let dx = px[i] - kcx;
+                        let dy = py[i] - kcy;
+                        let ox = (hw + khw) - dx.abs();
+                        let oy = (hh + khh) - dy.abs();
+                        if ox > 0.0 && oy > 0.0 {
+                            if ox < oy {
+                                gx[i] -= problem.boundary_weight * ox * if dx >= 0.0 { 1.0 } else { -1.0 };
+                            } else {
+                                gy[i] -= problem.boundary_weight * oy * if dy >= 0.0 { 1.0 } else { -1.0 };
+                            }
+                        }
+                    }
                     if px[i] - hw < problem.x0 {
                         gx[i] -= problem.boundary_weight * (problem.x0 - (px[i] - hw));
                     }
@@ -427,6 +463,32 @@ fn run_cpu_place(problem: &GpuPlaceProblem, seeds: usize) -> (usize, f32, Vec<f3
                     }
                 }
             }
+            for e in 0..problem.repel_a.len() {
+                let a = problem.repel_a[e] as usize;
+                let b = problem.repel_b[e] as usize;
+                let dist = (px[a] - px[b]).hypot(py[a] - py[b]);
+                if dist < problem.repel_min_dist[e] {
+                    loss += problem.repel_w[e] * (problem.repel_min_dist[e] - dist) * 4.0;
+                }
+            }
+            for i in 0..n {
+                if problem.fixed[i] != 0 {
+                    continue;
+                }
+                let hw = problem.half_w[i];
+                let hh = problem.half_h[i];
+                for &[kx0, ky0, kx1, ky1] in problem.keepouts.as_chunks::<4>().0 {
+                    let kcx = 0.5 * (kx0 + kx1);
+                    let kcy = 0.5 * (ky0 + ky1);
+                    let khw = 0.5 * (kx1 - kx0);
+                    let khh = 0.5 * (ky1 - ky0);
+                    let ox = (hw + khw) - (px[i] - kcx).abs();
+                    let oy = (hh + khh) - (py[i] - kcy).abs();
+                    if ox > 0.0 && oy > 0.0 {
+                        loss += problem.boundary_weight * ox * oy * 8.0;
+                    }
+                }
+            }
             (seed, loss, px, py)
         })
         .min_by(|a, b| a.1.total_cmp(&b.1))
@@ -455,8 +517,13 @@ fn hash_u01(mut h: u32) -> f32 {
     (h & 0xFFFF) as f32 / 65535.0
 }
 
-/// Deterministic iterative minimum-penetration overlap legalizer respecting anchors and outline.
-fn legalize_overlaps(board: &mut Board, fixed: &[u32], margin: f64) {
+/// Deterministic iterative minimum-penetration overlap legalizer respecting anchors, keepouts, and outline.
+fn legalize_overlaps(
+    board: &mut Board,
+    fixed: &[u32],
+    keepouts: &[pcbmaxxin_core::Keepout],
+    margin: f64,
+) {
     let n = board.footprints.len();
     for _ in 0..120 {
         let mut moved = false;
@@ -504,10 +571,25 @@ fn legalize_overlaps(board: &mut Board, fixed: &[u32], margin: f64) {
                 }
             }
         }
-        // Clamp movable footprints inside board outline.
+        // Expel movable footprints from keepouts and clamp inside board outline.
         for (fp, &is_fixed) in board.footprints.iter_mut().zip(fixed.iter()) {
             if is_fixed != 0 {
                 continue;
+            }
+            for ko in keepouts {
+                let b = fp.world_bbox(margin);
+                let ox = b.x1.min(ko.x1_mm) - b.x0.max(ko.x0_mm);
+                let oy = b.y1.min(ko.y1_mm) - b.y0.max(ko.y0_mm);
+                if ox > 1e-3 && oy > 1e-3 {
+                    moved = true;
+                    let kcx = 0.5 * (ko.x0_mm + ko.x1_mm);
+                    let kcy = 0.5 * (ko.y0_mm + ko.y1_mm);
+                    if ox < oy {
+                        fp.x += if fp.x >= kcx { ox + 0.02 } else { -(ox + 0.02) };
+                    } else {
+                        fp.y += if fp.y >= kcy { oy + 0.02 } else { -(oy + 0.02) };
+                    }
+                }
             }
             let b = fp.world_bbox(margin);
             let hw = 0.5 * b.width();

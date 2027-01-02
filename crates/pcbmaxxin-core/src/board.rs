@@ -126,6 +126,8 @@ pub struct Footprint {
     pub x: f64,
     pub y: f64,
     pub rot_deg: f64,
+    #[serde(default)]
+    pub locked: bool,
     /// Half-extents in footprint-local frame (from courtyard CST or pad extents).
     pub half_w: f64,
     pub half_h: f64,
@@ -133,6 +135,16 @@ pub struct Footprint {
 }
 
 impl Footprint {
+    /// Update footprint rotation and shift each pad's absolute KiCad world rotation by the same delta.
+    pub fn set_rotation(&mut self, rot_deg: f64) {
+        let delta = rot_deg - self.rot_deg;
+        self.rot_deg = rot_deg;
+        if delta.abs() > 1e-9 {
+            for pad in &mut self.pads {
+                pad.rot_deg = (pad.rot_deg + delta).rem_euclid(360.0);
+            }
+        }
+    }
     /// World-space AABB accounting for rotation and optional courtyard margin.
     pub fn world_bbox(&self, margin_mm: f64) -> Rect {
         let rad = self.rot_deg.to_radians();
@@ -555,6 +567,7 @@ impl Board {
                 x,
                 y,
                 rot_deg,
+                locked: fp.locked,
                 half_w,
                 half_h,
                 pads,
@@ -1453,25 +1466,67 @@ impl Board {
         for node in items {
             match list_head(node) {
                 Some("footprint") => {
-                    if let Some(fp) = self.footprints.get(fp_idx)
-                        && (!matches!(self.copper_edit, CopperEdit::Selected(_))
-                            || self.doc.ast().footprints.get(fp_idx).is_none_or(|src| {
-                                src.at != Some([fp.x, fp.y])
-                                    || src.rotation.unwrap_or_default() != fp.rot_deg
-                            }))
-                        && let Some(at_span) = find_child_span(node, "at")
-                    {
-                        let replacement = if fp.rot_deg.abs() > 1e-6 {
-                            format!(
-                                "(at {} {} {})",
-                                format_mm(fp.x),
-                                format_mm(fp.y),
-                                format_mm(fp.rot_deg)
-                            )
-                        } else {
-                            format!("(at {} {})", format_mm(fp.x), format_mm(fp.y))
-                        };
-                        edits.push((at_span.start, at_span.end, replacement));
+                    if let Some(fp) = self.footprints.get(fp_idx) {
+                        let orig_rot = self
+                            .doc
+                            .ast()
+                            .footprints
+                            .get(fp_idx)
+                            .and_then(|src| src.rotation)
+                            .unwrap_or_default();
+                        let rot_delta = fp.rot_deg - orig_rot;
+                        let moved_or_rotated = self.doc.ast().footprints.get(fp_idx).is_none_or(|src| {
+                            src.at != Some([fp.x, fp.y]) || rot_delta.abs() > 1e-6
+                        });
+                        if (!matches!(self.copper_edit, CopperEdit::Selected(_))
+                            || moved_or_rotated)
+                            && let Some(at_span) = find_child_span(node, "at")
+                        {
+                            let replacement = if fp.rot_deg.abs() > 1e-6 {
+                                format!(
+                                    "(at {} {} {})",
+                                    format_mm(fp.x),
+                                    format_mm(fp.y),
+                                    format_mm(fp.rot_deg)
+                                )
+                            } else {
+                                format!("(at {} {})", format_mm(fp.x), format_mm(fp.y))
+                            };
+                            edits.push((at_span.start, at_span.end, replacement));
+                        }
+                        // KiCad stores pad rotations in absolute world degrees, so rotating a
+                        // footprint must also shift each pad's `(at x y [rot])`.
+                        if rot_delta.abs() > 1e-6
+                            && let Node::List { items: fp_items, .. } = node
+                        {
+                            for pad_items in children(fp_items, "pad") {
+                                if let Some(pad_at) = pad_items.iter().find(|c| list_head(c) == Some("at"))
+                                    && let Node::List { items: at_items, span: pad_at_span } = pad_at
+                                    && let (Some(px), Some(py)) = (
+                                        at_items.get(1).and_then(atom_str).and_then(|s| s.parse::<f64>().ok()),
+                                        at_items.get(2).and_then(atom_str).and_then(|s| s.parse::<f64>().ok()),
+                                    )
+                                {
+                                    let orig_pad_rot = at_items
+                                        .get(3)
+                                        .and_then(atom_str)
+                                        .and_then(|s| s.parse::<f64>().ok())
+                                        .unwrap_or(0.0);
+                                    let new_pad_rot = (orig_pad_rot + rot_delta).rem_euclid(360.0);
+                                    let repl = if new_pad_rot.abs() > 1e-6 {
+                                        format!(
+                                            "(at {} {} {})",
+                                            format_mm(px),
+                                            format_mm(py),
+                                            format_mm(new_pad_rot)
+                                        )
+                                    } else {
+                                        format!("(at {} {})", format_mm(px), format_mm(py))
+                                    };
+                                    edits.push((pad_at_span.start, pad_at_span.end, repl));
+                                }
+                            }
+                        }
                     }
                     fp_idx += 1;
                 }
