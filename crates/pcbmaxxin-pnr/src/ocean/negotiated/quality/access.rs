@@ -116,7 +116,7 @@ struct PadExit<'a> {
     long: f64,
     u: Point,
     perp: Point,
-    width: f64,
+    search_width: f64,
     own_gap: f64,
     pitch: f64,
 }
@@ -270,7 +270,7 @@ impl PadExit<'_> {
         widths: &[f64],
         trapped: bool,
     ) -> Option<(usize, Vec<TrackSegment>, Point, f64)> {
-        let min_lead_w = *widths.last().unwrap_or(&self.width);
+        let min_lead_w = *widths.last().unwrap_or(&self.search_width);
         let slot_offsets = if trapped {
             self.slot_offsets_ahead(min_lead_w + 2. * self.own_gap)
         } else {
@@ -315,10 +315,10 @@ impl PadExit<'_> {
                             let gap = self.own_gap.max(other.gap);
                             let other_segs = &nets[other.net_idx].leads[other.lead_idx].segments;
                             (point.0 - other.anchor.0).hypot(point.1 - other.anchor.1)
-                                < (self.width + other.anchor_width) * 0.5 + gap - 1e-6
+                                < (self.search_width + other.anchor_width) * 0.5 + gap - 1e-6
                                 || other_segs.iter().any(|os| {
                                     crate::ocean::pt_seg_dist(point, (os.x0, os.y0), (os.x1, os.y1))
-                                        < (self.width + os.width) * 0.5 + gap + 1e-4
+                                        < (self.search_width + os.width) * 0.5 + gap + 1e-4
                                 })
                         });
                         if anchor_clash {
@@ -396,7 +396,7 @@ pub(in crate::ocean::negotiated) fn leads(
             let Some(net_idx) = nets.iter().position(|n| n.id == id) else {
                 continue;
             };
-            let (width, own_gap, pitch, layer, area, layer_name) = {
+            let (width, search_width, own_gap, pitch, layer, area, layer_name) = {
                 let g = solver.grid.for_net(id);
                 let l = if p.copper_side.unwrap_or(fp.side) == Side::Front {
                     0
@@ -404,6 +404,7 @@ pub(in crate::ocean::negotiated) fn leads(
                     g.layers.len() - 1
                 };
                 (
+                    g.emitted_profile(id).width,
                     g.profile.width,
                     g.profile.gap,
                     g.pitch,
@@ -468,7 +469,7 @@ pub(in crate::ocean::negotiated) fn leads(
                     let along = dx * u.0 + dy * u.1;
                     let across = (dx * perp.0 + dy * perp.1).abs();
                     let other = solver.grid.for_net(q.net_id).profile;
-                    let span = (width + other.width) / 2. + own_gap.max(other.gap);
+                    let span = (search_width + other.width) / 2. + own_gap.max(other.gap);
                     along.abs() < 1e-4 && across < span + pitch
                 });
             if !stranded_or_trapped && !crowded {
@@ -510,7 +511,7 @@ pub(in crate::ocean::negotiated) fn leads(
                 long,
                 u,
                 perp,
-                width,
+                search_width,
                 own_gap,
                 pitch,
             };
@@ -557,7 +558,7 @@ pub(in crate::ocean::negotiated) fn leads(
                     net_id: id,
                     layer,
                     anchor: point,
-                    anchor_width: width,
+                    anchor_width: search_width,
                     gap: own_gap,
                 });
             }

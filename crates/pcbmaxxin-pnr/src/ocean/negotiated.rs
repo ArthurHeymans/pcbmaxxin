@@ -1752,7 +1752,7 @@ impl Path {
         self.nodes = out;
     }
 
-    /// Copper for this path with the dimensions of the net's view.
+    /// Copper for this path with the dimensions of the net's declared class profile.
     fn emit(
         &self,
         net: u32,
@@ -1767,7 +1767,7 @@ impl Path {
             let (a, b) = (self.nodes[i], self.nodes[i + 1]);
             copper.pending.remove(&(a.min(b), a.max(b)))
         };
-        let own = grid.for_net(net).profile;
+        let own = grid.emitted_profile(net);
         for &id in &self.drills {
             let (x, y) = grid.xy(id);
             vias.push(Via {
@@ -2142,7 +2142,7 @@ fn selected_requests(
                             }
                             let delta = (p.0 - center.0, p.1 - center.1);
                             let (other_end, allowance) = tip.map_or((false, 0.), |end| {
-                                end.contact(delta, pad, grid.profile.width)
+                                end.contact(delta, pad, grid.emitted_profile(net_id).width)
                             });
                             let rank = (other_end, delta.0.hypot(delta.1));
                             if rank < best && pad_sdf(center, pad, p) <= allowance {
