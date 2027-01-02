@@ -5,7 +5,7 @@ use super::{
     TrackSegment, Via, differential_pairs,
 };
 use crate::ocean::copper::{Copper, SpacingIndex};
-use kiutils_sexpr::{Atom, Node};
+use kiutils_sexpr::Node;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
@@ -77,24 +77,7 @@ impl Layers {
     }
 }
 
-fn atom(n: &Node) -> Option<&str> {
-    match n {
-        Node::Atom {
-            atom: Atom::Symbol(s) | Atom::Quoted(s),
-            ..
-        } => Some(s),
-        _ => None,
-    }
-}
-fn list<'a>(node: &'a Node, head: &str) -> Option<&'a [Node]> {
-    let Node::List { items, .. } = node else {
-        return None;
-    };
-    (atom(items.first()?)? == head).then_some(&items[1..])
-}
-fn field<'a>(nodes: &'a [Node], head: &str) -> Option<&'a str> {
-    nodes.iter().find_map(|n| atom(list(n, head)?.first()?))
-}
+use pcbmaxxin_core::sexpr::{atom_str as atom, field, list_args as list};
 
 // Netclass assignments in older projects are literal. For patterns only
 // handle simple names and leading/trailing '*' wildcards, not regexes.

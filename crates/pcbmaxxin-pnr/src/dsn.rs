@@ -2,7 +2,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::process::Command;
 
-use kiutils_sexpr::{Atom, Node, parse_one};
+use kiutils_sexpr::{Node, parse_one};
+use pcbmaxxin_core::sexpr::{atom_str, find_child, list_head};
 use pcbmaxxin_core::{Board, Knobs, Side, TrackSegment, Via};
 
 use crate::PnrError;
@@ -244,6 +245,18 @@ pub fn import_specctra_ses(board: &mut Board, knobs: &Knobs, ses_path: &Path) ->
         .iter()
         .map(|n| (n.name.as_str(), n.id))
         .collect();
+    // `escape_dsn` strips quotes on export, so also map unique quote-stripped
+    // names back to their KiCad net ID.
+    let mut escaped_net_id: HashMap<String, Option<u32>> = HashMap::new();
+    for n in &board.nets {
+        let esc = escape_dsn(&n.name);
+        if esc != n.name {
+            escaped_net_id
+                .entry(esc)
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(n.id));
+        }
+    }
 
     // Find `(routes (resolution um <mul>) (network_out (net ...)))`.
     let mut res_scale = 1.0 / 1000.0; // default um -> mm
@@ -254,17 +267,25 @@ pub fn import_specctra_ses(board: &mut Board, knobs: &Knobs, ses_path: &Path) ->
         if let Some(res_node) = find_child(routes, "resolution")
             && let Node::List { items, .. } = res_node
         {
-            let unit = items.get(1).and_then(atom_str).unwrap_or("um");
+            let unit = items
+                .get(1)
+                .and_then(atom_str)
+                .ok_or_else(|| PnrError::Drc("SES resolution missing unit".into()))?;
             let mul = items
                 .get(2)
                 .and_then(atom_str)
                 .and_then(|s| s.parse::<f64>().ok())
-                .unwrap_or(10.0);
+                .filter(|&v| v.is_finite() && v > 0.0)
+                .ok_or_else(|| PnrError::Drc("SES resolution missing positive multiplier".into()))?;
             res_scale = match unit {
                 "um" => 1.0 / (1000.0 * mul),
                 "mm" => 1.0 / mul,
                 "mil" => 0.0254 / mul,
-                _ => 1.0 / (1000.0 * mul),
+                other => {
+                    return Err(PnrError::Drc(format!(
+                        "unsupported SES resolution unit: {other}"
+                    )));
+                }
             };
         }
         if let Some(net_out) = find_child(routes, "network_out")
@@ -280,7 +301,11 @@ pub fn import_specctra_ses(board: &mut Board, knobs: &Knobs, ses_path: &Path) ->
                 let Some(nname) = n_items.get(1).and_then(atom_str) else {
                     continue;
                 };
-                let net_id = *net_id_by_name.get(nname).unwrap_or(&0);
+                let net_id = net_id_by_name
+                    .get(nname)
+                    .copied()
+                    .or_else(|| escaped_net_id.get(nname).copied().flatten())
+                    .ok_or_else(|| PnrError::Drc(format!("SES references unknown net: {nname}")))?;
                 if net_id == 0 {
                     continue;
                 }
@@ -293,14 +318,32 @@ pub fn import_specctra_ses(board: &mut Board, knobs: &Knobs, ses_path: &Path) ->
                                 && let Some(w_raw) =
                                     p_items.get(2).and_then(atom_str).and_then(|s| s.parse::<f64>().ok())
                             {
-                                let width = (w_raw * res_scale).max(0.10);
+                                let width = w_raw * res_scale;
+                                if !width.is_finite() || width <= 0.0 {
+                                    return Err(PnrError::Drc(format!(
+                                        "SES wire on net {nname} has invalid width: {w_raw}"
+                                    )));
+                                }
                                 let coords: Vec<f64> = p_items
                                     .iter()
                                     .skip(3)
-                                    .filter_map(atom_str)
-                                    .filter_map(|s| s.parse::<f64>().ok())
-                                    .collect();
-                                let (pairs, _) = coords.as_chunks::<2>();
+                                    .map(|node| {
+                                        atom_str(node)
+                                            .and_then(|s| s.parse::<f64>().ok())
+                                            .filter(|v| v.is_finite())
+                                            .ok_or_else(|| {
+                                                PnrError::Drc(format!(
+                                                    "SES wire on net {nname} has invalid coordinate"
+                                                ))
+                                            })
+                                    })
+                                    .collect::<Result<_, _>>()?;
+                                let (pairs, rem) = coords.as_chunks::<2>();
+                                if !rem.is_empty() {
+                                    return Err(PnrError::Drc(format!(
+                                        "SES wire on net {nname} has odd coordinate count"
+                                    )));
+                                }
                                 for pair in pairs.windows(2) {
                                     let x0 = pair[0][0] * res_scale;
                                     let y0 = -pair[0][1] * res_scale;
@@ -395,13 +438,15 @@ pub fn run_freerouting_cli(dsn_path: &Path, ses_path: &Path, max_passes: usize) 
     let output = match direct {
         Ok(o) if o.status.success() && ses_path.exists() => o,
         _ => Command::new("nix-shell")
-            .args(["-p", "freerouting", "--run"])
-            .arg(format!(
-                "freerouting -de '{}' -do '{}' -mp {} --gui.enabled=false",
-                dsn_path.display(),
-                ses_path.display(),
-                mp
-            ))
+            .args([
+                "-p",
+                "freerouting",
+                "--run",
+                "exec freerouting -de \"$DSN\" -do \"$SES\" -mp \"$MP\" --gui.enabled=false",
+            ])
+            .env("DSN", dsn_path)
+            .env("SES", ses_path)
+            .env("MP", &mp)
             .output()
             .map_err(|e| PnrError::Drc(format!("failed running freerouting: {e}")))?,
     };
@@ -415,28 +460,4 @@ pub fn run_freerouting_cli(dsn_path: &Path, ses_path: &Path, max_passes: usize) 
 
 fn escape_dsn(s: &str) -> String {
     s.replace('"', "")
-}
-
-fn atom_str(node: &Node) -> Option<&str> {
-    match node {
-        Node::Atom {
-            atom: Atom::Symbol(s) | Atom::Quoted(s),
-            ..
-        } => Some(s.as_str()),
-        _ => None,
-    }
-}
-
-fn list_head(node: &Node) -> Option<&str> {
-    match node {
-        Node::List { items, .. } => items.first().and_then(atom_str),
-        _ => None,
-    }
-}
-
-fn find_child<'a>(node: &'a Node, name: &str) -> Option<&'a Node> {
-    let Node::List { items, .. } = node else {
-        return None;
-    };
-    items.iter().find(|c| list_head(c) == Some(name))
 }

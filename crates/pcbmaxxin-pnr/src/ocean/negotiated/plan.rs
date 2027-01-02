@@ -668,7 +668,7 @@ fn group_once(
             }
             for n in &mut nets {
                 n.route = Default::default();
-                n.contested = usize::MAX;
+                n.contested = None;
             }
             seeded = 0;
             solver.negotiate(&mut nets, rounds, &PlaneFeedback::default(), None);

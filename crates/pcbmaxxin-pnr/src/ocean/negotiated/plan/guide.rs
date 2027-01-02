@@ -179,7 +179,7 @@ pub(super) fn seed(solver: &mut Solver<'_>, nets: &mut [Net], backend: Guide) ->
             if candidate.paths.len() == 1 {
                 net.route = candidate;
                 net.route.occupy(&mut solver.grid, true);
-                net.contested = 0;
+                net.contested = Some(0);
                 count += 1;
             }
         }

@@ -1,8 +1,6 @@
 //! GPU-accelerated multi-seed analytical PCB placement and 3D grid wavefront routing
 //! on NVIDIA CUDA (via `cudarc` + NVRTC dynamic loading).
 
-#![cfg_attr(feature = "gpu", allow(unsafe_code))]
-
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -54,6 +52,79 @@ pub struct GpuPlaceProblem {
     pub learning_rate: f32,
 }
 
+impl GpuPlaceProblem {
+    /// Validate parallel SoA slice lengths, index bounds, and `u32` launch limits
+    /// before passing host buffers to CUDA kernels.
+    pub fn validate(&self, num_seeds: usize) -> Result<(), GpuError> {
+        if self.num_fp == 0 || num_seeds == 0 {
+            return Err(GpuError::Invalid("empty placement problem".into()));
+        }
+        let num_fp_u32 = u32::try_from(self.num_fp)
+            .map_err(|_| GpuError::Invalid("num_fp exceeds u32".into()))?;
+        u32::try_from(num_seeds)
+            .map_err(|_| GpuError::Invalid("num_seeds exceeds u32".into()))?;
+        num_seeds
+            .checked_mul(self.num_fp)
+            .and_then(|slots| slots.checked_mul(std::mem::size_of::<f32>()))
+            .ok_or_else(|| GpuError::Invalid("placement buffer size overflows usize".into()))?;
+
+        let check_len = |name: &str, len: usize, expected: usize| -> Result<(), GpuError> {
+            if len != expected {
+                return Err(GpuError::Invalid(format!(
+                    "{name} length {len} != expected {expected}"
+                )));
+            }
+            Ok(())
+        };
+        check_len("init_x", self.init_x.len(), self.num_fp)?;
+        check_len("init_y", self.init_y.len(), self.num_fp)?;
+        check_len("half_w", self.half_w.len(), self.num_fp)?;
+        check_len("half_h", self.half_h.len(), self.num_fp)?;
+        check_len("side", self.side.len(), self.num_fp)?;
+        check_len("fixed", self.fixed.len(), self.num_fp)?;
+
+        let n_att = self.attract_a.len();
+        u32::try_from(n_att)
+            .map_err(|_| GpuError::Invalid("attract edge count exceeds u32".into()))?;
+        check_len("attract_b", self.attract_b.len(), n_att)?;
+        check_len("attract_w", self.attract_w.len(), n_att)?;
+        check_len("attract_max_dist", self.attract_max_dist.len(), n_att)?;
+        if self
+            .attract_a
+            .iter()
+            .chain(&self.attract_b)
+            .any(|&idx| idx >= num_fp_u32)
+        {
+            return Err(GpuError::Invalid("attract edge index out of bounds".into()));
+        }
+
+        let n_rep = self.repel_a.len();
+        u32::try_from(n_rep)
+            .map_err(|_| GpuError::Invalid("repel edge count exceeds u32".into()))?;
+        check_len("repel_b", self.repel_b.len(), n_rep)?;
+        check_len("repel_w", self.repel_w.len(), n_rep)?;
+        check_len("repel_min_dist", self.repel_min_dist.len(), n_rep)?;
+        if self
+            .repel_a
+            .iter()
+            .chain(&self.repel_b)
+            .any(|&idx| idx >= num_fp_u32)
+        {
+            return Err(GpuError::Invalid("repel edge index out of bounds".into()));
+        }
+
+        if !self.keepouts.len().is_multiple_of(4) {
+            return Err(GpuError::Invalid(
+                "keepouts length must be a multiple of 4".into(),
+            ));
+        }
+        u32::try_from(self.keepouts.len() / 4)
+            .map_err(|_| GpuError::Invalid("keepout count exceeds u32".into()))?;
+
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct GpuPlaceResult {
     pub best_seed: usize,
@@ -76,6 +147,65 @@ pub struct GpuWaveProblem {
     pub dst_cells: Vec<u32>,
 }
 
+impl GpuWaveProblem {
+    /// Validate grid dimensions, cost buffer length, and source/destination cell bounds.
+    pub fn validate(&self) -> Result<usize, GpuError> {
+        if self.nx == 0 || self.ny == 0 || self.nlayers == 0 {
+            return Err(GpuError::Invalid("zero grid dimension".into()));
+        }
+        let ncells = (self.nx as usize)
+            .checked_mul(self.ny as usize)
+            .and_then(|v| v.checked_mul(self.nlayers as usize))
+            .ok_or_else(|| GpuError::Invalid("grid cell count overflows usize".into()))?;
+        let ncells_u32 = u32::try_from(ncells)
+            .ok()
+            .filter(|&n| n <= u32::MAX - 31)
+            .ok_or_else(|| GpuError::Invalid("grid cell count exceeds u32 mask limit".into()))?;
+        if self.cell_cost.len() != ncells {
+            return Err(GpuError::Invalid(format!(
+                "cell_cost length {} != expected {ncells}",
+                self.cell_cost.len()
+            )));
+        }
+        let max_step = self.via_cost.max(10);
+        let max_cell_cost = 0x3FFF_FFFFu32
+            .checked_sub(max_step)
+            .ok_or_else(|| GpuError::Invalid("via_cost exceeds wavefront cost ceiling".into()))?;
+        if self
+            .cell_cost
+            .iter()
+            .any(|&c| c != u32::MAX && c > max_cell_cost)
+        {
+            return Err(GpuError::Invalid(
+                "cell_cost exceeds wavefront cost ceiling".into(),
+            ));
+        }
+        if self.src_cells.len() != self.dst_cells.len() {
+            return Err(GpuError::Invalid(format!(
+                "src_cells length {} != dst_cells length {}",
+                self.src_cells.len(),
+                self.dst_cells.len()
+            )));
+        }
+        let num_nets = self.src_cells.len();
+        u32::try_from(num_nets)
+            .map_err(|_| GpuError::Invalid("net count exceeds u32".into()))?;
+        num_nets
+            .checked_mul(ncells)
+            .and_then(|v| v.checked_mul(std::mem::size_of::<u64>()))
+            .ok_or_else(|| GpuError::Invalid("wavefront buffer size overflows usize".into()))?;
+        if self
+            .src_cells
+            .iter()
+            .chain(&self.dst_cells)
+            .any(|&c| c >= ncells_u32)
+        {
+            return Err(GpuError::Invalid("src/dst cell index out of bounds".into()));
+        }
+        Ok(ncells)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct GpuWaveResult {
     /// Routed cell paths per connection (empty if unreachable).
@@ -86,12 +216,7 @@ pub struct GpuWaveResult {
 pub fn gpu_available() -> bool {
     #[cfg(feature = "gpu")]
     {
-        let prev = std::panic::take_hook();
-        std::panic::set_hook(Box::new(|_| {}));
-        let ok =
-            std::panic::catch_unwind(|| cudarc::driver::CudaContext::new(0).is_ok()).unwrap_or(false);
-        std::panic::set_hook(prev);
-        ok
+        cuda_impl::probe_available()
     }
     #[cfg(not(feature = "gpu"))]
     {
@@ -146,6 +271,10 @@ extern "C" __global__ void batch_place_seeds(
     const float* __restrict__ keepouts,
     float* __restrict__ out_x,
     float* __restrict__ out_y,
+    float* __restrict__ scratch_x,
+    float* __restrict__ scratch_y,
+    float* __restrict__ vel_x,
+    float* __restrict__ vel_y,
     float* __restrict__ out_loss,
     unsigned int num_fp,
     unsigned int num_attract,
@@ -164,16 +293,22 @@ extern "C" __global__ void batch_place_seeds(
     unsigned int tid = threadIdx.x;
     unsigned int bdim = blockDim.x;
 
-    float* px = out_x + (size_t)seed * (size_t)num_fp;
-    float* py = out_y + (size_t)seed * (size_t)num_fp;
+    size_t base = (size_t)seed * (size_t)num_fp;
+    float* cur_x = out_x + base;
+    float* cur_y = out_y + base;
+    float* nxt_x = scratch_x + base;
+    float* nxt_y = scratch_y + base;
+    float* vx = vel_x + base;
+    float* vy = vel_y + base;
 
     // Seed 0 starts from current positions; seeds >= 1 add deterministic hash jitter.
     float bw = fmaxf(bx1 - bx0, 1.0f);
     float bh = fmaxf(by1 - by0, 1.0f);
     for (unsigned int i = tid; i < num_fp; i += bdim) {
+        float x0, y0;
         if (fixed[i] != 0u || seed == 0u) {
-            px[i] = init_x[i];
-            py[i] = init_y[i];
+            x0 = init_x[i];
+            y0 = init_y[i];
         } else {
             unsigned int h1 = (seed * 747796405u + i * 2891336453u + 17u);
             h1 = ((h1 >> ((h1 >> 28u) + 4u)) ^ h1) * 277803737u;
@@ -189,31 +324,36 @@ extern "C" __global__ void batch_place_seeds(
             if ((seed & 1u) == 1u) {
                 float jx = (u - 0.5f) * 0.35f * bw;
                 float jy = (v - 0.5f) * 0.35f * bh;
-                px[i] = fminf(fmaxf(init_x[i] + jx, bx0 + hw), bx1 - hw);
-                py[i] = fminf(fmaxf(init_y[i] + jy, by0 + hh), by1 - hh);
+                x0 = fminf(fmaxf(init_x[i] + jx, bx0 + hw), bx1 - hw);
+                y0 = fminf(fmaxf(init_y[i] + jy, by0 + hh), by1 - hh);
             } else {
-                px[i] = bx0 + hw + u * fmaxf(bw - 2.0f * hw, 0.1f);
-                py[i] = by0 + hh + v * fmaxf(bh - 2.0f * hh, 0.1f);
+                x0 = bx0 + hw + u * fmaxf(bw - 2.0f * hw, 0.1f);
+                y0 = by0 + hh + v * fmaxf(bh - 2.0f * hh, 0.1f);
             }
         }
+        cur_x[i] = x0;
+        cur_y[i] = y0;
+        nxt_x[i] = x0;
+        nxt_y[i] = y0;
+        vx[i] = 0.0f;
+        vy[i] = 0.0f;
     }
     __syncthreads();
-
-    // Per-thread momentum buffer (supports up to 1024 footprints with 256 threads).
-    float vx_reg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    float vy_reg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 
     for (unsigned int iter = 0u; iter < iterations; ++iter) {
         float progress = (float)iter / (float)(iterations > 1u ? iterations - 1u : 1u);
         float lr = learning_rate * (1.0f - 0.75f * progress);
         float ov_scale = overlap_weight * (0.25f + 0.75f * progress);
 
-        unsigned int slot = 0u;
-        for (unsigned int i = tid; i < num_fp; i += bdim, ++slot) {
-            if (fixed[i] != 0u) continue;
+        for (unsigned int i = tid; i < num_fp; i += bdim) {
+            if (fixed[i] != 0u) {
+                nxt_x[i] = cur_x[i];
+                nxt_y[i] = cur_y[i];
+                continue;
+            }
 
-            float xi = px[i];
-            float yi = py[i];
+            float xi = cur_x[i];
+            float yi = cur_y[i];
             float hwi = half_w[i];
             float hhi = half_h[i];
             unsigned int si = side[i];
@@ -227,8 +367,8 @@ extern "C" __global__ void batch_place_seeds(
                 unsigned int b = attract_b[e];
                 if (a != i && b != i) continue;
                 unsigned int other = (a == i) ? b : a;
-                float dx = xi - px[other];
-                float dy = yi - py[other];
+                float dx = xi - cur_x[other];
+                float dy = yi - cur_y[other];
                 float dist = sqrtf(dx * dx + dy * dy + 0.04f);
                 float max_d = attract_max_dist[e];
                 if (max_d <= 0.0f || dist > max_d) {
@@ -241,8 +381,8 @@ extern "C" __global__ void batch_place_seeds(
             // 2. Pairwise courtyard overlap repulsion (same side).
             for (unsigned int j = 0u; j < num_fp; ++j) {
                 if (j == i || side[j] != si) continue;
-                float dx = xi - px[j];
-                float dy = yi - py[j];
+                float dx = xi - cur_x[j];
+                float dy = yi - cur_y[j];
                 float req_x = hwi + half_w[j];
                 float req_y = hhi + half_h[j];
                 float ox = req_x - fabsf(dx);
@@ -264,8 +404,8 @@ extern "C" __global__ void batch_place_seeds(
                 unsigned int b = repel_b[e];
                 if (a != i && b != i) continue;
                 unsigned int other = (a == i) ? b : a;
-                float dx = xi - px[other];
-                float dy = yi - py[other];
+                float dx = xi - cur_x[other];
+                float dy = yi - cur_y[other];
                 float dist = sqrtf(dx * dx + dy * dy + 0.04f);
                 float min_d = repel_min_dist[e];
                 if (dist < min_d) {
@@ -312,17 +452,33 @@ extern "C" __global__ void batch_place_seeds(
                 gy *= s;
             }
 
-            unsigned int r = slot < 4u ? slot : 3u;
-            vx_reg[r] = 0.80f * vx_reg[r] - lr * gx;
-            vy_reg[r] = 0.80f * vy_reg[r] - lr * gy;
+            float vxi = 0.80f * vx[i] - lr * gx;
+            float vyi = 0.80f * vy[i] - lr * gy;
+            vx[i] = vxi;
+            vy[i] = vyi;
 
-            float nx = fminf(fmaxf(xi + vx_reg[r], bx0 + hwi), bx1 - hwi);
-            float ny = fminf(fmaxf(yi + vy_reg[r], by0 + hhi), by1 - hhi);
-            px[i] = nx;
-            py[i] = ny;
+            float nx = fminf(fmaxf(xi + vxi, bx0 + hwi), bx1 - hwi);
+            float ny = fminf(fmaxf(yi + vyi, by0 + hhi), by1 - hhi);
+            nxt_x[i] = nx;
+            nxt_y[i] = ny;
+        }
+        __syncthreads();
+
+        float* tx = cur_x; cur_x = nxt_x; nxt_x = tx;
+        float* ty = cur_y; cur_y = nxt_y; nxt_y = ty;
+    }
+
+    // Ensure final positions reside in out_x/out_y when iterations is odd.
+    if (cur_x != out_x + base) {
+        for (unsigned int i = tid; i < num_fp; i += bdim) {
+            out_x[base + i] = cur_x[i];
+            out_y[base + i] = cur_y[i];
         }
         __syncthreads();
     }
+
+    float* px = out_x + base;
+    float* py = out_y + base;
 
     // Evaluate final scalar loss per seed (thread 0).
     if (tid == 0u) {
@@ -356,6 +512,26 @@ extern "C" __global__ void batch_place_seeds(
             float dist = hypotf(px[a] - px[b], py[a] - py[b]);
             if (dist < repel_min_dist[e]) {
                 loss += repel_w[e] * (repel_min_dist[e] - dist) * 4.0f;
+            }
+        }
+        for (unsigned int i = 0u; i < num_fp; ++i) {
+            if (fixed[i] != 0u) continue;
+            float hwi = half_w[i];
+            float hhi = half_h[i];
+            for (unsigned int k = 0u; k < num_keepouts; ++k) {
+                float kx0 = keepouts[4u * k + 0u];
+                float ky0 = keepouts[4u * k + 1u];
+                float kx1 = keepouts[4u * k + 2u];
+                float ky1 = keepouts[4u * k + 3u];
+                float kcx = 0.5f * (kx0 + kx1);
+                float kcy = 0.5f * (ky0 + ky1);
+                float khw = 0.5f * (kx1 - kx0);
+                float khh = 0.5f * (ky1 - ky0);
+                float ox = (hwi + khw) - fabsf(px[i] - kcx);
+                float oy = (hhi + khh) - fabsf(py[i] - kcy);
+                if (ox > 0.0f && oy > 0.0f) {
+                    loss += boundary_weight * ox * oy * 8.0f;
+                }
             }
         }
         out_loss[seed] = loss;
@@ -413,11 +589,11 @@ extern "C" __global__ void grid_wavefront_route(
         }
         __syncthreads();
 
-        unsigned int dst_best = (unsigned int)(dp[dst] >> 32);
+        unsigned int dst_best = (unsigned int)(atomicAdd(&dp[dst], 0ULL) >> 32);
 
         for (unsigned int idx = tid; idx < f_len; idx += bdim) {
             unsigned int u = f_in[idx];
-            unsigned int u_cost = (unsigned int)(dp[u] >> 32);
+            unsigned int u_cost = (unsigned int)(atomicAdd(&dp[u], 0ULL) >> 32);
             if (u_cost >= dst_best) continue;
 
             unsigned int l = u / plane;
@@ -461,7 +637,7 @@ extern "C" __global__ void grid_wavefront_route(
         unsigned int next_len = s_next_len;
         for (unsigned int i = tid; i < next_len; i += bdim) {
             unsigned int v = f_out[i];
-            in_next[v >> 5u] = 0u;
+            atomicAnd(&in_next[v >> 5u], ~(1u << (v & 31u)));
         }
         __syncthreads();
 
@@ -483,6 +659,25 @@ extern "C" __global__ void grid_wavefront_route(
     }
 
     static GPU_STATE: OnceLock<Result<GpuState, String>> = OnceLock::new();
+    static GPU_AVAILABLE: OnceLock<bool> = OnceLock::new();
+
+    pub fn probe_available() -> bool {
+        *GPU_AVAILABLE.get_or_init(|| {
+            let prev = std::panic::take_hook();
+            std::panic::set_hook(Box::new(|_| {}));
+            let ok = std::panic::catch_unwind(|| CudaContext::new(0).is_ok()).unwrap_or(false);
+            std::panic::set_hook(prev);
+            ok
+        })
+    }
+
+    fn upload_or_dummy<T: cudarc::driver::DeviceRepr + Copy>(
+        stream: &Arc<CudaStream>,
+        slice: &[T],
+        dummy: &[T; 1],
+    ) -> Result<cudarc::driver::CudaSlice<T>, GpuError> {
+        Ok(stream.clone_htod(if slice.is_empty() { &dummy[..] } else { slice })?)
+    }
 
     fn get_state() -> Result<&'static GpuState, GpuError> {
         let res = GPU_STATE.get_or_init(|| {
@@ -512,9 +707,7 @@ extern "C" __global__ void grid_wavefront_route(
         problem: &GpuPlaceProblem,
         num_seeds: usize,
     ) -> Result<GpuPlaceResult, GpuError> {
-        if problem.num_fp == 0 || num_seeds == 0 {
-            return Err(GpuError::Invalid("empty placement problem".into()));
-        }
+        problem.validate(num_seeds)?;
         let st = get_state()?;
         let _ = &st.ctx;
 
@@ -527,55 +720,23 @@ extern "C" __global__ void grid_wavefront_route(
 
         let dummy_u32 = [0u32];
         let dummy_f32 = [0.0f32];
-        let d_att_a = st.stream.clone_htod(if problem.attract_a.is_empty() {
-            &dummy_u32[..]
-        } else {
-            &problem.attract_a
-        })?;
-        let d_att_b = st.stream.clone_htod(if problem.attract_b.is_empty() {
-            &dummy_u32[..]
-        } else {
-            &problem.attract_b
-        })?;
-        let d_att_w = st.stream.clone_htod(if problem.attract_w.is_empty() {
-            &dummy_f32[..]
-        } else {
-            &problem.attract_w
-        })?;
-        let d_att_md = st.stream.clone_htod(if problem.attract_max_dist.is_empty() {
-            &dummy_f32[..]
-        } else {
-            &problem.attract_max_dist
-        })?;
+        let d_att_a = upload_or_dummy(&st.stream, &problem.attract_a, &dummy_u32)?;
+        let d_att_b = upload_or_dummy(&st.stream, &problem.attract_b, &dummy_u32)?;
+        let d_att_w = upload_or_dummy(&st.stream, &problem.attract_w, &dummy_f32)?;
+        let d_att_md = upload_or_dummy(&st.stream, &problem.attract_max_dist, &dummy_f32)?;
+        let d_rep_a = upload_or_dummy(&st.stream, &problem.repel_a, &dummy_u32)?;
+        let d_rep_b = upload_or_dummy(&st.stream, &problem.repel_b, &dummy_u32)?;
+        let d_rep_w = upload_or_dummy(&st.stream, &problem.repel_w, &dummy_f32)?;
+        let d_rep_md = upload_or_dummy(&st.stream, &problem.repel_min_dist, &dummy_f32)?;
+        let d_keepouts = upload_or_dummy(&st.stream, &problem.keepouts, &dummy_f32)?;
 
-        let d_rep_a = st.stream.clone_htod(if problem.repel_a.is_empty() {
-            &dummy_u32[..]
-        } else {
-            &problem.repel_a
-        })?;
-        let d_rep_b = st.stream.clone_htod(if problem.repel_b.is_empty() {
-            &dummy_u32[..]
-        } else {
-            &problem.repel_b
-        })?;
-        let d_rep_w = st.stream.clone_htod(if problem.repel_w.is_empty() {
-            &dummy_f32[..]
-        } else {
-            &problem.repel_w
-        })?;
-        let d_rep_md = st.stream.clone_htod(if problem.repel_min_dist.is_empty() {
-            &dummy_f32[..]
-        } else {
-            &problem.repel_min_dist
-        })?;
-        let d_keepouts = st.stream.clone_htod(if problem.keepouts.is_empty() {
-            &dummy_f32[..]
-        } else {
-            &problem.keepouts
-        })?;
-
-        let mut d_out_x = st.stream.alloc_zeros::<f32>(num_seeds * problem.num_fp)?;
-        let mut d_out_y = st.stream.alloc_zeros::<f32>(num_seeds * problem.num_fp)?;
+        let total_slots = num_seeds * problem.num_fp;
+        let mut d_out_x = st.stream.alloc_zeros::<f32>(total_slots)?;
+        let mut d_out_y = st.stream.alloc_zeros::<f32>(total_slots)?;
+        let mut d_scratch_x = st.stream.alloc_zeros::<f32>(total_slots)?;
+        let mut d_scratch_y = st.stream.alloc_zeros::<f32>(total_slots)?;
+        let mut d_vel_x = st.stream.alloc_zeros::<f32>(total_slots)?;
+        let mut d_vel_y = st.stream.alloc_zeros::<f32>(total_slots)?;
         let mut d_out_loss = st.stream.alloc_zeros::<f32>(num_seeds)?;
 
         let num_fp = problem.num_fp as u32;
@@ -608,6 +769,10 @@ extern "C" __global__ void grid_wavefront_route(
         builder.arg(&d_keepouts);
         builder.arg(&mut d_out_x);
         builder.arg(&mut d_out_y);
+        builder.arg(&mut d_scratch_x);
+        builder.arg(&mut d_scratch_y);
+        builder.arg(&mut d_vel_x);
+        builder.arg(&mut d_vel_y);
         builder.arg(&mut d_out_loss);
         builder.arg(&num_fp);
         builder.arg(&num_attract);
@@ -621,7 +786,12 @@ extern "C" __global__ void grid_wavefront_route(
         builder.arg(&problem.overlap_weight);
         builder.arg(&problem.boundary_weight);
         builder.arg(&problem.learning_rate);
-        unsafe { builder.launch(cfg)? };
+        // SAFETY: `problem.validate(num_seeds)` verified all buffer lengths, edge indices,
+        // and `u32` launch dimensions match the `batch_place_seeds` signature.
+        #[allow(unsafe_code)]
+        unsafe {
+            builder.launch(cfg)?;
+        }
         st.stream.synchronize()?;
         let kernel_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
@@ -648,6 +818,7 @@ extern "C" __global__ void grid_wavefront_route(
     }
 
     pub fn run_gpu_wavefront(problem: &GpuWaveProblem) -> Result<GpuWaveResult, GpuError> {
+        let ncells = problem.validate()?;
         let num_nets = problem.src_cells.len();
         if num_nets == 0 {
             return Ok(GpuWaveResult {
@@ -656,7 +827,6 @@ extern "C" __global__ void grid_wavefront_route(
             });
         }
         let st = get_state()?;
-        let ncells = (problem.nx as usize) * (problem.ny as usize) * (problem.nlayers as usize);
         let mask_words = ncells.div_ceil(32);
 
         let d_cost = st.stream.clone_htod(&problem.cell_cost)?;
@@ -667,7 +837,7 @@ extern "C" __global__ void grid_wavefront_route(
         let mut d_fb = st.stream.alloc_zeros::<u32>(num_nets * ncells)?;
         let mut d_mask = st.stream.alloc_zeros::<u32>(num_nets * mask_words)?;
 
-        let max_steps = (problem.nx + problem.ny) * 3;
+        let max_steps = problem.nx.saturating_add(problem.ny).saturating_mul(3);
         let cfg = LaunchConfig {
             grid_dim: (num_nets as u32, 1, 1),
             block_dim: (256, 1, 1),
@@ -688,7 +858,12 @@ extern "C" __global__ void grid_wavefront_route(
         builder.arg(&problem.nlayers);
         builder.arg(&problem.via_cost);
         builder.arg(&max_steps);
-        unsafe { builder.launch(cfg)? };
+        // SAFETY: `problem.validate()` verified `cell_cost.len() == ncells`,
+        // `src_cells`/`dst_cells` bounds, and `u32` launch dimensions.
+        #[allow(unsafe_code)]
+        unsafe {
+            builder.launch(cfg)?;
+        }
         st.stream.synchronize()?;
         let kernel_ms = t0.elapsed().as_secs_f64() * 1000.0;
 

@@ -88,8 +88,9 @@ pub fn render_board_png(
         for pad in &fp.pads {
             let (wx, wy) = fp.pad_world_pos(pad);
             let (px, py) = to_px(wx, wy);
-            let rx = (0.5 * pad.size_x as f32 * scale).max(1.5);
-            let ry = (0.5 * pad.size_y as f32 * scale).max(1.5);
+            let (pw, ph) = pad.world_size();
+            let rx = (0.5 * pw as f32 * scale).max(1.5);
+            let ry = (0.5 * ph as f32 * scale).max(1.5);
             let col = if pad.thru_hole {
                 Color::from_rgba8(235, 200, 95, 255)
             } else {
@@ -159,7 +160,16 @@ pub fn render_board_png(
     }
 
     // Board edge outline.
-    stroke_rect(&mut pixmap, bx0, by0, bx1, by1, 2.0, Color::from_rgba8(245, 220, 80, 255));
+    let edge_col = Color::from_rgba8(245, 220, 80, 255);
+    if board.edge_cuts.is_empty() {
+        stroke_rect(&mut pixmap, bx0, by0, bx1, by1, 2.0, edge_col);
+    } else {
+        for &(ax, ay, bx, by) in &board.edge_cuts {
+            let (x0, y0) = to_px(ax, ay);
+            let (x1, y1) = to_px(bx, by);
+            stroke_line(&mut pixmap, x0, y0, x1, y1, 2.0, edge_col);
+        }
+    }
 
     pixmap
         .save_png(out_path)

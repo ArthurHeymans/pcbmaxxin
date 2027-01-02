@@ -53,13 +53,6 @@ fn clear_keepouts(board: &Board, s: &TrackSegment) -> bool {
     })
 }
 
-struct Scratch(PathBuf);
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 /// Repair a routed board in memory. All intermediate saves are confined to
 /// an isolated project. Never publish KiCad's rewritten scratch document.
 pub fn repair_planes(
@@ -549,17 +542,9 @@ pub(super) fn split_or_lost(
     })
 }
 
-fn staged(rules_path: &Path) -> Result<(Scratch, PathBuf), Box<dyn std::error::Error>> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let path = std::env::temp_dir().join(format!(
-        "ocean-fill-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir(&path)?;
-    let scratch = Scratch(path);
-    let copy = scratch.0.join("candidate.kicad_pcb");
+fn staged(rules_path: &Path) -> Result<(tempfile::TempDir, PathBuf), Box<dyn std::error::Error>> {
+    let scratch = tempfile::Builder::new().prefix("ocean-fill-").tempdir()?;
+    let copy = scratch.path().join("candidate.kicad_pcb");
     for ext in ["kicad_pro", "kicad_dru"] {
         let source = rules_path.with_extension(ext);
         if source.try_exists()? {

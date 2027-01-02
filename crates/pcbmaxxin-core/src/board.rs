@@ -6,6 +6,8 @@ use kiutils_sexpr::{Atom, Node, Span};
 use serde::{Deserialize, Serialize};
 
 use crate::CoreError;
+use crate::geometry::{rounded_box_sdf, segment_segment_distance};
+use crate::sexpr::{atom_str, children, find_child, list_head, node_span, node_xy};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Side {
@@ -103,6 +105,13 @@ pub struct Pad {
     pub thru_hole: bool,
 }
 
+/// Copper face attachment of a pad, resolved against its parent footprint's side.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PadCopper {
+    Through,
+    Smd(Side),
+}
+
 impl Pad {
     /// World-space bounding `(width, height)` of the pad using its exact KiCad world rotation.
     pub fn world_size(&self) -> (f64, f64) {
@@ -112,6 +121,28 @@ impl Pad {
         (
             self.size_x * rc + self.size_y * rs,
             self.size_x * rs + self.size_y * rc,
+        )
+    }
+
+    /// Resolve whether this pad is through-hole or SMD on a specific copper face.
+    pub fn copper(&self, footprint_side: Side) -> PadCopper {
+        if self.thru_hole {
+            PadCopper::Through
+        } else {
+            PadCopper::Smd(self.copper_side.unwrap_or(footprint_side))
+        }
+    }
+
+    /// Signed distance from `p` to this rotated rounded-rectangle pad centered at `center`.
+    pub fn sdf_from_center(&self, center: (f64, f64), p: (f64, f64)) -> f64 {
+        let (sin, cos) = self.rot_deg.to_radians().sin_cos();
+        let (x, y) = (p.0 - center.0, p.1 - center.1);
+        rounded_box_sdf(
+            cos * x - sin * y,
+            sin * x + cos * y,
+            self.size_x * 0.5,
+            self.size_y * 0.5,
+            self.corner_radius,
         )
     }
 }
@@ -126,6 +157,8 @@ pub struct Footprint {
     pub x: f64,
     pub y: f64,
     pub rot_deg: f64,
+    #[serde(default)]
+    pub locked: bool,
     /// Half-extents in footprint-local frame (from courtyard CST or pad extents).
     pub half_w: f64,
     pub half_h: f64,
@@ -133,6 +166,16 @@ pub struct Footprint {
 }
 
 impl Footprint {
+    /// Update footprint rotation and shift each pad's absolute KiCad world rotation by the same delta.
+    pub fn set_rotation(&mut self, rot_deg: f64) {
+        let delta = rot_deg - self.rot_deg;
+        self.rot_deg = rot_deg;
+        if delta.abs() > 1e-9 {
+            for pad in &mut self.pads {
+                pad.rot_deg = (pad.rot_deg + delta).rem_euclid(360.0);
+            }
+        }
+    }
     /// World-space AABB accounting for rotation and optional courtyard margin.
     pub fn world_bbox(&self, margin_mm: f64) -> Rect {
         let rad = self.rot_deg.to_radians();
@@ -168,6 +211,12 @@ pub struct TrackSegment {
     pub width: f64,
     pub layer: String,
     pub net_id: u32,
+}
+
+impl TrackSegment {
+    pub fn length(&self) -> f64 {
+        (self.x1 - self.x0).hypot(self.y1 - self.y0)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -450,16 +499,22 @@ impl Board {
         let cst_pad_nets = extract_pad_nets_from_cst(doc.cst().nodes.first());
         let cst_pad_rots = extract_pad_rots_from_cst(doc.cst().nodes.first());
         let custom = custom_pad_bounds(doc.cst().nodes.first());
-        // The PCB AST exposes pad overrides but not the footprint default.
-        let local_clearances: Vec<Option<f64>> = match doc.cst().nodes.first() {
-            Some(Node::List { items, .. }) => children(items, "footprint")
-                .map(|fp| {
-                    let value = children(fp, "clearance").next()?.get(1)?;
-                    atom_str(value)?.parse().ok()
-                })
-                .collect(),
-            _ => Vec::new(),
-        };
+        // The PCB AST exposes pad overrides but not the footprint default, and
+        // treats `(locked no)` as locked. Read both from the lossless CST.
+        let (local_clearances, cst_locked): (Vec<Option<f64>>, Vec<bool>) =
+            match doc.cst().nodes.first() {
+                Some(Node::List { items, .. }) => children(items, "footprint")
+                    .map(|fp| {
+                        let clr = children(fp, "clearance")
+                            .next()
+                            .and_then(|c| c.get(1))
+                            .and_then(atom_str)
+                            .and_then(|s| s.parse().ok());
+                        (clr, copper_locked(fp))
+                    })
+                    .unzip(),
+                _ => (Vec::new(), Vec::new()),
+            };
 
         let mut footprints = Vec::with_capacity(ast.footprints.len());
         for (index, fp) in ast.footprints.iter().enumerate() {
@@ -555,6 +610,7 @@ impl Board {
                 x,
                 y,
                 rot_deg,
+                locked: cst_locked.get(index).copied().unwrap_or(fp.locked),
                 half_w,
                 half_h,
                 pads,
@@ -1453,25 +1509,67 @@ impl Board {
         for node in items {
             match list_head(node) {
                 Some("footprint") => {
-                    if let Some(fp) = self.footprints.get(fp_idx)
-                        && (!matches!(self.copper_edit, CopperEdit::Selected(_))
-                            || self.doc.ast().footprints.get(fp_idx).is_none_or(|src| {
-                                src.at != Some([fp.x, fp.y])
-                                    || src.rotation.unwrap_or_default() != fp.rot_deg
-                            }))
-                        && let Some(at_span) = find_child_span(node, "at")
-                    {
-                        let replacement = if fp.rot_deg.abs() > 1e-6 {
-                            format!(
-                                "(at {} {} {})",
-                                format_mm(fp.x),
-                                format_mm(fp.y),
-                                format_mm(fp.rot_deg)
-                            )
-                        } else {
-                            format!("(at {} {})", format_mm(fp.x), format_mm(fp.y))
-                        };
-                        edits.push((at_span.start, at_span.end, replacement));
+                    if let Some(fp) = self.footprints.get(fp_idx) {
+                        let orig_rot = self
+                            .doc
+                            .ast()
+                            .footprints
+                            .get(fp_idx)
+                            .and_then(|src| src.rotation)
+                            .unwrap_or_default();
+                        let rot_delta = fp.rot_deg - orig_rot;
+                        let moved_or_rotated = self.doc.ast().footprints.get(fp_idx).is_none_or(|src| {
+                            src.at != Some([fp.x, fp.y]) || rot_delta.abs() > 1e-6
+                        });
+                        if (!matches!(self.copper_edit, CopperEdit::Selected(_))
+                            || moved_or_rotated)
+                            && let Some(at_span) = find_child(node, "at").map(node_span)
+                        {
+                            let replacement = if fp.rot_deg.abs() > 1e-6 {
+                                format!(
+                                    "(at {} {} {})",
+                                    format_mm(fp.x),
+                                    format_mm(fp.y),
+                                    format_mm(fp.rot_deg)
+                                )
+                            } else {
+                                format!("(at {} {})", format_mm(fp.x), format_mm(fp.y))
+                            };
+                            edits.push((at_span.start, at_span.end, replacement));
+                        }
+                        // KiCad stores pad rotations in absolute world degrees, so rotating a
+                        // footprint must also shift each pad's `(at x y [rot])`.
+                        if rot_delta.abs() > 1e-6
+                            && let Node::List { items: fp_items, .. } = node
+                        {
+                            for pad_items in children(fp_items, "pad") {
+                                if let Some(pad_at) = pad_items.iter().find(|c| list_head(c) == Some("at"))
+                                    && let Node::List { items: at_items, span: pad_at_span } = pad_at
+                                    && let (Some(px), Some(py)) = (
+                                        at_items.get(1).and_then(atom_str).and_then(|s| s.parse::<f64>().ok()),
+                                        at_items.get(2).and_then(atom_str).and_then(|s| s.parse::<f64>().ok()),
+                                    )
+                                {
+                                    let orig_pad_rot = at_items
+                                        .get(3)
+                                        .and_then(atom_str)
+                                        .and_then(|s| s.parse::<f64>().ok())
+                                        .unwrap_or(0.0);
+                                    let new_pad_rot = (orig_pad_rot + rot_delta).rem_euclid(360.0);
+                                    let repl = if new_pad_rot.abs() > 1e-6 {
+                                        format!(
+                                            "(at {} {} {})",
+                                            format_mm(px),
+                                            format_mm(py),
+                                            format_mm(new_pad_rot)
+                                        )
+                                    } else {
+                                        format!("(at {} {})", format_mm(px), format_mm(py))
+                                    };
+                                    edits.push((pad_at_span.start, pad_at_span.end, repl));
+                                }
+                            }
+                        }
                     }
                     fp_idx += 1;
                 }
@@ -1586,48 +1684,6 @@ fn format_mm(v: f64) -> String {
 fn copper_locked(items: &[Node]) -> bool {
     items.iter().any(|n| atom_str(n) == Some("locked"))
         || children(items, "locked").any(|c| c.get(1).and_then(atom_str) != Some("no"))
-}
-
-fn node_span(node: &Node) -> Span {
-    match node {
-        Node::List { span, .. } | Node::Atom { span, .. } => *span,
-    }
-}
-
-fn atom_str(node: &Node) -> Option<&str> {
-    match node {
-        Node::Atom {
-            atom: Atom::Symbol(s) | Atom::Quoted(s),
-            ..
-        } => Some(s.as_str()),
-        _ => None,
-    }
-}
-
-fn list_head(node: &Node) -> Option<&str> {
-    match node {
-        Node::List { items, .. } => items.first().and_then(atom_str),
-        _ => None,
-    }
-}
-
-fn find_child_span(node: &Node, name: &str) -> Option<Span> {
-    let Node::List { items, .. } = node else {
-        return None;
-    };
-    items
-        .iter()
-        .find(|child| list_head(child) == Some(name))
-        .map(node_span)
-}
-
-fn node_xy(node: &Node) -> Option<(f64, f64)> {
-    let Node::List { items, .. } = node else {
-        return None;
-    };
-    let x = items.get(1).and_then(atom_str)?.parse::<f64>().ok()?;
-    let y = items.get(2).and_then(atom_str)?.parse::<f64>().ok()?;
-    Some((x, y))
 }
 
 fn extract_courtyards_from_cst(root: Option<&Node>) -> Vec<Option<(f64, f64)>> {
@@ -2000,35 +2056,6 @@ impl Pour {
     }
 }
 
-fn point_segment_distance(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
-    let (vx, vy) = (b.0 - a.0, b.1 - a.1);
-    let l2 = vx * vx + vy * vy;
-    let t = if l2 > 1e-12 {
-        (((p.0 - a.0) * vx + (p.1 - a.1) * vy) / l2).clamp(0., 1.)
-    } else {
-        0.
-    };
-    (p.0 - (a.0 + t * vx)).hypot(p.1 - (a.1 + t * vy))
-}
-
-fn segment_segment_distance(a: (f64, f64), b: (f64, f64), c: (f64, f64), d: (f64, f64)) -> f64 {
-    let (rx, ry) = (b.0 - a.0, b.1 - a.1);
-    let (sx, sy) = (d.0 - c.0, d.1 - c.1);
-    let denom = rx * sy - ry * sx;
-    if denom.abs() > 1e-12 {
-        let (qx, qy) = (c.0 - a.0, c.1 - a.1);
-        let t = (qx * sy - qy * sx) / denom;
-        let u = (qx * ry - qy * rx) / denom;
-        if (0.0..=1.0).contains(&t) && (0.0..=1.0).contains(&u) {
-            return 0.;
-        }
-    }
-    point_segment_distance(a, c, d)
-        .min(point_segment_distance(b, c, d))
-        .min(point_segment_distance(c, a, b))
-        .min(point_segment_distance(d, a, b))
-}
-
 enum DiskLocation {
     Inside,
     Outside,
@@ -2060,13 +2087,6 @@ fn disk_location(contours: &[Vec<(f64, f64)>], x: f64, y: f64, radius: f64) -> D
     } else {
         DiskLocation::Outside
     }
-}
-
-fn children<'a>(nodes: &'a [Node], head: &'a str) -> impl Iterator<Item = &'a [Node]> {
-    nodes.iter().filter_map(move |n| match n {
-        Node::List { items, .. } if list_head(n) == Some(head) => Some(items.as_slice()),
-        _ => None,
-    })
 }
 
 /// The body of a quoted KiCad token with `\n` decoded as a line break.

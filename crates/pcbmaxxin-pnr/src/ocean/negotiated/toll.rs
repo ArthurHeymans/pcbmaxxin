@@ -34,7 +34,7 @@ impl Tolls {
         let views: Vec<_> = grid.views().map(|g| g.cells.as_slice()).collect();
         let mut hot: Vec<HashMap<usize, Vec<usize>>> = vec![HashMap::new(); views.len()];
         let mut any_hot = false;
-        for (i, net) in nets.iter().enumerate().filter(|(_, n)| n.contested > 0) {
+        for (i, net) in nets.iter().enumerate().filter(|(_, n)| n.is_contested()) {
             let view = grid.view_of(net.id);
             let cells = views[view];
             for id in net.route.used().filter(|&id| cells[id].demand > 1) {

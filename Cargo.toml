@@ -26,6 +26,7 @@ thiserror = "2"
 tiny-skia = "0.12"
 toml = "0.8"
 viahop = "0.2"
+zerocopy = { version = "0.8", features = ["derive"] }
 
 [workspace.lints.rust]
 unsafe_code = "warn"

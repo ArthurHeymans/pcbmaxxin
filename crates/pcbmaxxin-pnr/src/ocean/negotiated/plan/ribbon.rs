@@ -23,7 +23,7 @@ fn ends(s: &TrackSegment) -> [Point; 2] {
     [(s.x0, s.y0), (s.x1, s.y1)]
 }
 fn length(s: &TrackSegment) -> f64 {
-    (s.x1 - s.x0).hypot(s.y1 - s.y0)
+    s.length()
 }
 
 // Move only the interior of a parallel span. The two legs change length

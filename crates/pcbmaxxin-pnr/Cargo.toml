@@ -21,6 +21,7 @@ blake3 = "1.8"
 tempfile = "3"
 thiserror.workspace = true
 viahop.workspace = true
+zerocopy.workspace = true
 
 [lints]
 workspace = true

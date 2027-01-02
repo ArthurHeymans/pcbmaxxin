@@ -1945,10 +1945,13 @@ struct Net {
     routable: Vec<usize>,
     leads: Vec<quality::access::Lead>,
     route: NetRoute,
-    contested: usize,
+    contested: Option<usize>,
 }
 
 impl Net {
+    fn is_contested(&self) -> bool {
+        self.contested != Some(0)
+    }
     fn conflicts<'a>(&'a self, grid: &'a Grid) -> impl Iterator<Item = usize> + 'a {
         let cells = &grid.for_net(self.id).cells;
         self.route.used().filter(|&id| cells[id].demand > 1)
@@ -1972,35 +1975,12 @@ fn requests(grid: &Grid, board: &Board, rules: &Rules) -> Vec<Net> {
 }
 
 pub(super) fn pad_sdf(center: Point, pad: &pcbmaxxin_core::Pad, p: Point) -> f64 {
-    let (sin, cos) = pad.rot_deg.to_radians().sin_cos();
-    let (x, y) = (p.0 - center.0, p.1 - center.1);
-    let dx = ((cos * x - sin * y).abs() - pad.size_x * 0.5 + pad.corner_radius).max(0.);
-    let dy = ((sin * x + cos * y).abs() - pad.size_y * 0.5 + pad.corner_radius).max(0.);
-    dx.hypot(dy) - pad.corner_radius
+    pad.sdf_from_center(center, p)
 }
 
-fn pt_seg_dist(p: Point, a: Point, b: Point) -> f64 {
-    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
-    let d2 = dx * dx + dy * dy;
-    if d2 <= 1e-18 {
-        return (p.0 - a.0).hypot(p.1 - a.1);
-    }
-    let t = (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / d2).clamp(0., 1.);
-    (p.0 - (a.0 + t * dx)).hypot(p.1 - (a.1 + t * dy))
-}
-
-fn seg_seg_dist(a: Point, b: Point, c: Point, d: Point) -> f64 {
-    let cross = |o: Point, u: Point, v: Point| (u.0 - o.0) * (v.1 - o.1) - (u.1 - o.1) * (v.0 - o.0);
-    let (c1, c2) = (cross(a, b, c), cross(a, b, d));
-    let (c3, c4) = (cross(c, d, a), cross(c, d, b));
-    if c1 * c2 < 0. && c3 * c4 < 0. {
-        return 0.;
-    }
-    pt_seg_dist(a, c, d)
-        .min(pt_seg_dist(b, c, d))
-        .min(pt_seg_dist(c, a, b))
-        .min(pt_seg_dist(d, a, b))
-}
+use pcbmaxxin_core::geometry::{
+    point_segment_distance as pt_seg_dist, segment_segment_distance as seg_seg_dist,
+};
 
 /// True when two copper pads of the same footprint physically touch or overlap.
 /// Uses exact rounded-OBB distance to avoid false positives on diagonal round
@@ -2019,7 +1999,9 @@ fn pads_overlap(
         return false;
     }
     let inner_obb = |c: Point, p: &pcbmaxxin_core::Pad| {
-        let r = p.corner_radius.min(p.size_x * 0.5).min(p.size_y * 0.5).max(0.);
+        let r = p
+            .corner_radius
+            .clamp(0., p.size_x.min(p.size_y).max(0.) * 0.5);
         let hx = (p.size_x * 0.5 - r).max(0.);
         let hy = (p.size_y * 0.5 - r).max(0.);
         let (sin, cos) = p.rot_deg.to_radians().sin_cos();
@@ -2272,7 +2254,7 @@ fn selected_requests(
                 tasks,
                 leads: Vec::new(),
                 route: NetRoute::default(),
-                contested: usize::MAX,
+                contested: None,
             };
             recompute_routable(grid, &mut item);
             nets.push(item);
@@ -3018,7 +3000,7 @@ impl<'a> Solver<'a> {
         if changed > 0 {
             net.route.occupy(&mut self.grid, false);
             net.route = NetRoute::default();
-            net.contested = usize::MAX;
+            net.contested = None;
         }
         changed
     }
@@ -3152,7 +3134,7 @@ impl<'a> Solver<'a> {
     fn restart(&mut self, nets: &mut [Net], saved: &[NetRoute]) {
         self.restore(nets, saved);
         for net in nets {
-            net.contested = net.conflicts(&self.grid).count();
+            net.contested = Some(net.conflicts(&self.grid).count());
         }
     }
 
@@ -3176,8 +3158,8 @@ impl<'a> Solver<'a> {
                 .iter()
                 .map(|n| n.tasks.len() - n.route.paths.len())
                 .sum::<usize>();
-            let active = nets.iter().filter(|n| n.contested != 0).count();
-            let penalty = nets.iter().map(|n| n.contested).sum();
+            let active = nets.iter().filter(|n| n.is_contested()).count();
+            let penalty = nets.iter().map(|n| n.contested.unwrap_or(0)).sum();
             ((active + missing, penalty), std::mem::take(routes), RESTART)
         } else {
             ((usize::MAX, usize::MAX), Vec::new(), 0)
@@ -3227,12 +3209,12 @@ impl<'a> Solver<'a> {
                         }
                     }
                 }
-                net.contested = overlap;
+                net.contested = Some(overlap);
                 incomplete += net.tasks.len() - net.route.paths.len();
                 penalty += overlap;
             }
             tolls.update(nets, &self.grid);
-            let active = nets.iter().filter(|n| n.contested > 0).count();
+            let active = nets.iter().filter(|n| n.is_contested()).count();
             eprintln!(
                 "[negotiate] round {round} missing={incomplete} competing={active} conflicts={penalty}"
             );
@@ -3266,7 +3248,7 @@ impl<'a> Solver<'a> {
                 flat_rounds = 0;
             }
             order.reverse();
-            order.sort_by_key(|&i| std::cmp::Reverse(nets[i].contested));
+            order.sort_by_key(|&i| std::cmp::Reverse(nets[i].contested.unwrap_or(usize::MAX)));
         }
         saved
     }
@@ -4193,12 +4175,12 @@ fn route_automatic_pass(
             quality::access::CopperScope::StripInput,
         );
         let mut routes = initial.compete(&mut nets, rounds.min(RESTART), Phase::Initial);
-        if rounds > RESTART && nets.iter().any(|n| n.contested != 0) {
+        if rounds > RESTART && nets.iter().any(Net::is_contested) {
             initial.restart(&mut nets, &routes);
             // With just two nets left, legalization may already solve the
             // board. Verify before a restart can trade a repairable plane
             // gap for a stranded signal. Failed trials never seed a retry.
-            if nets.iter().filter(|n| n.contested > 0).count() == 2
+            if nets.iter().filter(|n| n.is_contested()).count() == 2
                 && nets.iter().all(|n| n.route.paths.len() == n.tasks.len())
             {
                 let early = Seed {

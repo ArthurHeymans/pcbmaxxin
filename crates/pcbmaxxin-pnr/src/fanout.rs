@@ -1,6 +1,9 @@
 use std::collections::HashSet;
 
-use pcbmaxxin_core::{Board, Knobs, Side, TrackSegment, Via};
+use pcbmaxxin_core::geometry::{
+    point_segment_distance, segment_box_distance, segment_segment_distance,
+};
+use pcbmaxxin_core::{Board, Knobs, PadCopper, Side, TrackSegment, Via};
 use rstar::{AABB, RTree, RTreeObject};
 use serde::{Deserialize, Serialize};
 
@@ -77,19 +80,15 @@ pub fn run_template_fanout(board: &Board, knobs: &Knobs) -> FanoutResult {
     // Build R*-tree of all pads and board keepout zones.
     let mut obs: Vec<ObsBox> = Vec::new();
     for fp in &board.footprints {
-        let fp_layer = match fp.side {
-            Side::Front => 0u32,
-            Side::Back => (nlayers - 1) as u32,
-        };
         for pad in &fp.pads {
             let (wx, wy) = fp.pad_world_pos(pad);
             let (pw, ph) = pad.world_size();
             let hw = 0.5 * pw;
             let hh = 0.5 * ph;
-            let mask = if pad.thru_hole {
-                all_layers_mask
-            } else {
-                1u32 << (fp_layer & 31)
+            let mask = match pad.copper(fp.side) {
+                PadCopper::Through => all_layers_mask,
+                PadCopper::Smd(Side::Front) => 1u32 << 0,
+                PadCopper::Smd(Side::Back) => 1u32 << ((nlayers - 1) & 31),
             };
             obs.push(ObsBox {
                 x0: wx - hw,
@@ -120,7 +119,6 @@ pub fn run_template_fanout(board: &Board, knobs: &Knobs) -> FanoutResult {
 
     // Identify internal-plane power/GND nets ONLY when the board actually has a copper zone
     // plane for that net (prevents dangling power vias on 2-layer boards without power planes!).
-    let _ignored: HashSet<&str> = knobs.route.ignore_nets.iter().map(String::as_str).collect();
     let mut plane_nets: HashSet<u32> = HashSet::new();
     for (&net_id, z_layers) in &board.zone_layers_by_net {
         if z_layers.iter().any(|l| l.starts_with("In")) || z_layers.len() >= 2 {
@@ -132,7 +130,6 @@ pub fn run_template_fanout(board: &Board, knobs: &Knobs) -> FanoutResult {
     let tw = knobs.route.trace_width_mm;
     let via_r = 0.5 * knobs.route.via_diameter_mm;
     let via_pad_clr = via_r + clr + 0.005;
-    let via_via_clr = knobs.route.via_diameter_mm + clr + 0.02;
     let seg_clr = 0.5 * tw + clr + 0.005;
 
     let mut segments: Vec<TrackSegment> = Vec::new();
@@ -149,18 +146,6 @@ pub fn run_template_fanout(board: &Board, knobs: &Knobs) -> FanoutResult {
             && y <= board.outline.y1 - m
     };
 
-    let pt_seg_dist = |px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64| -> f64 {
-        let vx = bx - ax;
-        let vy = by - ay;
-        let l2 = vx * vx + vy * vy;
-        let u = if l2 > 1e-12 {
-            (((px - ax) * vx + (py - ay) * vy) / l2).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        (px - (ax + u * vx)).hypot(py - (ay + u * vy))
-    };
-
     let via_clear = |x: f64, y: f64, net_id: u32, placed_vias: &[Via], placed_segs: &[TrackSegment]| -> bool {
         if !in_board(x, y, 0.55 + via_r) {
             return false;
@@ -168,19 +153,21 @@ pub fn run_template_fanout(board: &Board, knobs: &Knobs) -> FanoutResult {
         if board
             .edge_cuts
             .iter()
-            .any(|&(ax, ay, bx, by)| pt_seg_dist(x, y, ax, ay, bx, by) < 0.52 + via_r)
+            .any(|&(ax, ay, bx, by)| point_segment_distance((x, y), (ax, ay), (bx, by)) < 0.52 + via_r)
         {
             return false;
         }
         if placed_vias
             .iter()
-            .any(|v| (v.x - x).hypot(v.y - y) < via_via_clr)
+            .chain(board.vias.iter())
+            .any(|v| (v.x - x).hypot(v.y - y) < via_r + 0.5 * v.size + clr + 0.02)
         {
             return false;
         }
         if placed_segs
             .iter()
-            .any(|s| s.net_id != net_id && pt_seg_dist(x, y, s.x0, s.y0, s.x1, s.y1) < via_r + seg_clr + 0.02)
+            .chain(board.segments.iter())
+            .any(|s| s.net_id != net_id && point_segment_distance((x, y), (s.x0, s.y0), (s.x1, s.y1)) < via_r + 0.5 * s.width + clr + 0.02)
         {
             return false;
         }
@@ -199,13 +186,26 @@ pub fn run_template_fanout(board: &Board, knobs: &Knobs) -> FanoutResult {
         true
     };
 
-    let seg_clear_with_vias = |x0: f64, y0: f64, x1: f64, y1: f64, net_id: u32, lbit: u32, placed_vias: &[Via]| -> bool {
+    let seg_clear_with_vias = |x0: f64, y0: f64, x1: f64, y1: f64, net_id: u32, layer_name: &str, lbit: u32, placed_vias: &[Via], placed_segs: &[TrackSegment]| -> bool {
         if !in_board(x1, y1, 0.55 + 0.5 * tw) {
             return false;
         }
         if placed_vias
             .iter()
-            .any(|v| v.net_id != net_id && pt_seg_dist(v.x, v.y, x0, y0, x1, y1) < via_r + seg_clr + 0.02)
+            .chain(board.vias.iter())
+            .any(|v| v.net_id != net_id && point_segment_distance((v.x, v.y), (x0, y0), (x1, y1)) < 0.5 * v.size + seg_clr + 0.02)
+        {
+            return false;
+        }
+        if placed_segs
+            .iter()
+            .chain(board.segments.iter())
+            .any(|s| {
+                s.net_id != net_id
+                    && s.layer == layer_name
+                    && segment_segment_distance((x0, y0), (x1, y1), (s.x0, s.y0), (s.x1, s.y1))
+                        < 0.5 * s.width + seg_clr
+            })
         {
             return false;
         }
@@ -217,15 +217,8 @@ pub fn run_template_fanout(board: &Board, knobs: &Knobs) -> FanoutResult {
             if o.net_id == net_id || (o.layer_mask & lbit) == 0 {
                 continue;
             }
-            // Check interior points along the stub (skipping pad center at t=0).
-            for t in [0.35, 0.65, 1.0] {
-                let px = x0 + (x1 - x0) * t;
-                let py = y0 + (y1 - y0) * t;
-                let dx = ((o.x0 - px).max(0.0)).max((px - o.x1).max(0.0));
-                let dy = ((o.y0 - py).max(0.0)).max((py - o.y1).max(0.0));
-                if dx.hypot(dy) < seg_clr {
-                    return false;
-                }
+            if segment_box_distance((x0, y0), (x1, y1), o.x0, o.y0, o.x1, o.y1) < seg_clr {
+                return false;
             }
         }
         true
@@ -233,17 +226,20 @@ pub fn run_template_fanout(board: &Board, knobs: &Knobs) -> FanoutResult {
 
     // Pass 1: Power/GND plane stitching vias (placed first & frozen).
     for fp in &board.footprints {
-        let fp_layer = match fp.side {
-            Side::Front => 0usize,
-            Side::Back => nlayers - 1,
-        };
-        let lbit = 1u32 << (fp_layer & 31);
         let rad = fp.rot_deg.to_radians();
 
         for pad in &fp.pads {
-            if pad.thru_hole || !plane_nets.contains(&pad.net_id) {
+            let PadCopper::Smd(side) = pad.copper(fp.side) else {
+                continue;
+            };
+            if !plane_nets.contains(&pad.net_id) {
                 continue;
             }
+            let pad_layer = match side {
+                Side::Front => 0usize,
+                Side::Back => nlayers - 1,
+            };
+            let lbit = 1u32 << (pad_layer & 31);
             let (wx, wy) = fp.pad_world_pos(pad);
             let (ux, uy) = outward_axial_dir(fp.x, fp.y, wx, wy, pad.size_x, pad.size_y, rad);
 
@@ -257,8 +253,7 @@ pub fn run_template_fanout(board: &Board, knobs: &Knobs) -> FanoutResult {
                 (uy, -ux),
                 (-ux, -uy),
             ];
-            let mut placed = false;
-            let pad_layer_name = &layers[fp_layer];
+            let pad_layer_name = &layers[pad_layer];
             let zone_hit_other_layer = |x: f64, y: f64| -> bool {
                 board
                     .pours
@@ -274,7 +269,7 @@ pub fn run_template_fanout(board: &Board, knobs: &Knobs) -> FanoutResult {
                     let vy = wy + dy * dist;
                     if zone_hit_other_layer(vx, vy)
                         && via_clear(vx, vy, pad.net_id, &vias, &segments)
-                        && seg_clear_with_vias(wx, wy, vx, vy, pad.net_id, lbit, &vias)
+                        && seg_clear_with_vias(wx, wy, vx, vy, pad.net_id, pad_layer_name, lbit, &vias, &segments)
                     {
                         // Prefer placing the power via on the open side away from nearby foreign pads!
                         let probe = 1.6;
@@ -305,7 +300,7 @@ pub fn run_template_fanout(board: &Board, knobs: &Knobs) -> FanoutResult {
                     x1: vx,
                     y1: vy,
                     width: tw,
-                    layer: layers[fp_layer].clone(),
+                    layer: layers[pad_layer].clone(),
                     net_id: pad.net_id,
                 });
                 vias.push(Via {
@@ -317,9 +312,7 @@ pub fn run_template_fanout(board: &Board, knobs: &Knobs) -> FanoutResult {
                 });
                 power_stubs += 1;
                 power_vias += 1;
-                placed = true;
             }
-            let _ = placed;
         }
     }
 
@@ -332,12 +325,6 @@ pub fn run_template_fanout(board: &Board, knobs: &Knobs) -> FanoutResult {
         if fp.pads.len() < 4 {
             continue;
         }
-        let fp_layer = match fp.side {
-            Side::Front => 0usize,
-            Side::Back => nlayers - 1,
-        };
-        let alt_layer = if fp_layer == 0 { nlayers - 1 } else { 0 };
-        let lbit = 1u32 << (fp_layer & 31);
         let rad = fp.rot_deg.to_radians();
 
         // Detect real BGA footprint (>= 36 SMD pads with >= 12 interior balls strictly inside the
@@ -385,11 +372,20 @@ pub fn run_template_fanout(board: &Board, knobs: &Knobs) -> FanoutResult {
             let half_p = 0.5 * bga_pitch;
 
             for pad in &fp.pads {
-                if pad.thru_hole || pad.net_id == 0 || plane_nets.contains(&pad.net_id) {
+                let PadCopper::Smd(side) = pad.copper(fp.side) else {
+                    continue;
+                };
+                if pad.net_id == 0 || plane_nets.contains(&pad.net_id) {
                     continue;
                 }
+                let pad_layer = match side {
+                    Side::Front => 0usize,
+                    Side::Back => nlayers - 1,
+                };
+                let alt_layer = if pad_layer == 0 { nlayers - 1 } else { 0 };
+                let lbit = 1u32 << (pad_layer & 31);
                 let (wx, wy) = fp.pad_world_pos(pad);
-                // Outermost BGA ring can escape directly on F.Cu without a dogbone via.
+                // Outermost BGA ring can escape directly on its face without a dogbone via.
                 let on_outer_ring = (wx - min_x).abs() < 0.25 * bga_pitch
                     || (max_x - wx).abs() < 0.25 * bga_pitch
                     || (wy - min_y).abs() < 0.25 * bga_pitch
@@ -404,7 +400,7 @@ pub fn run_template_fanout(board: &Board, knobs: &Knobs) -> FanoutResult {
                     let vx = wx + dx * half_p;
                     let vy = wy + dy * half_p;
                     if via_clear(vx, vy, pad.net_id, &all_placed_vias, &segments)
-                        && seg_clear_with_vias(wx, wy, vx, vy, pad.net_id, lbit, &all_placed_vias)
+                        && seg_clear_with_vias(wx, wy, vx, vy, pad.net_id, &layers[pad_layer], lbit, &all_placed_vias, &segments)
                     {
                         segments.push(TrackSegment {
                             x0: wx,
@@ -412,7 +408,7 @@ pub fn run_template_fanout(board: &Board, knobs: &Knobs) -> FanoutResult {
                             x1: vx,
                             y1: vy,
                             width: tw,
-                            layer: layers[fp_layer].clone(),
+                            layer: layers[pad_layer].clone(),
                             net_id: pad.net_id,
                         });
                         let dv = Via {
@@ -443,9 +439,18 @@ pub fn run_template_fanout(board: &Board, knobs: &Knobs) -> FanoutResult {
         }
 
         for (pad_idx, pad) in fp.pads.iter().enumerate() {
-            if pad.thru_hole || pad.net_id == 0 || plane_nets.contains(&pad.net_id) {
+            let PadCopper::Smd(side) = pad.copper(fp.side) else {
+                continue;
+            };
+            if pad.net_id == 0 || plane_nets.contains(&pad.net_id) {
                 continue;
             }
+            let pad_layer = match side {
+                Side::Front => 0usize,
+                Side::Back => nlayers - 1,
+            };
+            let alt_layer = if pad_layer == 0 { nlayers - 1 } else { 0 };
+            let lbit = 1u32 << (pad_layer & 31);
             let (wx, wy) = fp.pad_world_pos(pad);
             let (ux, uy) = outward_axial_dir(fp.x, fp.y, wx, wy, pad.size_x, pad.size_y, rad);
             let pad_long = pad.size_x.max(pad.size_y);
@@ -460,27 +465,26 @@ pub fn run_template_fanout(board: &Board, knobs: &Knobs) -> FanoutResult {
             let stub_w = tw;
             let mut placed_escape = false;
 
-            // Try F.Cu staggered axial stub first; only drop a dogbone via when F.Cu is blocked
-            // (keeps signal via count low while still rescuing trapped QFP/QFN pins!).
+            // Try staggered axial stub on the pad's face first; only drop a dogbone via when blocked.
             for &extra in extras {
                 let len = 0.5 * pad_long + extra;
                 let ex = wx + ux * len;
                 let ey = wy + uy * len;
-                if seg_clear_with_vias(wx, wy, ex, ey, pad.net_id, lbit, &all_placed_vias) {
+                if seg_clear_with_vias(wx, wy, ex, ey, pad.net_id, &layers[pad_layer], lbit, &all_placed_vias, &segments) {
                     segments.push(TrackSegment {
                         x0: wx,
                         y0: wy,
                         x1: ex,
                         y1: ey,
                         width: stub_w,
-                        layer: layers[fp_layer].clone(),
+                        layer: layers[pad_layer].clone(),
                         net_id: pad.net_id,
                     });
                     ports.push(EscapePort {
                         fp_refdes: fp.refdes.clone(),
                         pad_name: pad.name.clone(),
                         net_id: pad.net_id,
-                        layer: layers[fp_layer].clone(),
+                        layer: layers[pad_layer].clone(),
                         x: ex,
                         y: ey,
                         dir: (ux, uy),
@@ -492,7 +496,7 @@ pub fn run_template_fanout(board: &Board, knobs: &Knobs) -> FanoutResult {
                 }
             }
 
-            // Dogbone fanout via to opposite layer ONLY if F.Cu axial stub was blocked!
+            // Dogbone fanout via to opposite layer ONLY if axial stub was blocked!
             if !placed_escape && fp.pads.len() >= 16 && nlayers > 1 {
                 let s45 = std::f64::consts::FRAC_1_SQRT_2;
                 let dirs = [
@@ -506,7 +510,7 @@ pub fn run_template_fanout(board: &Board, knobs: &Knobs) -> FanoutResult {
                         let vx = wx + dx * dist;
                         let vy = wy + dy * dist;
                         if via_clear(vx, vy, pad.net_id, &all_placed_vias, &segments)
-                            && seg_clear_with_vias(wx, wy, vx, vy, pad.net_id, lbit, &all_placed_vias)
+                            && seg_clear_with_vias(wx, wy, vx, vy, pad.net_id, &layers[pad_layer], lbit, &all_placed_vias, &segments)
                         {
                             let v = Via {
                                 x: vx,
@@ -521,7 +525,7 @@ pub fn run_template_fanout(board: &Board, knobs: &Knobs) -> FanoutResult {
                                 x1: vx,
                                 y1: vy,
                                 width: stub_w,
-                                layer: layers[fp_layer].clone(),
+                                layer: layers[pad_layer].clone(),
                                 net_id: pad.net_id,
                             });
                             signal_vias.push(v.clone());

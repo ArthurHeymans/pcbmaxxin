@@ -21,6 +21,11 @@ DEMOS = pins('demos.sha256')
 PINS = pins('inputs.sha256') | DEMOS | pins('olimex.sha256') | pins('antmicro.sha256')
 
 
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
 def stage(name, src, dest):
     if hashlib.sha256(src.read_bytes()).hexdigest() != PINS[name]:
         raise ValueError(f'Unexpected input: {src}')

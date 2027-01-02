@@ -7,12 +7,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from check import HERE, drc, read_report, stage
-
-
-def require(condition, message):
-    if not condition:
-        raise RuntimeError(message)
+from check import HERE, drc, read_report, require, stage
 
 
 def main():

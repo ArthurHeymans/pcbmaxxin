@@ -279,35 +279,31 @@ fn single_class_knobs(
     explicit: Option<&PathBuf>,
 ) -> Result<Knobs, Box<dyn std::error::Error>> {
     let mut knobs = load_knobs(explicit)?;
-    let project = path.with_extension("kicad_pro");
-    if !project.try_exists()? {
+    let Some(project) = pcbmaxxin_core::project::ProjectFile::load_for_board(path)? else {
         return Ok(knobs);
-    }
-    let json: serde_json::Value = serde_json::from_slice(&std::fs::read(project)?)?;
-    let classes = json["net_settings"]["classes"]
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or_default();
-    let rules = &json["board"]["design_settings"]["rules"];
-    let min = |key: &str| rules[key].as_f64().unwrap_or_default();
+    };
+    let rules = &project.board.design_settings.rules;
     let route = &mut knobs.route;
     if explicit.is_none()
-        && let Some(class) = classes.iter().find(|c| c["name"] == "Default")
+        && let Some(class) = project.default_class()
     {
-        let preferred =
-            |key: &str, fallback| class[key].as_f64().filter(|v| *v > 0.).unwrap_or(fallback);
-        route.trace_width_mm = preferred("track_width", route.trace_width_mm);
-        route.via_drill_mm = preferred("via_drill", route.via_drill_mm);
-        route.via_diameter_mm = preferred("via_diameter", route.via_diameter_mm);
-        route.clearance_mm = preferred("clearance", route.clearance_mm);
+        let preferred = |v: Option<f64>, fallback| v.filter(|&x| x > 0.0).unwrap_or(fallback);
+        route.trace_width_mm = preferred(class.track_width, route.trace_width_mm);
+        route.via_drill_mm = preferred(class.via_drill, route.via_drill_mm);
+        route.via_diameter_mm = preferred(class.via_diameter, route.via_diameter_mm);
+        route.clearance_mm = preferred(class.clearance, route.clearance_mm);
     }
-    let width = min("min_track_width").max(min("min_connection"));
-    let gap = classes
+    let width = rules.min_track_width.max(rules.min_connection);
+    let gap = project
+        .net_settings
+        .classes
         .iter()
-        .filter_map(|c| c["clearance"].as_f64())
-        .fold(min("min_clearance"), f64::max);
-    let drill = route.via_drill_mm.max(min("min_through_hole_diameter"));
-    let diameter = min("min_via_diameter").max(drill + 2. * min("min_via_annular_width"));
+        .filter_map(|c| c.clearance)
+        .fold(rules.min_clearance, f64::max);
+    let drill = route.via_drill_mm.max(rules.min_through_hole_diameter);
+    let diameter = rules
+        .min_via_diameter
+        .max(drill + 2.0 * rules.min_via_annular_width);
     if explicit.is_some()
         && (route.trace_width_mm < width
             || route.clearance_mm < gap
@@ -499,6 +495,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 render_board_png(&board, &knobs, Some(&cong), &png_path, 1600)?;
             }
 
+            if reference_net.is_some() && !cli.json {
+                return Err("--reference-net requires --json".into());
+            }
+
             let out = InspectOutput {
                 reference: reference_net.as_deref().and_then(|name| pcbmaxxin_core::metrics::reference_coverage(&board, name)),
                 outline_mm: [
@@ -636,7 +636,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             if strip {
                 board.strip_routes();
             }
-            let res = run_template_fanout(&board, &knobs);
+            let mut res = run_template_fanout(&board, &knobs);
+            res.vias.extend(res.signal_vias);
             board.append_routes(res.segments, res.vias);
             stage_rules(&board_path, &output)?;
             board.save(&output)?;
@@ -681,11 +682,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             board.strip_routes();
 
-            let tmp = std::env::temp_dir().join("pcbmaxxin-freeroute");
-            let _ = std::fs::create_dir_all(&tmp);
-            let dsn_path = tmp.join("board.dsn");
-            let ses_path = tmp.join("board.ses");
-            let _ = std::fs::remove_file(&ses_path);
+            let tmp = tempfile::Builder::new()
+                .prefix("pcbmaxxin-freeroute-")
+                .tempdir()?;
+            let dsn_path = tmp.path().join("board.dsn");
+            let ses_path = tmp.path().join("board.ses");
 
             // Generate frozen Stage-1 power/GND stitching stubs & vias and lock them inside DSN (wiring).
             let fan = run_template_fanout(&board, &knobs);
@@ -1047,9 +1048,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             if output.extension().and_then(|s| s.to_str()) != Some("kicad_pcb") || output.try_exists()? {
                 return Err("plan requires a new .kicad_pcb output".into());
             }
-            let tmp = std::env::temp_dir().join(format!("pcbmaxxin-plan-{}", std::process::id()));
-            fs::create_dir(&tmp)?;
-            let scratch = tmp.join("candidate.kicad_pcb");
+            let tmp = tempfile::Builder::new()
+                .prefix("pcbmaxxin-plan-")
+                .tempdir()?;
+            let scratch = tmp.path().join("candidate.kicad_pcb");
             let result = (|| -> Result<_, Box<dyn std::error::Error>> {
                 stage_rules(&board, &scratch)?;
                 let (candidate, report) = pcbmaxxin_pnr::ocean::negotiated::plan::run(
@@ -1066,7 +1068,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 Ok(report)
             })();
-            let _ = fs::remove_dir_all(&tmp);
             println!("{}", serde_json::to_string_pretty(&result?)?);
         }
         Cmd::Drc { board } => {

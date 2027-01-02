@@ -4,6 +4,7 @@ use super::{Board, Knobs, OceanSummary, Point, Rules, Side, TrackSegment, Via, r
 use crate::drc::Checked;
 use crate::ocean::planes::verify_local;
 use kiutils_sexpr::{Atom, Node};
+use pcbmaxxin_core::sexpr::list;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -12,10 +13,18 @@ use std::{
     path::Path,
     time::Instant,
 };
+use zerocopy::{FromBytes, FromZeros, Immutable, IntoBytes, KnownLayout, Unaligned};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-const MAGIC: &[u8] = b"PCBMAXXIN-1\n";
+const MAGIC: [u8; 12] = *b"PCBMAXXIN-1\n";
 const LIMIT: u64 = 64 * 1024 * 1024;
+
+#[derive(FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+struct CheckpointHeader {
+    magic: [u8; 12],
+    digest: [u8; 32],
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -53,9 +62,12 @@ impl Run {
         if bytes.len() as u64 > LIMIT {
             return Err("checkpoint exceeds 64 MiB".into());
         }
+        let header = CheckpointHeader {
+            magic: MAGIC,
+            digest: *blake3::hash(&bytes).as_bytes(),
+        };
         let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
-        file.write_all(MAGIC)?;
-        file.write_all(blake3::hash(&bytes).as_bytes())?;
+        file.write_all(header.as_bytes())?;
         file.write_all(&bytes)?;
         file.as_file().sync_all()?;
         file.persist_noclobber(path)?;
@@ -68,26 +80,17 @@ fn load(path: &Path) -> Result<Snapshot> {
         return Err("not a checkpoint file".into());
     }
     let mut file = fs::File::open(path)?;
-    let mut magic = [0; MAGIC.len()];
-    file.read_exact(&mut magic)?;
-    if magic != MAGIC {
+    let mut header = CheckpointHeader::new_zeroed();
+    file.read_exact(header.as_mut_bytes())?;
+    if header.magic != MAGIC {
         return Err("unsupported checkpoint format".into());
     }
-    let mut digest = [0; 32];
-    file.read_exact(&mut digest)?;
     let mut bytes = Vec::new();
     file.take(LIMIT + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > LIMIT || digest != *blake3::hash(&bytes).as_bytes() {
+    if bytes.len() as u64 > LIMIT || header.digest != *blake3::hash(&bytes).as_bytes() {
         return Err("checkpoint checksum mismatch or oversized payload".into());
     }
     Ok(serde_json::from_slice(&bytes)?)
-}
-
-fn list<'a>(node: &'a Node, name: &str) -> Option<&'a [Node]> {
-    let Node::List { items, .. } = node else {
-        return None;
-    };
-    matches!(items.first(),Some(Node::Atom{atom:Atom::Symbol(s),..}) if s==name).then_some(items)
 }
 
 // Only the two origin tokens of an unlocked footprint are variable. In
@@ -145,7 +148,7 @@ fn fingerprint(
     options: &Options<'_>,
 ) -> Result<String> {
     let mut h = blake3::Hasher::new();
-    h.update(MAGIC);
+    h.update(&MAGIC);
     h.update_reader(fs::File::open(std::env::current_exe()?)?)?;
     let names: BTreeMap<_, _> = board.net_name_by_id.iter().collect();
     h.update(&serde_json::to_vec(&(
@@ -317,6 +320,11 @@ impl Snapshot {
         let r = pad.corner_radius;
         let (hx, hy) = (pad.size_x / 2. - r, pad.size_y / 2. - r);
         let gap = |(u, v): Point| (u.abs() - hx).max(0.).hypot((v.abs() - hy).max(0.)) - r;
+        #[derive(Clone, Copy)]
+        enum TrackEnd {
+            Start,
+            End,
+        }
         let mut found = None;
         for (i, s) in self
             .tracks
@@ -329,17 +337,20 @@ impl Snapshot {
             if crate::ocean::seg_box_dist(start, end, -hx, -hy, hx, hy) > r {
                 continue;
             }
-            let (a, b) = (gap(start) <= 0., gap(end) <= 0.);
-            if a == b || found.replace((i, a)).is_some() {
+            let attached = match (gap(start) <= 0., gap(end) <= 0.) {
+                (true, false) => TrackEnd::Start,
+                (false, true) => TrackEnd::End,
+                _ => return Err("ambiguous pad attachment".into()),
+            };
+            if found.replace((i, attached)).is_some() {
                 return Err("ambiguous pad attachment".into());
             }
         }
-        let (idx, first) = found.ok_or("no movable endpoint")?;
+        let (idx, attached) = found.ok_or("no movable endpoint")?;
         let s = &self.tracks[idx];
-        let ((u, v), (a, b)) = if first {
-            ((s.x0, s.y0), (s.x1, s.y1))
-        } else {
-            ((s.x1, s.y1), (s.x0, s.y0))
+        let ((u, v), (a, b)) = match attached {
+            TrackEnd::Start => ((s.x0, s.y0), (s.x1, s.y1)),
+            TrackEnd::End => ((s.x1, s.y1), (s.x0, s.y0)),
         };
         if self
             .vias
@@ -354,10 +365,9 @@ impl Snapshot {
                 return Err("move crosses track end".into());
             }
             let segment = &mut self.tracks[idx];
-            if first {
-                (segment.x0, segment.y0) = (p, q);
-            } else {
-                (segment.x1, segment.y1) = (p, q);
+            match attached {
+                TrackEnd::Start => (segment.x0, segment.y0) = (p, q),
+                TrackEnd::End => (segment.x1, segment.y1) = (p, q),
             }
         } else {
             self.tracks.push(TrackSegment {
