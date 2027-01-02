@@ -105,7 +105,7 @@ impl Solver<'_> {
         let mut queue: VecDeque<usize> = order
             .iter()
             .copied()
-            .filter(|&i| nets[i].contested != 0 || nets[i].route.paths.len() != nets[i].routable.len())
+            .filter(|&i| nets[i].is_contested() || nets[i].route.paths.len() != nets[i].routable.len())
             .collect();
         let size = (queue.len() / SHARE).clamp(1, BATCH);
         while !queue.is_empty() {

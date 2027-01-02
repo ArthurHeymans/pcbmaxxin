@@ -673,7 +673,7 @@ impl Window<'_> {
                 tasks,
                 leads: Vec::new(),
                 route: Default::default(),
-                contested: 0,
+                contested: Some(0),
             })
             .collect();
         self.time()?;

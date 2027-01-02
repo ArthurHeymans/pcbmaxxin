@@ -547,7 +547,7 @@ impl Candidate {
                     tasks,
                     leads: Vec::new(),
                     route: NetRoute::default(),
-                    contested: 0,
+                    contested: Some(0),
                 });
             }
         }
