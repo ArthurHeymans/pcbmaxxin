@@ -279,35 +279,26 @@ fn single_class_knobs(
     explicit: Option<&PathBuf>,
 ) -> Result<Knobs, Box<dyn std::error::Error>> {
     let mut knobs = load_knobs(explicit)?;
-    let project = path.with_extension("kicad_pro");
-    if !project.try_exists()? {
+    let Some(project) = pcbmaxxin_core::project::ProjectFile::load_for_board(path)? else {
         return Ok(knobs);
-    }
-    let json: serde_json::Value = serde_json::from_slice(&std::fs::read(project)?)?;
-    let classes = json["net_settings"]["classes"]
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or_default();
-    let rules = &json["board"]["design_settings"]["rules"];
-    let min = |key: &str| rules[key].as_f64().unwrap_or_default();
+    };
+    let rules = &project.board.design_settings.rules;
     let route = &mut knobs.route;
     if explicit.is_none()
-        && let Some(class) = classes.iter().find(|c| c["name"] == "Default")
+        && let Some(class) = project.default_class()
     {
-        let preferred =
-            |key: &str, fallback| class[key].as_f64().filter(|v| *v > 0.).unwrap_or(fallback);
-        route.trace_width_mm = preferred("track_width", route.trace_width_mm);
-        route.via_drill_mm = preferred("via_drill", route.via_drill_mm);
-        route.via_diameter_mm = preferred("via_diameter", route.via_diameter_mm);
-        route.clearance_mm = preferred("clearance", route.clearance_mm);
+        let preferred = |v: Option<f64>, fallback| v.filter(|&x| x > 0.0).unwrap_or(fallback);
+        route.trace_width_mm = preferred(class.track_width, route.trace_width_mm);
+        route.via_drill_mm = preferred(class.via_drill, route.via_drill_mm);
+        route.via_diameter_mm = preferred(class.via_diameter, route.via_diameter_mm);
+        route.clearance_mm = preferred(class.clearance, route.clearance_mm);
     }
-    let width = min("min_track_width").max(min("min_connection"));
-    let gap = classes
-        .iter()
-        .filter_map(|c| c["clearance"].as_f64())
-        .fold(min("min_clearance"), f64::max);
-    let drill = route.via_drill_mm.max(min("min_through_hole_diameter"));
-    let diameter = min("min_via_diameter").max(drill + 2. * min("min_via_annular_width"));
+    let width = rules.min_track_width.max(rules.min_connection);
+    let gap = project.max_class_clearance();
+    let drill = route.via_drill_mm.max(rules.min_through_hole_diameter);
+    let diameter = rules
+        .min_via_diameter
+        .max(drill + 2.0 * rules.min_via_annular_width);
     if explicit.is_some()
         && (route.trace_width_mm < width
             || route.clearance_mm < gap

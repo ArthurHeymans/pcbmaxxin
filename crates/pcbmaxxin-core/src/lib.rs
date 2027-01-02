@@ -3,7 +3,9 @@ pub mod electrical;
 pub mod geometry;
 pub mod knobs;
 pub mod metrics;
+pub mod project;
 pub mod render;
+pub mod sexpr;
 
 pub use board::{
     Board, CopperLayer, CopperSelection, Footprint, Net, Pad, PadCopper, Rect, Side, TrackSegment,

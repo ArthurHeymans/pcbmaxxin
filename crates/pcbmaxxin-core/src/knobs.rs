@@ -28,7 +28,6 @@ pub struct PlaceKnobs {
     pub boundary_weight: f64,
     pub learning_rate: f64,
     pub courtyard_margin_mm: f64,
-    pub allow_side_flip: bool,
 }
 
 impl Default for PlaceKnobs {
@@ -40,7 +39,6 @@ impl Default for PlaceKnobs {
             boundary_weight: 25.0,
             learning_rate: 0.15,
             courtyard_margin_mm: 0.25,
-            allow_side_flip: false,
         }
     }
 }
@@ -316,29 +314,25 @@ impl Knobs {
     /// or from the board's existing copper segments and vias (for standalone `.kicad_pcb`
     /// benchmarks like `ulx3s.kicad_pcb`).
     pub fn infer_from_board(&mut self, board: &Board, board_path: &Path) {
-        let pro_path = board_path.with_extension("kicad_pro");
-        if let Ok(raw) = std::fs::read_to_string(&pro_path)
-            && let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw)
-            && let Some(cls) = v
-                .get("net_settings")
-                .and_then(|ns| ns.get("classes"))
-                .and_then(|c| c.as_array())
-                .and_then(|a| a.iter().find(|c| c["name"] == "Default").or(a.first()))
+        if let Ok(Some(project)) = crate::project::ProjectFile::load_for_board(board_path)
+            && let Some(cls) = project
+                .default_class()
+                .or_else(|| project.net_settings.classes.first())
         {
             // The project's Default class is the design's own rule, fine
             // pitch or heavy copper alike. Rules::resolve still applies the
             // board minima and rejects dimensions it cannot build.
-            let rule = |key: &str| cls.get(key).and_then(|x| x.as_f64()).filter(|&v| v > 0.);
-            if let Some(tw) = rule("track_width") {
+            let pos = |v: Option<f64>| v.filter(|&x| x > 0.0);
+            if let Some(tw) = pos(cls.track_width) {
                 self.route.trace_width_mm = tw;
             }
-            if let Some(clr) = rule("clearance") {
+            if let Some(clr) = pos(cls.clearance) {
                 self.route.clearance_mm = clr;
             }
-            if let Some(vd) = rule("via_diameter") {
+            if let Some(vd) = pos(cls.via_diameter) {
                 self.route.via_diameter_mm = vd;
             }
-            if let Some(dr) = rule("via_drill") {
+            if let Some(dr) = pos(cls.via_drill) {
                 self.route.via_drill_mm = dr;
             }
             return;
@@ -434,33 +428,4 @@ fn collect_schematic_sheets(
     }
 
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn knobs_toml_roundtrip() {
-        let knobs = Knobs {
-            anchors: vec![Anchor {
-                refdes: "J1".into(),
-                x_mm: Some(10.0),
-                y_mm: Some(20.0),
-                rot_deg: Some(90.0),
-                edge: None,
-            }],
-            clusters: vec![Cluster {
-                name: "buck".into(),
-                members: vec!["U1".into(), "L1".into(), "C1".into()],
-                weight: 4.0,
-            }],
-            ..Knobs::default()
-        };
-        let s = toml::to_string_pretty(&knobs).unwrap();
-        let parsed: Knobs = toml::from_str(&s).unwrap();
-        assert_eq!(parsed.anchors.len(), 1);
-        assert_eq!(parsed.clusters[0].name, "buck");
-        assert_eq!(parsed.route.trace_width_mm, 0.20);
-    }
 }

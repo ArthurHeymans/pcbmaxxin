@@ -166,10 +166,11 @@ impl Checked {
     pub(crate) fn checkpoint_digest(&self) -> String {
         let mut h = blake3::Hasher::new();
         for entries in [&self.violations, &self.blocking] {
-            h.update(&serde_json::to_vec(&entries.iter().collect::<Vec<_>>()).expect("serializable findings"));
+            let entries: Vec<_> = entries.iter().collect();
+            serde_json::to_writer(&mut h, &entries).expect("serializable findings");
         }
         for (net, pairs) in &self.open_items {
-            h.update(&serde_json::to_vec(&(net,pairs.len())).expect("serializable opens"));
+            serde_json::to_writer(&mut h, &(net, pairs.len())).expect("serializable opens");
         }
         h.finalize().to_hex().to_string()
     }
@@ -546,12 +547,16 @@ fn run_with_timeout(
     })
 }
 
-fn drc_cli_flags(cancel: Option<&AtomicBool>) -> Result<(bool, bool), PnrError> {
-    use std::sync::Mutex;
-    static FLAGS: Mutex<Option<(bool, bool)>> = Mutex::new(None);
-    if let Ok(guard) = FLAGS.lock()
-        && let Some(cached) = *guard
-    {
+#[derive(Clone, Copy)]
+struct DrcCliCaps {
+    refill_zones: bool,
+    save_board: bool,
+}
+
+fn drc_cli_caps(cancel: Option<&AtomicBool>) -> Result<DrcCliCaps, PnrError> {
+    use std::sync::OnceLock;
+    static CAPS: OnceLock<DrcCliCaps> = OnceLock::new();
+    if let Some(&cached) = CAPS.get() {
         return Ok(cached);
     }
     let mut cmd = Command::new("kicad-cli");
@@ -569,16 +574,14 @@ fn drc_cli_flags(cancel: Option<&AtomicBool>) -> Result<(bool, bool), PnrError> 
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    let flags = (
-        help.contains("--refill-zones"),
-        help.contains("--save-board"),
-    );
+    let caps = DrcCliCaps {
+        refill_zones: help.contains("--refill-zones"),
+        save_board: help.contains("--save-board"),
+    };
     // Only cache after a successful probe so a transient timeout cannot poison
     // the process for all later calls.
-    if let Ok(mut guard) = FLAGS.lock() {
-        *guard = Some(flags);
-    }
-    Ok(flags)
+    let _ = CAPS.set(caps);
+    Ok(caps)
 }
 
 fn run_check_with_timeout(
@@ -591,8 +594,8 @@ fn run_check_with_timeout(
     if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
         return Err(PnrError::DrcCancelled);
     }
-    let (supports_refill, supports_save) = drc_cli_flags(cancel)?;
-    if refill == Refill::SaveBoard && (!supports_refill || !supports_save) {
+    let caps = drc_cli_caps(cancel)?;
+    if refill == Refill::SaveBoard && (!caps.refill_zones || !caps.save_board) {
         let board =
             pcbmaxxin_core::Board::load(board_path).map_err(|e| PnrError::Drc(e.to_string()))?;
         if board.doc.ast().zones.iter().any(|z| !z.has_keepout) {
@@ -605,9 +608,12 @@ fn run_check_with_timeout(
     let tmp = scratch.path().join("drc.json");
     let mut cmd = Command::new("kicad-cli");
     cmd.args(["pcb", "drc", "--format", "json", "--severity-all"])
-        .args(supports_refill.then_some("--refill-zones"))
+        .args(caps.refill_zones.then_some("--refill-zones"))
         .args(all_tracks.then_some("--all-track-errors"))
-        .args((refill == Refill::SaveBoard && supports_refill && supports_save).then_some("--save-board"))
+        .args(
+            (refill == Refill::SaveBoard && caps.refill_zones && caps.save_board)
+                .then_some("--save-board"),
+        )
         .arg("-o")
         .arg(&tmp)
         .arg(board_path);

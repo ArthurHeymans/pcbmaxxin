@@ -46,15 +46,24 @@ fn separated(
         let dropped = step
             .parent
             .is_some_and(|p| steps[p].tips[0] / grid.area != step.tips[0] / grid.area);
-        let old_via = land || dropped;
-        let radius = match (via, old_via) {
-            (true, true) => r.via_via(),
-            (false, false) => {
+        #[derive(Clone, Copy)]
+        enum Contact {
+            Wire,
+            Via,
+        }
+        let next_contact = if via { Contact::Via } else { Contact::Wire };
+        let old_contact = if land || dropped { Contact::Via } else { Contact::Wire };
+        let radius = match (next_contact, old_contact) {
+            (Contact::Via, Contact::Via) => r.via_via(),
+            (Contact::Wire, Contact::Wire) => {
                 (r.width + r.clearance).hypot(grid.pitch * std::f64::consts::FRAC_1_SQRT_2)
             }
-            _ => r.trace_via(),
+            (Contact::Via, Contact::Wire) | (Contact::Wire, Contact::Via) => r.trace_via(),
         };
-        if via || old_via || step.tips[0] / grid.area == next[0] / grid.area {
+        if matches!(next_contact, Contact::Via)
+            || matches!(old_contact, Contact::Via)
+            || step.tips[0] / grid.area == next[0] / grid.area
+        {
             for (i, &tip) in next.iter().enumerate() {
                 let (x, y) = xy(tip);
                 let (u, v) = xy(step.tips[1 - i]);

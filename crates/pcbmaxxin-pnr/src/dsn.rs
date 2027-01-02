@@ -2,7 +2,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::process::Command;
 
-use kiutils_sexpr::{Atom, Node, parse_one};
+use kiutils_sexpr::{Node, parse_one};
+use pcbmaxxin_core::sexpr::{atom_str, find_child, list_head};
 use pcbmaxxin_core::{Board, Knobs, Side, TrackSegment, Via};
 
 use crate::PnrError;
@@ -446,28 +447,4 @@ pub fn run_freerouting_cli(dsn_path: &Path, ses_path: &Path, max_passes: usize) 
 
 fn escape_dsn(s: &str) -> String {
     s.replace('"', "")
-}
-
-fn atom_str(node: &Node) -> Option<&str> {
-    match node {
-        Node::Atom {
-            atom: Atom::Symbol(s) | Atom::Quoted(s),
-            ..
-        } => Some(s.as_str()),
-        _ => None,
-    }
-}
-
-fn list_head(node: &Node) -> Option<&str> {
-    match node {
-        Node::List { items, .. } => items.first().and_then(atom_str),
-        _ => None,
-    }
-}
-
-fn find_child<'a>(node: &'a Node, name: &str) -> Option<&'a Node> {
-    let Node::List { items, .. } = node else {
-        return None;
-    };
-    items.iter().find(|c| list_head(c) == Some(name))
 }

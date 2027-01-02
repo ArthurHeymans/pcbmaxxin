@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::CoreError;
 use crate::geometry::{rounded_box_sdf, segment_segment_distance};
+use crate::sexpr::{atom_str, children, find_child_span, list_head, node_span, node_xy};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Side {
@@ -1687,48 +1688,6 @@ fn copper_locked(items: &[Node]) -> bool {
         || children(items, "locked").any(|c| c.get(1).and_then(atom_str) != Some("no"))
 }
 
-fn node_span(node: &Node) -> Span {
-    match node {
-        Node::List { span, .. } | Node::Atom { span, .. } => *span,
-    }
-}
-
-fn atom_str(node: &Node) -> Option<&str> {
-    match node {
-        Node::Atom {
-            atom: Atom::Symbol(s) | Atom::Quoted(s),
-            ..
-        } => Some(s.as_str()),
-        _ => None,
-    }
-}
-
-fn list_head(node: &Node) -> Option<&str> {
-    match node {
-        Node::List { items, .. } => items.first().and_then(atom_str),
-        _ => None,
-    }
-}
-
-fn find_child_span(node: &Node, name: &str) -> Option<Span> {
-    let Node::List { items, .. } = node else {
-        return None;
-    };
-    items
-        .iter()
-        .find(|child| list_head(child) == Some(name))
-        .map(node_span)
-}
-
-fn node_xy(node: &Node) -> Option<(f64, f64)> {
-    let Node::List { items, .. } = node else {
-        return None;
-    };
-    let x = items.get(1).and_then(atom_str)?.parse::<f64>().ok()?;
-    let y = items.get(2).and_then(atom_str)?.parse::<f64>().ok()?;
-    Some((x, y))
-}
-
 fn extract_courtyards_from_cst(root: Option<&Node>) -> Vec<Option<(f64, f64)>> {
     let Some(Node::List { items, .. }) = root else {
         return Vec::new();
@@ -2130,13 +2089,6 @@ fn disk_location(contours: &[Vec<(f64, f64)>], x: f64, y: f64, radius: f64) -> D
     } else {
         DiskLocation::Outside
     }
-}
-
-fn children<'a>(nodes: &'a [Node], head: &'a str) -> impl Iterator<Item = &'a [Node]> {
-    nodes.iter().filter_map(move |n| match n {
-        Node::List { items, .. } if list_head(n) == Some(head) => Some(items.as_slice()),
-        _ => None,
-    })
 }
 
 /// The body of a quoted KiCad token with `\n` decoded as a line break.
