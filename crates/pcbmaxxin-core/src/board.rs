@@ -114,19 +114,6 @@ pub enum PadCopper {
     Smd(Side),
 }
 
-impl PadCopper {
-    pub fn is_through(self) -> bool {
-        matches!(self, Self::Through)
-    }
-
-    pub fn smd_side(self) -> Option<Side> {
-        match self {
-            Self::Through => None,
-            Self::Smd(side) => Some(side),
-        }
-    }
-}
-
 impl Pad {
     /// World-space bounding `(width, height)` of the pad using its exact KiCad world rotation.
     pub fn world_size(&self) -> (f64, f64) {
@@ -140,11 +127,14 @@ impl Pad {
     }
 
     pub fn is_thru_hole(&self) -> bool {
-        self.copper.is_through()
+        matches!(self.copper, PadCopper::Through)
     }
 
     pub fn smd_side(&self) -> Option<Side> {
-        self.copper.smd_side()
+        match self.copper {
+            PadCopper::Through => None,
+            PadCopper::Smd(side) => Some(side),
+        }
     }
 
     /// Signed distance from `p` to this rotated rounded-rectangle pad centered at `center`.

@@ -395,9 +395,8 @@ impl Rules {
         let k = &knobs.route;
         let pro = project.with_extension("kicad_pro");
         let (json, project_file) = if pro.try_exists()? {
-            let bytes = std::fs::read(&pro)?;
-            let json: serde_json::Value = serde_json::from_slice(&bytes)?;
-            let parsed: pcbmaxxin_core::project::ProjectFile = serde_json::from_slice(&bytes)?;
+            let json: serde_json::Value = serde_json::from_slice(&std::fs::read(&pro)?)?;
+            let parsed = pcbmaxxin_core::project::ProjectFile::from_json(&json)?;
             (json, Some(parsed))
         } else {
             (serde_json::Value::Null, None)
