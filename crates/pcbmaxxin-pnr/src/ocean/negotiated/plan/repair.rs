@@ -694,13 +694,7 @@ impl Window<'_> {
         for n in nets {
             let mut edges = Edges::new(&n.route.paths);
             for path in n.route.paths {
-                path.emit(
-                    n.id,
-                    &solver.grid,
-                    &mut tracks,
-                    &mut vias,
-                    &mut edges,
-                );
+                path.emit(n.id, &solver.grid, &mut tracks, &mut vias, &mut edges);
             }
         }
         Ok(Trial::Connected(tracks, vias))

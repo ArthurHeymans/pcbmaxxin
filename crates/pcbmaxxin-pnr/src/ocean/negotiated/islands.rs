@@ -111,17 +111,18 @@ impl Copper {
                 let xy = grid.at((x, y));
                 let (w, h) = pad.world_size();
                 let (sin, cos) = pad.rot_deg.to_radians().sin_cos();
-                let side = match pad.copper_side.unwrap_or(fp.side) {
-                    Side::Front => 0,
-                    Side::Back => grid.layers.len() - 1,
+                let smd_layer = match pad.copper {
+                    pcbmaxxin_core::PadCopper::Through => {
+                        copper.through[xy] = true;
+                        None
+                    }
+                    pcbmaxxin_core::PadCopper::Smd(Side::Front) => Some(0),
+                    pcbmaxxin_core::PadCopper::Smd(Side::Back) => Some(grid.layers.len() - 1),
                 };
-                if pad.thru_hole {
-                    copper.through[xy] = true;
-                }
                 let lo = grid.at((x - w / 2., y - h / 2.));
                 let hi = grid.at((x + w / 2., y + h / 2.));
                 for l in 0..grid.layers.len() {
-                    if !pad.thru_hole && l != side {
+                    if smd_layer.is_some_and(|side| l != side) {
                         continue;
                     }
                     let base = l * grid.area;
@@ -154,7 +155,11 @@ impl Copper {
 
     // Start at known contacts and also label contact-free floating fill islands.
     fn label_all(&self, grid: &Grid, net: u32) -> Fronts {
-        self.label_from(grid, net, self.contacts.iter().copied().chain(0..grid.holes))
+        self.label_from(
+            grid,
+            net,
+            self.contacts.iter().copied().chain(0..grid.holes),
+        )
     }
 
     fn label_from(&self, grid: &Grid, net: u32, seeds: impl Iterator<Item = usize>) -> Fronts {
@@ -169,7 +174,11 @@ impl Copper {
                 sites.push(id);
             }
         });
-        Fronts { region, count, sites }
+        Fronts {
+            region,
+            count,
+            sites,
+        }
     }
 
     fn flood(
@@ -319,13 +328,7 @@ struct Fronts {
 impl Fronts {
     // Propagate all boundaries together. Each collision of settled fronts
     // gives a possible bridge. Keep the cheapest crossing per island pair.
-    fn connect(
-        mut self,
-        grid: &mut Grid,
-        copper: &Copper,
-        net: u32,
-        reach_mm: f64,
-    ) -> Vec<Bridge> {
+    fn connect(mut self, grid: &mut Grid, copper: &Copper, net: u32, reach_mm: f64) -> Vec<Bridge> {
         if self.count < 2 {
             return Vec::new();
         }
@@ -429,13 +432,7 @@ impl Fronts {
                 tracks: Vec::new(),
                 vias: Vec::new(),
             };
-            path.emit(
-                net,
-                grid,
-                &mut bridge.tracks,
-                &mut bridge.vias,
-                &mut edges,
-            );
+            path.emit(net, grid, &mut bridge.tracks, &mut bridge.vias, &mut edges);
             reserve(grid, net, path.used());
             bridges.push(bridge);
             for group in &mut groups {
@@ -585,8 +582,7 @@ impl Neck {
         tracks.iter().any(|s| {
             let mut profile = rules.net_profile(s.net_id);
             profile.width = s.width;
-            s.layer == self.layer
-                && near((s.x0, s.y0), (s.x1, s.y1), self.wire_radius(profile))
+            s.layer == self.layer && near((s.x0, s.y0), (s.x1, s.y1), self.wire_radius(profile))
         }) || vias.iter().any(|v| {
             let mut profile = rules.net_profile(v.net_id);
             profile.diameter = v.size;
@@ -752,11 +748,7 @@ fn pours_touch(
             .any(|&(x, y)| a.contains_disk(x, y, 0.))
 }
 
-fn rule_at(
-    cell_rule: &[Option<NonZeroU16>],
-    rules: &[ZoneRules],
-    id: usize,
-) -> Option<ZoneRules> {
+fn rule_at(cell_rule: &[Option<NonZeroU16>], rules: &[ZoneRules], id: usize) -> Option<ZoneRules> {
     let idx = cell_rule[id]?.get() as usize - 1;
     Some(rules[idx])
 }
@@ -810,12 +802,7 @@ impl PourRegions {
         Self::from_metal(grid, metal, net_name, fills)
     }
 
-    fn from_metal(
-        grid: &Grid,
-        metal: Copper,
-        net_name: &str,
-        fills: &[(String, Pour)],
-    ) -> Self {
+    fn from_metal(grid: &Grid, metal: Copper, net_name: &str, fills: &[(String, Pour)]) -> Self {
         const TOUCH_EPS_MM: f64 = 1e-3;
         let mut regions = vec![0u32; grid.holes];
         let metal_count = metal.flood(grid, &mut regions, 0..grid.holes, |_, _| {}) as usize;
@@ -929,7 +916,13 @@ impl PourRegions {
         Some(
             self.regions
                 .iter()
-                .map(|&r| if r != 0 && anchored_set.contains(&r) { r } else { 0 })
+                .map(|&r| {
+                    if r != 0 && anchored_set.contains(&r) {
+                        r
+                    } else {
+                        0
+                    }
+                })
                 .collect(),
         )
     }
@@ -1001,7 +994,12 @@ fn split_groups(
             None => 1,
         };
         if seen.get(group as usize) == Some(&SPLIT) {
-            by_base.entry(group).or_default().entry(r).or_default().push(id);
+            by_base
+                .entry(group)
+                .or_default()
+                .entry(r)
+                .or_default()
+                .push(id);
         }
     }
     let mut out = Vec::new();
@@ -1240,12 +1238,7 @@ impl PourBaseline {
         rule_at(&self.cell_rule, &self.rules, id)
     }
 
-    fn build(
-        grid: &Grid,
-        fixed: &Board,
-        fills: &[(String, Pour)],
-        net_id: u32,
-    ) -> Option<Self> {
+    fn build(grid: &Grid, fixed: &Board, fills: &[(String, Pour)], net_id: u32) -> Option<Self> {
         let net_name = fixed.net_name_by_id.get(&net_id)?;
         let base_metal = Copper::new(grid, fixed, net_id, &[]);
         let metal = base_metal.present.clone();
@@ -1400,8 +1393,7 @@ impl<'a> PourScreen<'a> {
             let Some(grid) = self
                 .grid
                 .get_or_init(|| {
-                    fine_pour_grid(fixed, &self.rules)
-                        .filter(|g| g.holes <= Self::MAX_SCREEN_CELLS)
+                    fine_pour_grid(fixed, &self.rules).filter(|g| g.holes <= Self::MAX_SCREEN_CELLS)
                 })
                 .as_ref()
             else {
@@ -1502,12 +1494,7 @@ impl<'a> PourScreen<'a> {
             // matters only if it strands real metal (an open connection) or
             // survives its zone's island removal mode (unless stitch_nets will
             // stitch metal-free islands for this net).
-            let groups = split_groups(
-                &regions,
-                &carved.through,
-                area,
-                Some(&pour.base_anchored),
-            );
+            let groups = split_groups(&regions, &carved.through, area, Some(&pour.base_anchored));
             for (main, detached) in groups {
                 let failing: Vec<Vec<usize>> = detached
                     .into_iter()
@@ -1570,7 +1557,11 @@ impl<'a> RepairGrids<'a> {
         }
     }
 
-    fn for_profile(&mut self, profile: Option<super::Profile>, prior: &[Bridge]) -> Option<&mut Grid> {
+    fn for_profile(
+        &mut self,
+        profile: Option<super::Profile>,
+        prior: &[Bridge],
+    ) -> Option<&mut Grid> {
         let rebuild = self.cached.as_ref().is_none_or(|(p, _)| *p != profile);
         if rebuild {
             let mut g = Grid::refill_fitting(self.board, self.rules, profile)?;
@@ -1656,7 +1647,8 @@ pub(in crate::ocean) fn floating_vias<'a>(
         let column = |xy| regions.chunks_exact(grid.area).map(move |layer| layer[xy]);
         let mut sites = BTreeMap::<u32, Vec<usize>>::new();
         for xy in 0..grid.area {
-            if grid.solid[xy] || grid.cells[grid.holes + xy].owner != 0
+            if grid.solid[xy]
+                || grid.cells[grid.holes + xy].owner != 0
                 || !column(xy).any(|r| r == ANCHORED)
             {
                 continue;
@@ -1670,7 +1662,9 @@ pub(in crate::ocean) fn floating_vias<'a>(
                 }
             }
         }
-        let polygons: Vec<_> = fills.iter().filter(|(n, _)| n == name)
+        let polygons: Vec<_> = fills
+            .iter()
+            .filter(|(n, _)| n == name)
             .filter_map(|(_, p)| Some((grid.layers.iter().position(|l| *l == p.layer)?, p)))
             .collect();
         let mut proposed = Vec::<Stitch>::new();
@@ -1689,27 +1683,42 @@ pub(in crate::ocean) fn floating_vias<'a>(
             for margin in [radius * 2., radius] {
                 let Some(&xy) = sample.iter().find(|&&xy| {
                     let (x, y) = grid.xy(xy);
-                    let fits = |r| polygons.iter().any(|(l, p)| {
-                        regions[l * grid.area + xy] == r && p.contains_disk(x, y, margin)
-                    });
-                    vias.iter().chain(proposed.iter().map(|s| &s.via))
+                    let fits = |r| {
+                        polygons.iter().any(|(l, p)| {
+                            regions[l * grid.area + xy] == r && p.contains_disk(x, y, margin)
+                        })
+                    };
+                    vias.iter()
+                        .chain(proposed.iter().map(|s| &s.via))
                         .all(|v| (v.x - x).hypot(v.y - y) >= via_sep)
                         && excluded.iter().all(|site| {
                             site.net != net.id
                                 || site.clearance != clearance
                                 || (site.x - x).hypot(site.y - y) >= via_sep
                         })
-                        && fits(component) && fits(ANCHORED)
-                }) else { continue };
+                        && fits(component)
+                        && fits(ANCHORED)
+                }) else {
+                    continue;
+                };
                 let (x, y) = grid.xy(xy);
                 // A center pixel on a third layer can graze an unrelated
                 // island. Only credit complete annuli, even for extra hits.
-                let covers = polygons.iter().filter_map(|(layer, fill)| {
-                    let r = regions[layer * grid.area + xy];
-                    (r != 0 && r != ANCHORED && fill.contains_disk(x, y, radius)).then_some(r)
-                }).collect();
+                let covers = polygons
+                    .iter()
+                    .filter_map(|(layer, fill)| {
+                        let r = regions[layer * grid.area + xy];
+                        (r != 0 && r != ANCHORED && fill.contains_disk(x, y, radius)).then_some(r)
+                    })
+                    .collect();
                 proposed.push(Stitch {
-                    via: Via { x, y, size: dia, drill, net_id: net.id },
+                    via: Via {
+                        x,
+                        y,
+                        size: dia,
+                        drill,
+                        net_id: net.id,
+                    },
                     covers,
                 });
                 break;
@@ -1719,11 +1728,20 @@ pub(in crate::ocean) fn floating_vias<'a>(
         // drills with a component not reached by any other retained drill.
         for i in (0..proposed.len()).rev() {
             let others = proposed[..i].iter().chain(&proposed[i + 1..]);
-            if proposed[i].covers.iter().all(|r| others.clone().any(|s| s.covers.contains(r))) {
+            if proposed[i]
+                .covers
+                .iter()
+                .all(|r| others.clone().any(|s| s.covers.contains(r)))
+            {
                 proposed.remove(i);
             }
         }
-        vias.extend(proposed.into_iter().take(MAX_VIAS - vias.len()).map(|s| s.via));
+        vias.extend(
+            proposed
+                .into_iter()
+                .take(MAX_VIAS - vias.len())
+                .map(|s| s.via),
+        );
     }
     vias
 }
@@ -1773,7 +1791,11 @@ pub(in crate::ocean) fn stitch(
             .any(|pair| matches!(pair, [Endpoint::Zone, Endpoint::Zone]));
         // Two separate pours can be farther apart than local fanouts.
         // Both fronts pay for detours and layer changes before they meet.
-        Some((net, BridgeSeeds::ContactsOnly, if split_pour { 80. } else { 30. }))
+        Some((
+            net,
+            BridgeSeeds::ContactsOnly,
+            if split_pour { 80. } else { 30. },
+        ))
     });
     connect_bridges(board, rules, fills, requests)
 }
@@ -1914,7 +1936,10 @@ fn reroute_around_island(
         let mut flagged = Vec::new();
         view.visit(
             ((bbox.x0 + bbox.x1) * 0.5, (bbox.y0 + bbox.y1) * 0.5),
-            ((bbox.x1 - bbox.x0) * 0.5 + 0.4, (bbox.y1 - bbox.y0) * 0.5 + 0.4),
+            (
+                (bbox.x1 - bbox.x0) * 0.5 + 0.4,
+                (bbox.y1 - bbox.y0) * 0.5 + 0.4,
+            ),
             |xy, (x, y)| {
                 if pad_xy.iter().all(|&(px, py)| (px - x).hypot(py - y) > 0.8)
                     && (fill.contains_disk(x, y, 0.0)

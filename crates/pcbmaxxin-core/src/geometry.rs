@@ -23,12 +23,7 @@ pub fn point_segment_distance(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f6
 }
 
 /// Euclidean distance between line segments `a..=b` and `c..=d`.
-pub fn segment_segment_distance(
-    a: (f64, f64),
-    b: (f64, f64),
-    c: (f64, f64),
-    d: (f64, f64),
-) -> f64 {
+pub fn segment_segment_distance(a: (f64, f64), b: (f64, f64), c: (f64, f64), d: (f64, f64)) -> f64 {
     let (rx, ry) = (b.0 - a.0, b.1 - a.1);
     let (sx, sy) = (d.0 - c.0, d.1 - c.1);
     let denom = rx * sy - ry * sx;

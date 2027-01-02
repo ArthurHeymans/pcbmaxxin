@@ -54,7 +54,10 @@ fn apply(board: &Board, edits: &[Edit]) -> Result<Board> {
         segments: edits.iter().map(|e| e.index).collect(),
         vias: Default::default(),
     })?;
-    board.append_routes(edits.iter().flat_map(|e| e.pieces.clone()).collect(), vec![]);
+    board.append_routes(
+        edits.iter().flat_map(|e| e.pieces.clone()).collect(),
+        vec![],
+    );
     Ok(board)
 }
 
@@ -85,9 +88,16 @@ impl Surroundings {
                     // Same treatment as the routing grid: a loose opening can
                     // expose nearby copper, a shared one only excludes drills.
                     board::Artwork::Window { owner: None, .. } => return None,
-                    board::Artwork::Window { owner: Some(0), bounds } => (None, rules.clearance, bounds),
+                    board::Artwork::Window {
+                        owner: Some(0),
+                        bounds,
+                    } => (None, rules.clearance, bounds),
                     board::Artwork::Window { owner, bounds } => (owner, 0., bounds),
-                    board::Artwork::Aperture { start: a, end: b, radius } => {
+                    board::Artwork::Aperture {
+                        start: a,
+                        end: b,
+                        radius,
+                    } => {
                         let rect = Rect {
                             x0: a.0.min(b.0) - radius,
                             y0: a.1.min(b.1) - radius,
@@ -97,10 +107,18 @@ impl Surroundings {
                         (None, 0., rect)
                     }
                 };
-                Some(Artwork { layer, owner, gap, rect })
+                Some(Artwork {
+                    layer,
+                    owner,
+                    gap,
+                    rect,
+                })
             })
             .collect();
-        Self { art, edge: rules.edge }
+        Self {
+            art,
+            edge: rules.edge,
+        }
     }
 
     /// Largest half width that keeps `s` clear of artwork and the outline.
@@ -219,10 +237,15 @@ fn propose(
         CopperScope::RetainInput,
     );
     let width_at = |s: &TrackSegment| {
-        let wide = TrackSegment { width: target, ..s.clone() };
+        let wide = TrackSegment {
+            width: target,
+            ..s.clone()
+        };
         let half = space.room(&wide, MARGIN_MM);
         // Snap down from the target, so an unobstructed track reaches it.
-        let missing = ((target - 2. * half).max(0.) / STEP_MM - 1e-9).ceil().max(0.);
+        let missing = ((target - 2. * half).max(0.) / STEP_MM - 1e-9)
+            .ceil()
+            .max(0.);
         let mut width = (target - missing * STEP_MM).max(s.width);
         // Keepouts answer yes or no rather than giving a distance.
         while width > s.width && space.keepout_blocked(s, width / 2. + MARGIN_MM) {
@@ -243,7 +266,13 @@ fn propose(
             let mut pieces: Vec<TrackSegment> = Vec::new();
             for i in 0..n as usize {
                 let ((x0, y0), (x1, y1)) = (at(i as f64), at(i as f64 + 1.));
-                let mut piece = TrackSegment { x0, y0, x1, y1, ..s.clone() };
+                let mut piece = TrackSegment {
+                    x0,
+                    y0,
+                    x1,
+                    y1,
+                    ..s.clone()
+                };
                 piece.width = width_at(&piece);
                 match pieces.last_mut() {
                     Some(last) if (last.width - piece.width).abs() < 1e-9 => {
@@ -257,7 +286,11 @@ fn propose(
             pieces
                 .iter()
                 .any(|p| p.width > s.width + 1e-9)
-                .then_some(Edit { net, index: *index, pieces })
+                .then_some(Edit {
+                    net,
+                    index: *index,
+                    pieces,
+                })
         })
         .collect()
 }
@@ -271,12 +304,24 @@ struct Regression {
 
 fn regression(after: &CheckedPlanes, before: &CheckedPlanes) -> Option<Regression> {
     if let Some(reason) = after.checked.new_blocking(&before.checked) {
-        return Some(Regression { reason, layer: None });
+        return Some(Regression {
+            reason,
+            layer: None,
+        });
     }
     let (zone, layer) = split_or_lost(&before.fills, &after.fills)?;
-    let net = before.fills.iter().find(|(_, p)| p.zone_id.as_ref() == Some(&zone));
-    let reason = format!("{} pour split on {layer}", net.map_or("unknown", |(name, _)| name));
-    Some(Regression { reason, layer: Some(layer) })
+    let net = before
+        .fills
+        .iter()
+        .find(|(_, p)| p.zone_id.as_ref() == Some(&zone));
+    let reason = format!(
+        "{} pour split on {layer}",
+        net.map_or("unknown", |(name, _)| name)
+    );
+    Some(Regression {
+        reason,
+        layer: Some(layer),
+    })
 }
 
 /// Separate the likely culprits: tracks on the split layer, then single
@@ -354,7 +399,9 @@ pub(super) fn widen_with(
     let mut edits: Vec<Edit> = Vec::new();
     for &(net, _, target) in &wanted {
         let current = apply(&board, &edits)?;
-        edits.extend(propose(&current, rules, &polygons, &around, net, target, &tracks));
+        edits.extend(propose(
+            &current, rules, &polygons, &around, net, target, &tracks,
+        ));
     }
     let mut kept: Vec<Edit> = Vec::new();
     let mut result = board.clone();
@@ -406,8 +453,11 @@ pub(super) fn widen_with(
                 .filter(|s| s.net_id == net)
                 .collect();
             let total: f64 = new.iter().map(|s| length(s)).sum();
-            let full: f64 =
-                new.iter().filter(|s| s.width >= target - 1e-6).map(|s| length(s)).sum();
+            let full: f64 = new
+                .iter()
+                .filter(|s| s.width >= target - 1e-6)
+                .map(|s| length(s))
+                .sum();
             Widened {
                 net: name.clone(),
                 target_mm: target,
@@ -417,5 +467,9 @@ pub(super) fn widen_with(
             }
         })
         .collect();
-    Ok((result, (!kept.is_empty()).then_some(owned_planes).flatten(), report))
+    Ok((
+        result,
+        (!kept.is_empty()).then_some(owned_planes).flatten(),
+        report,
+    ))
 }

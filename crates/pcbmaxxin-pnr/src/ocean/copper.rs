@@ -60,10 +60,14 @@ enum PadClearance {
 }
 
 impl PadClearance {
-    fn new(pad: &pcbmaxxin_core::Pad, class: f64, rules: Option<&super::negotiated::Rules>) -> Self {
+    fn new(
+        pad: &pcbmaxxin_core::Pad,
+        class: f64,
+        rules: Option<&super::negotiated::Rules>,
+    ) -> Self {
         match rules.map(|r| r.pad_clearance(pad, class)) {
             None => Self::Class,
-            Some(gap) if !pad.thru_hole && pad.clearance > 0. => Self::Exactly(gap),
+            Some(gap) if !pad.is_thru_hole() && pad.clearance > 0. => Self::Exactly(gap),
             Some(gap) => Self::AtLeast(gap),
         }
     }
@@ -299,21 +303,14 @@ impl Obstacles {
     /// Largest half width along this centerline that keeps every foreign
     /// object at its required gap plus `margin`. Infinite when nothing
     /// foreign limits the wire's own width.
-    pub(super) fn room(
-        &self,
-        circuit: &Circuit<'_>,
-        wire: &TrackSegment,
-        margin: f64,
-    ) -> f64 {
+    pub(super) fn room(&self, circuit: &Circuit<'_>, wire: &TrackSegment, margin: f64) -> f64 {
         let wide = circuit.segment(wire);
         let center = Body { radius: 0., ..wide };
         self.0
             .locate_in_envelope_intersecting(
                 wide.bounds(circuit.widest_gap().max(circuit.hole_clearance) + margin),
             )
-            .filter(|Entry(_, other)| {
-                other.net != wide.net && other.layers & wide.layers != 0
-            })
+            .filter(|Entry(_, other)| other.net != wide.net && other.layers & wide.layers != 0)
             .map(|Entry(_, other)| {
                 other.gap(center) - circuit.required_gap(*other, center) - margin
             })
@@ -502,11 +499,7 @@ impl State {
 }
 
 impl<'a> Circuit<'a> {
-    pub(super) fn new(
-        board: &'a Board,
-        layers: &'a [String],
-        conns: &[Pin2Pin],
-    ) -> Self {
+    pub(super) fn new(board: &'a Board, layers: &'a [String], conns: &[Pin2Pin]) -> Self {
         Self::build(board, layers, conns, None)
     }
 
@@ -557,16 +550,17 @@ impl<'a> Circuit<'a> {
         };
         for fp in &board.footprints {
             for pad in &fp.pads {
-                let mask = this.mask(match pad.copper_side.unwrap_or(fp.side) {
-                    Side::Front => "F.Cu",
-                    Side::Back => "B.Cu",
-                });
+                let layers = match pad.copper {
+                    pcbmaxxin_core::PadCopper::Through => this.all(),
+                    pcbmaxxin_core::PadCopper::Smd(Side::Front) => this.mask("F.Cu"),
+                    pcbmaxxin_core::PadCopper::Smd(Side::Back) => this.mask("B.Cu"),
+                };
                 let a = fp.pad_world_pos(pad);
                 let (sin, cos) = pad.rot_deg.to_radians().sin_cos();
                 let r = pad.corner_radius;
                 this.fixed.push(Body {
                     net: pad.net_id,
-                    layers: if pad.thru_hole { this.all() } else { mask },
+                    layers,
                     a,
                     b: a,
                     radius: r,
@@ -714,14 +708,15 @@ impl<'a> Circuit<'a> {
         let (sin, cos) = pad.rot_deg.to_radians().sin_cos();
         let (u, v) = rect.center();
         let a = (x + cos * u + sin * v, y - sin * u + cos * v);
-        let side = match pad.copper_side.unwrap_or(fp.side) {
-            Side::Front => "F.Cu",
-            Side::Back => "B.Cu",
+        let layers = match pad.copper {
+            pcbmaxxin_core::PadCopper::Through => self.all(),
+            pcbmaxxin_core::PadCopper::Smd(Side::Front) => self.mask("F.Cu"),
+            pcbmaxxin_core::PadCopper::Smd(Side::Back) => self.mask("B.Cu"),
         };
         let clearance = PadClearance::new(pad, self.gap(pad.net_id), Some(rules));
         self.fixed.push(Body {
             net: pad.net_id,
-            layers: if pad.thru_hole { self.all() } else { self.mask(side) },
+            layers,
             a,
             b: a,
             radius: 0.,
@@ -794,7 +789,9 @@ impl<'a> Circuit<'a> {
         let copper = match (a.feature, b.feature) {
             (Pad(p), _) | (_, Pad(p)) => p.clearance.resolve(classes),
             (Track, Track) => match self.coupled {
-                Some((nets, gap)) if nets == [a.net, b.net] || nets == [b.net, a.net] => gap.min(classes),
+                Some((nets, gap)) if nets == [a.net, b.net] || nets == [b.net, a.net] => {
+                    gap.min(classes)
+                }
                 _ => classes,
             },
             _ => classes,
@@ -1051,7 +1048,6 @@ impl<'a> Circuit<'a> {
         }
         closest.into_iter().flatten()
     }
-
 }
 
 #[cfg(test)]
@@ -1104,7 +1100,8 @@ mod tests {
 
     #[test]
     fn spacing_index_matches_quadratic_oracle_with_pads_and_rollback() {
-        let board = Board::load(std::path::Path::new("tests/fixtures/rectangle.kicad_pcb")).unwrap();
+        let board =
+            Board::load(std::path::Path::new("tests/fixtures/rectangle.kicad_pcb")).unwrap();
         let layers: Vec<_> = board.copper_layers.iter().map(|l| l.name.clone()).collect();
         let circuit = Circuit::new(&board, &layers, &[]);
         let gap = |_: u32, _: u32, _: Option<&str>| 0.5;
@@ -1162,11 +1159,23 @@ mod tests {
             (vec![seg(pad_net, 30., 21.6, 32., 21.6)], vec![]),
             (
                 vec![
-                    seg(other_a, pad_ref.a.0, pad_ref.a.1, pad_ref.a.0 + 2., pad_ref.a.1),
+                    seg(
+                        other_a,
+                        pad_ref.a.0,
+                        pad_ref.a.1,
+                        pad_ref.a.0 + 2.,
+                        pad_ref.a.1,
+                    ),
                     seg(other_a, 20., 20., 22., 20.),
                     seg(other_a, 20., 21., 22., 21.),
                 ],
-                vec![Via { x: 24., y: 20., size: 0.6, drill: 0.3, net_id: other_a }],
+                vec![Via {
+                    x: 24.,
+                    y: 20.,
+                    size: 0.6,
+                    drill: 0.3,
+                    net_id: other_a,
+                }],
             ),
             (
                 vec![
@@ -1174,7 +1183,13 @@ mod tests {
                     seg(other_b, 20., 21.3, 22., 21.3),
                     seg(other_b, 30., 21.3, 32., 21.3),
                 ],
-                vec![Via { x: 24.4, y: 20., size: 0.6, drill: 0.3, net_id: other_b }],
+                vec![Via {
+                    x: 24.4,
+                    y: 20.,
+                    size: 0.6,
+                    drill: 0.3,
+                    net_id: other_b,
+                }],
             ),
         ];
         // Insert pad_net (clean), other_a (clips pad_ref), other_b (conflicts with both).
@@ -1188,7 +1203,10 @@ mod tests {
 
         swaps[2] = index.replace(&circuit, 2, ids[2], std::mem::take(&mut swaps[2]), gap);
         assert_eq!(index.conflicts(), oracle(index.routes()));
-        assert_eq!(index.conflicts(), [pad_net, other_a, other_b].into_iter().collect());
+        assert_eq!(
+            index.conflicts(),
+            [pad_net, other_a, other_b].into_iter().collect()
+        );
 
         // Non-empty -> non-empty replace on other_b: keep 1 of 3 contacts with other_a, clear pad_net.
         let partial_b: Copper = (vec![seg(other_b, 20., 20.3, 22., 20.3)], vec![]);
@@ -1199,7 +1217,10 @@ mod tests {
         // Restore full_b (non-empty -> non-empty), then clear pad_net (pad conflict must survive).
         index.replace(&circuit, 2, ids[2], full_b, gap);
         assert_eq!(index.conflicts(), oracle(index.routes()));
-        assert_eq!(index.conflicts(), [pad_net, other_a, other_b].into_iter().collect());
+        assert_eq!(
+            index.conflicts(),
+            [pad_net, other_a, other_b].into_iter().collect()
+        );
 
         swaps[0] = index.replace(&circuit, 0, ids[0], std::mem::take(&mut swaps[0]), gap);
         assert_eq!(index.conflicts(), oracle(index.routes()));

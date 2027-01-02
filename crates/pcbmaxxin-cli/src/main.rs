@@ -11,7 +11,10 @@ use pcbmaxxin_pnr::{
 use serde::Serialize;
 
 #[derive(Parser)]
-#[command(name = "pcbmaxxin", about = "GPU-accelerated, knob-steerable PCB place-and-route for KiCad")]
+#[command(
+    name = "pcbmaxxin",
+    about = "GPU-accelerated, knob-steerable PCB place-and-route for KiCad"
+)]
 struct Cli {
     /// Emit machine-readable JSON (for AI/script loops)
     #[arg(long, global = true)]
@@ -202,14 +205,25 @@ enum Cmd {
         gap_mm: Option<f64>,
     },
     /// Measure routed segments and vias per net, optionally with a KiCad refill.
-    Score { board: PathBuf, #[arg(long)] drc: bool },
+    Score {
+        board: PathBuf,
+        #[arg(long)]
+        drc: bool,
+    },
     /// Compare copper by net and geometry, independent of UUIDs.
-    Diff { before: PathBuf, after: PathBuf, #[arg(long)] drc: bool },
+    Diff {
+        before: PathBuf,
+        after: PathBuf,
+        #[arg(long)]
+        drc: bool,
+    },
     /// Probe a net and report retained copper crossed by relaxed routes.
     Explain {
         board: PathBuf,
-        #[arg(long)] net: String,
-        #[arg(long, value_delimiter = ',')] layers: Vec<String>,
+        #[arg(long)]
+        net: String,
+        #[arg(long, value_delimiter = ',')]
+        layers: Vec<String>,
     },
     /// Estimate a plan locally or run a transactional JSONL preview stream.
     Preview {
@@ -293,17 +307,23 @@ fn single_class_knobs(
         route.via_diameter_mm = preferred(class.via_diameter, route.via_diameter_mm);
         route.clearance_mm = preferred(class.clearance, route.clearance_mm);
     }
-    let width = rules.min_track_width.max(rules.min_connection);
+    let width = rules
+        .min_track_width
+        .unwrap_or_default()
+        .max(rules.min_connection.unwrap_or_default());
     let gap = project
         .net_settings
         .classes
         .iter()
         .filter_map(|c| c.clearance)
-        .fold(rules.min_clearance, f64::max);
-    let drill = route.via_drill_mm.max(rules.min_through_hole_diameter);
+        .fold(rules.min_clearance.unwrap_or_default(), f64::max);
+    let drill = route
+        .via_drill_mm
+        .max(rules.min_through_hole_diameter.unwrap_or_default());
     let diameter = rules
         .min_via_diameter
-        .max(drill + 2.0 * rules.min_via_annular_width);
+        .unwrap_or_default()
+        .max(drill + 2.0 * rules.min_via_annular_width.unwrap_or_default());
     if explicit.is_some()
         && (route.trace_width_mm < width
             || route.clearance_mm < gap
@@ -324,7 +344,10 @@ fn single_class_knobs(
     Ok(knobs)
 }
 
-fn missing_rules(input: &std::path::Path, output: &std::path::Path) -> std::io::Result<Vec<(PathBuf, PathBuf)>> {
+fn missing_rules(
+    input: &std::path::Path,
+    output: &std::path::Path,
+) -> std::io::Result<Vec<(PathBuf, PathBuf)>> {
     // KiCad resolves rules by board stem. Validate both files before copying
     // either: an extra destination rule is a conflict even for standalone inputs.
     let mut missing = Vec::new();
@@ -332,14 +355,19 @@ fn missing_rules(input: &std::path::Path, output: &std::path::Path) -> std::io::
         let src = input.with_extension(ext);
         let dst = output.with_extension(ext);
         if output == dst {
-            return Err(std::io::Error::other("board output would overwrite project rules"));
+            return Err(std::io::Error::other(
+                "board output would overwrite project rules",
+            ));
         }
         if src == dst {
             continue;
         }
         if dst.try_exists()? {
             if !src.try_exists()? || std::fs::read(&src)? != std::fs::read(&dst)? {
-                return Err(std::io::Error::other(format!("conflicting project rules: {}", dst.display())));
+                return Err(std::io::Error::other(format!(
+                    "conflicting project rules: {}",
+                    dst.display()
+                )));
             }
         } else if src.try_exists()? {
             missing.push((src, dst));
@@ -366,8 +394,14 @@ fn print_coupled(json: bool, report: &[pcbmaxxin_pnr::ocean::negotiated::plan::C
         });
         println!(
             "{} / {}: {:.0}% at {} mm gap, {:.0}% at {} mm width, skew {:.2} mm, vias {:?}{was}",
-            c.nets[0], c.nets[1], c.after.coupled_percent, c.gap_mm,
-            c.after.at_width_percent, c.width_mm, c.after.skew_mm, c.after.vias
+            c.nets[0],
+            c.nets[1],
+            c.after.coupled_percent,
+            c.gap_mm,
+            c.after.at_width_percent,
+            c.width_mm,
+            c.after.skew_mm,
+            c.after.vias
         );
     }
 }
@@ -380,7 +414,12 @@ fn print_widened(json: bool, report: &[pcbmaxxin_pnr::ocean::negotiated::Widened
     for w in report {
         println!(
             "{}: {:.0} -> {:.0} track squares, {:.0}% of length at {} mm, narrowest {:.3} mm",
-            w.net, w.track_squares[0], w.track_squares[1], w.at_target_percent, w.target_mm, w.narrowest_mm
+            w.net,
+            w.track_squares[0],
+            w.track_squares[1],
+            w.at_target_percent,
+            w.target_mm,
+            w.narrowest_mm
         );
     }
 }
@@ -400,16 +439,29 @@ fn staged_file(path: &std::path::Path) -> std::io::Result<tempfile::NamedTempFil
 #[derive(serde::Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
-    Apply { plan: serde_json::Value },
+    Apply {
+        plan: serde_json::Value,
+    },
     Repair(pcbmaxxin_pnr::ocean::negotiated::plan::Repair),
     Explore(pcbmaxxin_pnr::ocean::negotiated::plan::Explore),
-    RefineZones { revision: u64, budget_ms: u64 },
+    RefineZones {
+        revision: u64,
+        budget_ms: u64,
+    },
     Score,
     Diff,
-    Explain { net: String, #[serde(default)] layers: Vec<String> },
+    Explain {
+        net: String,
+        #[serde(default)]
+        layers: Vec<String>,
+    },
     Rollback,
-    Verify { revision: u64 },
-    Commit { revision: u64 },
+    Verify {
+        revision: u64,
+    },
+    Commit {
+        revision: u64,
+    },
 }
 
 fn request(
@@ -419,14 +471,20 @@ fn request(
     line: &str,
 ) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
     use serde_json::json;
-    if serde_json::from_str::<serde_json::Value>(line)?.get("op").is_none() {
+    if serde_json::from_str::<serde_json::Value>(line)?
+        .get("op")
+        .is_none()
+    {
         return session.preview(line);
     }
     let mut report = match serde_json::from_str(line)? {
         Request::Apply { plan } => session.preview(&plan.to_string())?,
         Request::Repair(request) => session.repair(request)?,
         Request::Explore(request) => session.explore(request)?,
-        Request::RefineZones { revision, budget_ms } => session.refine_zones(revision, budget_ms)?,
+        Request::RefineZones {
+            revision,
+            budget_ms,
+        } => session.refine_zones(revision, budget_ms)?,
         Request::Score => session.score()?,
         Request::Diff => session.diff()?,
         Request::Explain { net, layers } => session.explain(&net, &layers)?,
@@ -500,7 +558,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
 
             let out = InspectOutput {
-                reference: reference_net.as_deref().and_then(|name| pcbmaxxin_core::metrics::reference_coverage(&board, name)),
+                reference: reference_net
+                    .as_deref()
+                    .and_then(|name| pcbmaxxin_core::metrics::reference_coverage(&board, name)),
                 outline_mm: [
                     board.outline.x0,
                     board.outline.y0,
@@ -738,31 +798,58 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
-        Cmd::RepairPlanes { board: path, output, knobs: knobs_path, stitch_nets } => {
+        Cmd::RepairPlanes {
+            board: path,
+            output,
+            knobs: knobs_path,
+            stitch_nets,
+        } => {
             let mut board = Board::load(&path)?;
             let mut knobs = load_knobs(knobs_path.as_ref())?;
             if knobs_path.is_none() {
                 knobs.infer_from_board(&board, &path);
             }
-            let pcbmaxxin_pnr::ocean::RepairAdded { segments: added, vias: added_vias } =
-                pcbmaxxin_pnr::ocean::repair_planes_with_stitches(&mut board, &path, &knobs, &stitch_nets)?;
+            let pcbmaxxin_pnr::ocean::RepairAdded {
+                segments: added,
+                vias: added_vias,
+            } = pcbmaxxin_pnr::ocean::repair_planes_with_stitches(
+                &mut board,
+                &path,
+                &knobs,
+                &stitch_nets,
+            )?;
             stage_rules(&path, &output)?;
             board.save(&output)?;
             let report = run_kicad_drc(&output)?;
             if cli.json {
-                println!("{}", serde_json::json!({"added_segments":added,"added_vias":added_vias,"drc":report}));
+                println!(
+                    "{}",
+                    serde_json::json!({"added_segments":added,"added_vias":added_vias,"drc":report})
+                );
             } else {
-                println!("Added {added} plane bridge segments and {added_vias} vias. KiCad: {} violations, {} unconnected", report.violation_count, report.unconnected_count);
+                println!(
+                    "Added {added} plane bridge segments and {added_vias} vias. KiCad: {} violations, {} unconnected",
+                    report.violation_count, report.unconnected_count
+                );
             }
         }
-        Cmd::Couple { board: path, output, classes, rounds } => {
+        Cmd::Couple {
+            board: path,
+            output,
+            classes,
+            rounds,
+        } => {
             use pcbmaxxin_pnr::ocean::negotiated::plan::couple;
             let (board, report) = couple(&Board::load(&path)?, &path, &classes, rounds)?;
             stage_rules(&path, &output)?;
             board.save(&output)?;
             print_coupled(cli.json, &report);
         }
-        Cmd::Widen { board: path, output, nets } => {
+        Cmd::Widen {
+            board: path,
+            output,
+            nets,
+        } => {
             use pcbmaxxin_pnr::ocean::negotiated::{Targets, widen};
             let count = nets.len();
             let targets: Targets = nets.into_iter().collect();
@@ -810,31 +897,52 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 if output.try_exists()? || output.extension().is_none_or(|s| s != "kicad_pcb") {
                     return Err("--quality needs a new .kicad_pcb output".into());
                 }
-                if let Some(path) = &render && (path.try_exists()? || path.extension().is_none_or(|s| s != "png")) {
+                if let Some(path) = &render
+                    && (path.try_exists()? || path.extension().is_none_or(|s| s != "png"))
+                {
                     return Err("--quality needs a new .png render path".into());
                 }
                 missing_rules(&board_path, &output)?;
             }
             let caching = checkpoint.is_some() || resume.is_some();
             if caching {
-                if place_seeds != 0 || output.extension().is_none_or(|s| s != "kicad_pcb") || output.try_exists()? {
-                    return Err("checkpoint routing needs fixed placement and a new .kicad_pcb output".into());
+                if place_seeds != 0
+                    || output.extension().is_none_or(|s| s != "kicad_pcb")
+                    || output.try_exists()?
+                {
+                    return Err(
+                        "checkpoint routing needs fixed placement and a new .kicad_pcb output"
+                            .into(),
+                    );
                 }
                 missing_rules(&board_path, &output)?;
-                if checkpoint.iter().chain(&resume).any(|p| p.extension().is_none_or(|s| s != "pmx")) {
+                if checkpoint
+                    .iter()
+                    .chain(&resume)
+                    .any(|p| p.extension().is_none_or(|s| s != "pmx"))
+                {
                     return Err("checkpoint paths must end in .pmx".into());
                 }
-                if let Some(path) = &checkpoint && path.try_exists()? {
-                    return Err("--checkpoint needs a new file; the old checkpoint is never overwritten".into());
+                if let Some(path) = &checkpoint
+                    && path.try_exists()?
+                {
+                    return Err(
+                        "--checkpoint needs a new file; the old checkpoint is never overwritten"
+                            .into(),
+                    );
                 }
-                if let Some(path) = &render && (path.try_exists()? || path.extension().is_none_or(|s| s != "png")) {
+                if let Some(path) = &render
+                    && (path.try_exists()? || path.extension().is_none_or(|s| s != "png"))
+                {
                     return Err("checkpoint routing needs a new .png render path".into());
                 }
             }
             let auto_feedback = auto_feedback || caching;
             let mut cached = None;
             if !plane_feedback.is_empty() && (place_seeds > 0 || escape_shift_mm.is_some()) {
-                return Err("--plane-feedback needs the same placement as the reported board".into());
+                return Err(
+                    "--plane-feedback needs the same placement as the reported board".into(),
+                );
             }
             if place_seeds > 0 {
                 let ps = run_placement(&mut board, &knobs, place_seeds, gpu_available())?;
@@ -846,39 +954,57 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     evaluate_board(&board, &knobs).0.hpwl_mm
                 );
             }
-            use pcbmaxxin_pnr::ocean::negotiated::{PlaneFeedback, Rules, Targets, plan::{Resolved, route_pairs}, route_project, widen};
+            use pcbmaxxin_pnr::ocean::negotiated::{
+                PlaneFeedback, Rules, Targets,
+                plan::{Resolved, route_pairs},
+                route_project, widen,
+            };
             let (mut rules, targets) = if taper_class.is_empty() {
-                (Rules::for_project(&board, &knobs, &board_path, pitch, knobs_path.is_some())?, Targets::new())
+                (
+                    Rules::for_project(&board, &knobs, &board_path, pitch, knobs_path.is_some())?,
+                    Targets::new(),
+                )
             } else {
                 Rules::for_tapered(&board, &knobs, &board_path, pitch, &taper_class)?
             };
-            const NO_ROUTE: &str =
-                "no legal route: unsupported layer stack, grid too large, or conflicts left after the final pass";
+            const NO_ROUTE: &str = "no legal route: unsupported layer stack, grid too large, or conflicts left after the final pass";
             let started = std::time::Instant::now();
             let mut coupled = Vec::new();
             let mut feedback = PlaneFeedback::default();
             for report in &plane_feedback {
                 feedback.add_report(&std::fs::read_to_string(report)?)?;
             }
-            if let Some(gap) = pair_gap {rules.refine_pairs(gap)?;}
+            if let Some(gap) = pair_gap {
+                rules.refine_pairs(gap)?;
+            }
             if let Some(snapshot) = plane_snapshot {
                 feedback.locate_islands(&Board::load(&snapshot)?, &rules);
             }
             eprintln!("[ocean] {rules:?}");
             if let Some(distance) = escape_shift_mm {
-                pcbmaxxin_pnr::ocean::negotiated::shift_passives(&mut board, &rules, &knobs, distance)?;
+                pcbmaxxin_pnr::ocean::negotiated::shift_passives(
+                    &mut board, &rules, &knobs, distance,
+                )?;
             }
             let mut summary: OceanSummary = if quality {
-                let (summary, checked, compared) = pcbmaxxin_pnr::ocean::negotiated::quality::route(
-                    &mut board, &rules, &board_path, rounds, &protect_net,
-                )?;
+                let (summary, checked, compared) =
+                    pcbmaxxin_pnr::ocean::negotiated::quality::route(
+                        &mut board,
+                        &rules,
+                        &board_path,
+                        rounds,
+                        &protect_net,
+                    )?;
                 quality_report = Some(checked);
                 comparison = Some(compared);
                 summary
             } else if caching {
                 use pcbmaxxin_pnr::ocean::negotiated::checkpoint::{Options, route};
                 let options = Options {
-                    rounds, pitch, explicit_knobs: knobs_path.is_some(), resume: resume.as_deref(),
+                    rounds,
+                    pitch,
+                    explicit_knobs: knobs_path.is_some(),
+                    resume: resume.as_deref(),
                 };
                 let run = route(&mut board, &rules, &board_path, &knobs, options)?;
                 eprintln!("[checkpoint] {}", serde_json::to_string(&run.mode)?);
@@ -888,21 +1014,39 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             } else if !pair_class.is_empty() {
                 let ordinary = || {
                     let mut board = board.clone();
-                    let summary = route_project(&mut board, &rules, rounds, &feedback, &board_path)?
-                        .ok_or(NO_ROUTE)?;
+                    let summary =
+                        route_project(&mut board, &rules, rounds, &feedback, &board_path)?
+                            .ok_or(NO_ROUTE)?;
                     Ok((board, summary))
                 };
-                let resolved = Resolved { knobs: knobs.clone(), rules: rules.clone(), targets: targets.clone() };
-                let run = route_pairs(&board, &board_path, resolved, &pair_class, rounds, keep_pairs, ordinary)?;
+                let resolved = Resolved {
+                    knobs: knobs.clone(),
+                    rules: rules.clone(),
+                    targets: targets.clone(),
+                };
+                let run = route_pairs(
+                    &board,
+                    &board_path,
+                    resolved,
+                    &pair_class,
+                    rounds,
+                    keep_pairs,
+                    ordinary,
+                )?;
                 board = run.board;
                 coupled = run.pairs;
                 run.summary
             } else if auto_feedback {
                 pcbmaxxin_pnr::ocean::negotiated::route_automatic(
-                    &mut board, &rules, rounds, &board_path, &knobs,
+                    &mut board,
+                    &rules,
+                    rounds,
+                    &board_path,
+                    &knobs,
                 )?
             } else {
-                route_project(&mut board, &rules, rounds, &feedback, &board_path)?.ok_or(NO_ROUTE)?
+                route_project(&mut board, &rules, rounds, &feedback, &board_path)?
+                    .ok_or(NO_ROUTE)?
             };
             let mut widened = Vec::new();
             if !targets.is_empty() {
@@ -947,25 +1091,44 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 stage_rules(&board_path, &output)?;
                 export.persist_noclobber(&output)?;
                 let checked = if let Some(run) = &cached {
-                    Some(if drc { run_kicad_drc(&output)? } else { run.report.clone() })
+                    Some(if drc {
+                        run_kicad_drc(&output)?
+                    } else {
+                        run.report.clone()
+                    })
                 } else {
                     quality_report
                 };
-                if let (Some(file), Some(path)) = (image, render) { file.persist_noclobber(path)?; }
-                if let (Some(run), Some(path)) = (&cached, checkpoint) { run.save(&path)?; }
+                if let (Some(file), Some(path)) = (image, render) {
+                    file.persist_noclobber(path)?;
+                }
+                if let (Some(run), Some(path)) = (&cached, checkpoint) {
+                    run.save(&path)?;
+                }
                 checked
             } else {
                 stage_rules(&board_path, &output)?;
                 board.save(&output)?;
-                if let Some(path) = render { render_board_png(&board, &knobs, None, &path, 1600)?; }
+                if let Some(path) = render {
+                    render_board_png(&board, &knobs, None, &path, 1600)?;
+                }
                 drc.then(|| run_kicad_drc(&output)).transpose()?
             };
             if cli.json {
-                let mut data = serde_json::json!({"summary": summary, "metrics": metrics, "drc": report});
-                if let Some(run) = cached { data["checkpoint"] = serde_json::to_value(run.mode)?; }
-                if !coupled.is_empty() { data["coupled"] = serde_json::to_value(&coupled)?; }
-                if !widened.is_empty() { data["widened"] = serde_json::to_value(&widened)?; }
-                if let Some(q) = comparison { data["quality"] = serde_json::to_value(q)?; }
+                let mut data =
+                    serde_json::json!({"summary": summary, "metrics": metrics, "drc": report});
+                if let Some(run) = cached {
+                    data["checkpoint"] = serde_json::to_value(run.mode)?;
+                }
+                if !coupled.is_empty() {
+                    data["coupled"] = serde_json::to_value(&coupled)?;
+                }
+                if !widened.is_empty() {
+                    data["widened"] = serde_json::to_value(&widened)?;
+                }
+                if let Some(q) = comparison {
+                    data["quality"] = serde_json::to_value(q)?;
+                }
                 println!("{data}");
                 return Ok(());
             }
@@ -981,8 +1144,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 summary.stage2_ms,
                 summary.total_ms,
             );
-            if !coupled.is_empty() { print_coupled(false, &coupled); }
-            if !widened.is_empty() { print_widened(false, &widened); }
+            if !coupled.is_empty() {
+                print_coupled(false, &coupled);
+            }
+            if !widened.is_empty() {
+                print_widened(false, &widened);
+            }
             if let Some(r) = report {
                 println!(
                     "KiCad DRC: {} violations, {} unconnected",
@@ -994,31 +1161,60 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
-        Cmd::CrossSection { board, layer, width_mm, gap_mm } => {
-            let board=Board::load(&board)?;
+        Cmd::CrossSection {
+            board,
+            layer,
+            width_mm,
+            gap_mm,
+        } => {
+            let board = Board::load(&board)?;
             let stack=board.microstrip(&layer).ok_or("need outer copper, one dielectric with thickness and epsilon_r, and adjacent copper")?;
-            let estimate=stack.estimate(width_mm,gap_mm)?;
-            println!("{}",serde_json::to_string_pretty(&serde_json::json!({"stack":stack,"estimate":estimate,"width_mm":width_mm,"gap_mm":gap_mm,"assumption":"uniform bare microstrip over an ideal plane"}))?);
+            let estimate = stack.estimate(width_mm, gap_mm)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(
+                    &serde_json::json!({"stack":stack,"estimate":estimate,"width_mm":width_mm,"gap_mm":gap_mm,"assumption":"uniform bare microstrip over an ideal plane"})
+                )?
+            );
         }
         Cmd::Score { board, drc } => {
             let mut report = pcbmaxxin_pnr::ocean::negotiated::plan::score(&Board::load(&board)?);
             report["drc_checked"] = drc.into();
-            if drc { report["drc"] = pcbmaxxin_pnr::drc::score_report(&board)?; }
+            if drc {
+                report["drc"] = pcbmaxxin_pnr::drc::score_report(&board)?;
+            }
             println!("{report}");
         }
         Cmd::Diff { before, after, drc } => {
-            let mut report = pcbmaxxin_pnr::ocean::negotiated::plan::diff(&Board::load(&before)?, &Board::load(&after)?);
+            let mut report = pcbmaxxin_pnr::ocean::negotiated::plan::diff(
+                &Board::load(&before)?,
+                &Board::load(&after)?,
+            );
             report["drc_checked"] = drc.into();
-            if drc { report["drc"] = pcbmaxxin_pnr::drc::compare(&before,&after)?; }
+            if drc {
+                report["drc"] = pcbmaxxin_pnr::drc::compare(&before, &after)?;
+            }
             println!("{report}");
         }
         Cmd::Explain { board, net, layers } => {
-            println!("{}", pcbmaxxin_pnr::ocean::negotiated::plan::explain(&board, &net, &layers)?);
+            println!(
+                "{}",
+                pcbmaxxin_pnr::ocean::negotiated::plan::explain(&board, &net, &layers)?
+            );
         }
-        Cmd::Preview { board, spec, rounds, commit_output, .. } => {
+        Cmd::Preview {
+            board,
+            spec,
+            rounds,
+            commit_output,
+            ..
+        } => {
             use pcbmaxxin_pnr::ocean::negotiated::plan::{PreviewSession, preview};
             if let Some(spec) = spec {
-                println!("{}", serde_json::to_string_pretty(&preview(&board, &spec, rounds)?)?);
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&preview(&board, &spec, rounds)?)?
+                );
             } else {
                 use std::io::Write;
                 let mut session = PreviewSession::new(&board, rounds)?;
@@ -1043,9 +1239,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
-        Cmd::Plan { board, spec, output, rounds } => {
+        Cmd::Plan {
+            board,
+            spec,
+            output,
+            rounds,
+        } => {
             use std::fs;
-            if output.extension().and_then(|s| s.to_str()) != Some("kicad_pcb") || output.try_exists()? {
+            if output.extension().and_then(|s| s.to_str()) != Some("kicad_pcb")
+                || output.try_exists()?
+            {
                 return Err("plan requires a new .kicad_pcb output".into());
             }
             let tmp = tempfile::Builder::new()
@@ -1054,9 +1257,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let scratch = tmp.path().join("candidate.kicad_pcb");
             let result = (|| -> Result<_, Box<dyn std::error::Error>> {
                 stage_rules(&board, &scratch)?;
-                let (candidate, report) = pcbmaxxin_pnr::ocean::negotiated::plan::run(
-                    &board, &spec, &scratch, rounds,
-                )?;
+                let (candidate, report) =
+                    pcbmaxxin_pnr::ocean::negotiated::plan::run(&board, &spec, &scratch, rounds)?;
                 // Publish the original CST edits, not KiCad's normalized scratch copy.
                 candidate.save(&scratch)?;
                 stage_rules(&board, &output)?;
@@ -1095,7 +1297,14 @@ mod tests {
 
     #[test]
     fn keep_pairs_needs_a_pair_class() {
-        let ocean = ["pcbmaxxin", "ocean", "in.kicad_pcb", "-o", "out.kicad_pcb", "--keep-pairs"];
+        let ocean = [
+            "pcbmaxxin",
+            "ocean",
+            "in.kicad_pcb",
+            "-o",
+            "out.kicad_pcb",
+            "--keep-pairs",
+        ];
         assert!(Cli::try_parse_from(ocean).is_err());
         assert!(Cli::try_parse_from(ocean.into_iter().chain(["--pair-class", "USB"])).is_ok());
     }

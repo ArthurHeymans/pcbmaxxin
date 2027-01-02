@@ -174,7 +174,10 @@ impl Trials<'_> {
             board.vias.len()
         );
         if let Some(count) = checked.report.by_type.get("isolated_copper") {
-            eprintln!("[quality] rejected {attempt:?}: {count} isolated copper findings: {:?}", checked.island_counts());
+            eprintln!(
+                "[quality] rejected {attempt:?}: {count} isolated copper findings: {:?}",
+                checked.island_counts()
+            );
         }
         Ok(clean.then_some(Layout {
             board,
@@ -347,7 +350,8 @@ impl Trials<'_> {
                 return Ok(None);
             }
             if let Some((id, layer)) = super::super::planes::split_or_lost(
-                &old.board.saved_fills(), &new.board.saved_fills(),
+                &old.board.saved_fills(),
+                &new.board.saved_fills(),
             ) {
                 eprintln!("[quality] rejected {attempt:?}: split or lost zone {id} on {layer}");
                 return Ok(None);

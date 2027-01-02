@@ -82,7 +82,10 @@ pub(super) enum Mode<'a> {
     Restricted(&'a ProbeCosts),
     // Same hard constraints as Legal, plus a cost for leaving the
     // same-layer corridor of a previously routed complementary net.
-    Follow { field: &'a [u8], weight: u8 },
+    Follow {
+        field: &'a [u8],
+        weight: u8,
+    },
     // Diagnostic search against a soft copper overlay (cells and steps).
     Probe {
         costs: &'a ProbeCosts,
@@ -502,8 +505,15 @@ impl Search {
         // Each observer sees the net's own width and via with the larger
         // of the two clearances.
         let source = grid.view_of(net);
-        let halos = grid.views().map(|observer| self.stamp(observer, source, &paths)).collect();
-        NetRoute { paths, halos, failures: Vec::new() }
+        let halos = grid
+            .views()
+            .map(|observer| self.stamp(observer, source, &paths))
+            .collect();
+        NetRoute {
+            paths,
+            halos,
+            failures: Vec::new(),
+        }
     }
 
     pub(super) fn stamp(&mut self, grid: &Grid, source: usize, paths: &[Path]) -> Vec<u32> {
@@ -654,7 +664,12 @@ impl Search {
         for &id in connected {
             let xy = id % area;
             if !blocked(id / area) && mode.price(id, self.cell(grid, id), net).is_some() {
-                self.step(u32::MAX as usize, id, 0, estimate(id / area, xy % nx, xy / nx));
+                self.step(
+                    u32::MAX as usize,
+                    id,
+                    0,
+                    estimate(id / area, xy % nx, xy / nx),
+                );
                 seeded = true;
             }
         }
@@ -864,9 +879,7 @@ impl Search {
         while id != u32::MAX as usize {
             path.nodes.push(id);
             let prev = self.parent[id] as usize;
-            if prev != u32::MAX as usize
-                && prev / area != id / area
-                && !self.reuses(net, id % area)
+            if prev != u32::MAX as usize && prev / area != id / area && !self.reuses(net, id % area)
             {
                 let xy = id % area;
                 let p = grid.xy(xy);
@@ -875,7 +888,10 @@ impl Search {
                     // A small annulus can make the drill-spacing rule
                     // stricter than separation of same-net copper lands.
                     (p.0 - q.0).hypot(p.1 - q.1) + 1e-7
-                        < grid.profile.diameter.max(grid.profile.drill + rules.drill_spacing)
+                        < grid
+                            .profile
+                            .diameter
+                            .max(grid.profile.drill + rules.drill_spacing)
                 }) {
                     return Err(RouteFailure::DrillSpacing);
                 }
@@ -1019,7 +1035,11 @@ mod proofs {
         let owner: u32 = kani::any();
         let demand: u16 = kani::any();
         let history: u16 = kani::any();
-        let cell = Cell { owner, demand, history };
+        let cell = Cell {
+            owner,
+            demand,
+            history,
+        };
         let net: u32 = kani::any();
         let price: u32 = kani::any();
         let blocked_cell: bool = kani::any();
@@ -1048,17 +1068,33 @@ mod proofs {
             assert_eq!(Mode::Legal.price(0, cell, net), None);
             assert_eq!(Mode::Negotiate(price).price(0, cell, net), None);
             assert_eq!(Mode::Rescue(price).price(0, cell, net), None);
-            assert_eq!(Mode::Follow { field: &[], weight: 0 }.price(0, cell, net), None);
+            assert_eq!(
+                Mode::Follow {
+                    field: &[],
+                    weight: 0
+                }
+                .price(0, cell, net),
+                None
+            );
             assert_eq!(avoid.price(0, cell, net), None);
             assert_eq!(cross.price(0, cell, net), None);
         }
         if demand > 0 {
             assert_eq!(Mode::Legal.price(0, cell, net), None);
-            assert_eq!(Mode::Follow { field: &[], weight: 0 }.price(0, cell, net), None);
+            assert_eq!(
+                Mode::Follow {
+                    field: &[],
+                    weight: 0
+                }
+                .price(0, cell, net),
+                None
+            );
         }
         for mode in [Mode::Negotiate(price), Mode::Rescue(price)] {
             if !foreign {
-                let total = mode.price(0, cell, net).expect("non-foreign cell must be priced");
+                let total = mode
+                    .price(0, cell, net)
+                    .expect("non-foreign cell must be priced");
                 assert!(total >= u32::from(history));
                 if demand > 0 {
                     assert!(total >= price);
@@ -1078,7 +1114,9 @@ mod proofs {
         if blocked_cell {
             assert_eq!(avoid.price(0, cell, net), None);
             if !foreign {
-                let total = cross.price(0, cell, net).expect("CrossAt must price non-foreign cell");
+                let total = cross
+                    .price(0, cell, net)
+                    .expect("CrossAt must price non-foreign cell");
                 assert!(total >= u32::from(history));
                 assert!(total >= cross_price.get());
             }

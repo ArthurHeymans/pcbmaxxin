@@ -168,9 +168,9 @@ impl Task {
         // Pair dimensions belong to a declared pair, never to an unrelated
         // signal or a group whose names happen to have matching suffixes.
         let width = match (&self.route, self.width_mm) {
-            (Route::Pair { nets: [a, b], .. }, None) => {
-                base.pair_class(resolve(board, a)?, resolve(board, b)?).and_then(|c| c.width)
-            }
+            (Route::Pair { nets: [a, b], .. }, None) => base
+                .pair_class(resolve(board, a)?, resolve(board, b)?)
+                .and_then(|c| c.width),
             _ => self.width_mm,
         };
         let mut rules = base.with_task_overrides(project, width, self.via)?;
@@ -567,8 +567,8 @@ fn group_once(
     }
     .ok_or("unsupported layer stack or grid too large")?;
     let rules = scope.rules();
-    let mut solver = Solver::new_in(board, &scope, None)
-        .ok_or("unsupported layer stack or grid too large")?;
+    let mut solver =
+        Solver::new_in(board, &scope, None).ok_or("unsupported layer stack or grid too large")?;
     let layers = task.map_or(&[][..], |t| &t.layers[..]);
     for layer in layers {
         if !solver.grid.layers.contains(layer) {
@@ -650,7 +650,11 @@ fn group_once(
         }
         // Necks are priced before the search and must survive a retry.
         let prices = (plan.guide != guide::Guide::Direct).then(|| {
-            solver.grid.banks_mut().map(|cells| cells.iter().map(|c| c.history).collect()).collect::<Vec<Vec<_>>>()
+            solver
+                .grid
+                .banks_mut()
+                .map(|cells| cells.iter().map(|c| c.history).collect())
+                .collect::<Vec<Vec<_>>>()
         });
         seeded = guide::seed(&mut solver, &mut nets, plan.guide)?;
         solver.negotiate(&mut nets, rounds, &PlaneFeedback::default(), None);
@@ -684,7 +688,9 @@ fn group_once(
                     && t.microstrip.is_none()
                     && t.corridor_mm.is_none()
             })
-            && nets.iter().all(|n| n.conflicts(&solver.grid).next().is_none());
+            && nets
+                .iter()
+                .all(|n| n.conflicts(&solver.grid).next().is_none());
         if may_polish {
             let (scope, watched) = if task.is_some() {
                 (
@@ -747,11 +753,16 @@ fn group_once(
     let mut vias = Vec::new();
     for n in &nets {
         let missing = n.tasks.len() - n.route.paths.len();
-        if n.conflicts(&solver.grid).next().is_some() || (missing != 0 && pass.mode != Mode::Remainder) {
+        if n.conflicts(&solver.grid).next().is_some()
+            || (missing != 0 && pass.mode != Mode::Remainder)
+        {
             return Err(Blocked::new(n, &nets, solver, task).into());
         }
         if missing != 0 {
-            eprintln!("[plan] {}: {missing} branches left to pours and repair", board.net_name_by_id[&n.id]);
+            eprintln!(
+                "[plan] {}: {missing} branches left to pours and repair",
+                board.net_name_by_id[&n.id]
+            );
         }
         n.extend_used_leads(&mut tracks);
         let mut edges = super::Edges::new(&n.route.paths);
@@ -826,7 +837,12 @@ fn group_once(
         t.geometry(board)?;
     }
     pass.stages.local_check += check.elapsed().as_secs_f64();
-    Ok(Routed { seeded, connected, missing, polished })
+    Ok(Routed {
+        seeded,
+        connected,
+        missing,
+        polished,
+    })
 }
 
 /// Route a named task, looking between the usual grid lines when its nets
@@ -839,13 +855,15 @@ fn named(
     pass: &mut Pass<'_>,
 ) -> Result<Routed> {
     let lanes = |board: &mut Board, pass: &mut Pass<'_>| {
-        super::escape::align_lanes(board, rules, ids, &task.layers).iter().find_map(|rules| {
-            // A constraint can fail after the copper is on the board.
-            let mut trial = board.clone();
-            let routed = group(&mut trial, rules, Some(task), ids, pass).ok()?;
-            *board = trial;
-            Some(routed)
-        })
+        super::escape::align_lanes(board, rules, ids, &task.layers)
+            .iter()
+            .find_map(|rules| {
+                // A constraint can fail after the copper is on the board.
+                let mut trial = board.clone();
+                let routed = group(&mut trial, rules, Some(task), ids, pass).ok()?;
+                *board = trial;
+                Some(routed)
+            })
     };
     let cut = pass.mode != Mode::PreScreen && pass.necks.iter().any(|n| !n.held);
     if cut && let Some(routed) = lanes(board, pass) {
@@ -886,12 +904,7 @@ impl Prepared<'_> {
     }
 }
 
-fn prepare<'a>(
-    input: &Path,
-    board: Board,
-    plan: &'a Plan,
-    rounds: usize,
-) -> Result<Prepared<'a>> {
+fn prepare<'a>(input: &Path, board: Board, plan: &'a Plan, rounds: usize) -> Result<Prepared<'a>> {
     let mut knobs = Knobs::default();
     knobs.infer_from_board(&board, input);
     let base = match plan.remaining {
@@ -1015,7 +1028,9 @@ fn prepare_with<'a>(
             if !board.copper_zone_nets.is_disjoint(&ids)
                 || pads.filter(|p| ids.contains(&p.net_id)).count() != 2
             {
-                return Err(format!("{net}: max_track_squares requires two pads and no pours").into());
+                return Err(
+                    format!("{net}: max_track_squares requires two pads and no pours").into(),
+                );
             }
         }
         groups.push((t, ids, t.rules(&board, &base, input)?));
@@ -1049,8 +1064,12 @@ fn prepare_with<'a>(
             // group() freezes these records before pad access. Retained arcs
             // are represented by chords for search only, not for export.
             board.strip_nets(&strip)?;
-            let copper: HashSet<_> = board.segments.iter().map(|s| s.net_id)
-                .chain(board.vias.iter().map(|v| v.net_id)).collect();
+            let copper: HashSet<_> = board
+                .segments
+                .iter()
+                .map(|s| s.net_id)
+                .chain(board.vias.iter().map(|v| v.net_id))
+                .collect();
             for (id, name) in retained {
                 if !copper.contains(&id) {
                     return Err(format!("{name}: no routed copper to preserve").into());
@@ -1245,9 +1264,8 @@ enum StageResult {
 /// cleaned up on early exit.
 struct RunningBaseline {
     cancel: Arc<AtomicBool>,
-    handle: Option<
-        std::thread::JoinHandle<std::result::Result<crate::drc::Checked, crate::PnrError>>,
-    >,
+    handle:
+        Option<std::thread::JoinHandle<std::result::Result<crate::drc::Checked, crate::PnrError>>>,
 }
 
 impl RunningBaseline {
@@ -1255,9 +1273,8 @@ impl RunningBaseline {
         let cancel = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&cancel);
         let path = input.to_path_buf();
-        let handle = std::thread::spawn(move || {
-            crate::drc::isolated_check(&path, true, Some(&flag))
-        });
+        let handle =
+            std::thread::spawn(move || crate::drc::isolated_check(&path, true, Some(&flag)));
         Self {
             cancel,
             handle: Some(handle),
@@ -1451,7 +1468,9 @@ impl<'a> Runner<'a> {
                 }
                 Err(error) => {
                     current.route_seconds += retry_t0.elapsed().as_secs_f64();
-                    eprintln!("[plan] pre-screen reroute failed ({error}); checking prior candidate");
+                    eprintln!(
+                        "[plan] pre-screen reroute failed ({error}); checking prior candidate"
+                    );
                     break;
                 }
             }
@@ -1612,7 +1631,12 @@ impl<'a> Runner<'a> {
             // Keep the working board: strip_nets has already reserved retained
             // arcs as chords. Reopening the export here loses those obstacles.
             let initial = board.vias.len();
-            state.stitch_selected(&mut board, self.input, &prepared.knobs, &self.plan.stitch_nets)?;
+            state.stitch_selected(
+                &mut board,
+                self.input,
+                &prepared.knobs,
+                &self.plan.stitch_nets,
+            )?;
             stitches = board.vias.len() - initial;
             stitch_vias = board.vias[initial..].to_vec();
             checked = state.checked;
@@ -1635,7 +1659,11 @@ impl<'a> Runner<'a> {
             }
             // Unlisted copper shapes the pours that named tasks refer to.
             let refilled = Board::load(self.scratch)?;
-            self.plan.tasks.iter().map(|t| t.measure(&refilled)).collect()
+            self.plan
+                .tasks
+                .iter()
+                .map(|t| t.measure(&refilled))
+                .collect()
         })();
         match judged {
             Ok(tasks) => Ok(Outcome::Accepted(Box::new(Accepted {
@@ -1691,8 +1719,7 @@ impl<'a> Runner<'a> {
         prepared: &Prepared<'_>,
         taken: &[super::islands::Neck],
     ) -> Vec<super::islands::Neck> {
-        let mut wanted =
-            super::islands::spoke_room(board, checked.newly_starved(reference), taken);
+        let mut wanted = super::islands::spoke_room(board, checked.newly_starved(reference), taken);
         let broken = checked.broken_pours(reference);
         if !broken.is_empty() && !fills.is_empty() {
             wanted.extend(super::islands::necks(
@@ -1735,19 +1762,14 @@ impl<'a> Runner<'a> {
                 neck.held &= !neck.crossed(tracks, vias, &prepared.base);
             }
             necks.append(&mut best.wanted);
-            let trial = match self.route_only(
-                prepared,
-                Attempt::First,
-                Mode::Complete,
-                polish,
-                &necks,
-            ) {
-                Ok(trial) => trial,
-                Err(error) => {
-                    eprintln!("[plan] {error}");
-                    break;
-                }
-            };
+            let trial =
+                match self.route_only(prepared, Attempt::First, Mode::Complete, polish, &necks) {
+                    Ok(trial) => trial,
+                    Err(error) => {
+                        eprintln!("[plan] {error}");
+                        break;
+                    }
+                };
             if trial.fingerprint == best.fingerprint {
                 // Copper did not move (e.g. a neck landed on an unroutable layer
                 // or was not wide enough). Re-query `wanted_necks` with the new
@@ -1876,26 +1898,21 @@ impl<'a> Runner<'a> {
             // Try strict inner-plane costs first so selective edits stay off
             // poured inner planes whenever outer/signal layers suffice.
             let strict_t0 = Instant::now();
-            let strict_seconds = match self.route_only(
-                prepared,
-                Attempt::First,
-                Mode::Complete,
-                true,
-                &[],
-            ) {
-                Ok(initial) => {
-                    let (proposal, _) = self.prescreen(prepared, initial);
-                    match self.verify_and_retry(prepared, &mut state, proposal, 1, true)? {
-                        StageResult::Accepted(acc) => return Ok(*acc),
-                        StageResult::Rejected(rej) => rej.route_seconds,
-                        StageResult::Failed(secs) => secs,
+            let strict_seconds =
+                match self.route_only(prepared, Attempt::First, Mode::Complete, true, &[]) {
+                    Ok(initial) => {
+                        let (proposal, _) = self.prescreen(prepared, initial);
+                        match self.verify_and_retry(prepared, &mut state, proposal, 1, true)? {
+                            StageResult::Accepted(acc) => return Ok(*acc),
+                            StageResult::Rejected(rej) => rej.route_seconds,
+                            StageResult::Failed(secs) => secs,
+                        }
                     }
-                }
-                Err(error) => {
-                    eprintln!("[plan] {error}");
-                    strict_t0.elapsed().as_secs_f64()
-                }
-            };
+                    Err(error) => {
+                        eprintln!("[plan] {error}");
+                        strict_t0.elapsed().as_secs_f64()
+                    }
+                };
             eprintln!("[plan] relaxing inner-plane cost after strict rejection");
             prepared.set_plane_policy(super::PlanePolicy::Relaxed);
             let result = self.attempt_body(prepared, &mut state).map(|mut acc| {

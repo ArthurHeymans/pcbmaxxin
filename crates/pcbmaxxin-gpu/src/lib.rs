@@ -61,8 +61,7 @@ impl GpuPlaceProblem {
         }
         let num_fp_u32 = u32::try_from(self.num_fp)
             .map_err(|_| GpuError::Invalid("num_fp exceeds u32".into()))?;
-        u32::try_from(num_seeds)
-            .map_err(|_| GpuError::Invalid("num_seeds exceeds u32".into()))?;
+        u32::try_from(num_seeds).map_err(|_| GpuError::Invalid("num_seeds exceeds u32".into()))?;
         num_seeds
             .checked_mul(self.num_fp)
             .and_then(|slots| slots.checked_mul(std::mem::size_of::<f32>()))
@@ -188,8 +187,7 @@ impl GpuWaveProblem {
             )));
         }
         let num_nets = self.src_cells.len();
-        u32::try_from(num_nets)
-            .map_err(|_| GpuError::Invalid("net count exceeds u32".into()))?;
+        u32::try_from(num_nets).map_err(|_| GpuError::Invalid("net count exceeds u32".into()))?;
         num_nets
             .checked_mul(ncells)
             .and_then(|v| v.checked_mul(std::mem::size_of::<u64>()))
@@ -247,10 +245,7 @@ mod cuda_impl {
     };
     use cudarc::nvrtc::{CompileOptions, compile_ptx_with_opts};
 
-    use super::{
-        GpuError, GpuPlaceProblem, GpuPlaceResult, GpuWaveProblem,
-        GpuWaveResult,
-    };
+    use super::{GpuError, GpuPlaceProblem, GpuPlaceResult, GpuWaveProblem, GpuWaveResult};
 
     const PLACE_KERNEL_SRC: &str = r#"
 extern "C" __global__ void batch_place_seeds(
@@ -899,7 +894,6 @@ extern "C" __global__ void grid_wavefront_route(
 
         Ok(GpuWaveResult { paths, kernel_ms })
     }
-
 }
 
 #[cfg(feature = "gpu")]

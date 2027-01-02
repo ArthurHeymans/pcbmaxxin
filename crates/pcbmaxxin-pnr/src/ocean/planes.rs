@@ -1,14 +1,14 @@
 //! Connect split pours using planar tracks and through vias. Only KiCad
 //! may certify a proposed bridge after the next refill.
+use super::bridge::{self, Obstacles, PadShape};
 use super::negotiated::{
     Rules,
     islands::{Bridge, stitch},
 };
-use super::bridge::{self, Obstacles, PadShape};
 use super::{Board, Circuit, Knobs, TrackSegment};
-use crate::octilinear::OctiChain;
 use crate::drc::Checked;
-use pcbmaxxin_core::Side;
+use crate::octilinear::OctiChain;
+use pcbmaxxin_core::{PadCopper, Side};
 use std::path::{Path, PathBuf};
 
 // DRC descriptions can use KiCad's display name, but saved polygons and
@@ -134,7 +134,11 @@ impl Refills<'_> {
         self.remaining -= 1;
         let after = verify_local(candidate, self.rules_path)?;
         let clean = after.checked.validate_against(&current.checked).is_ok()
-            && after.checked.new_findings(&current.checked).next().is_none()
+            && after
+                .checked
+                .new_findings(&current.checked)
+                .next()
+                .is_none()
             && split_or_lost(&current.fills, &after.fills).is_none();
         Ok(clean.then_some(after))
     }
@@ -181,8 +185,11 @@ impl CheckedPlanes {
         }
         let input = board.doc.ast();
         let zones = input.zones.iter().filter(|z| !z.has_keepout).count();
-        let filled: std::collections::BTreeSet<_> = self.fills.iter()
-            .filter_map(|(_, p)| p.zone_id.as_deref()).collect();
+        let filled: std::collections::BTreeSet<_> = self
+            .fills
+            .iter()
+            .filter_map(|(_, p)| p.zone_id.as_deref())
+            .collect();
         if filled.len() != zones || self.fills.iter().any(|(_, p)| p.zone_id.is_none()) {
             eprintln!("[repair] skipped floating fill: need distinct filled zone identities");
             return Ok(());
@@ -443,12 +450,8 @@ impl CheckedPlanes {
             && through_vias(board)
             && board.doc.ast().arcs.is_empty()
         {
-            let bridges = super::negotiated::islands::bridge_floating_fills(
-                board,
-                rules,
-                &self.fills,
-                &nets,
-            );
+            let bridges =
+                super::negotiated::islands::bridge_floating_fills(board, rules, &self.fills, &nets);
             self.apply_bridges(
                 board,
                 &mut refills,
@@ -527,7 +530,9 @@ pub(super) fn split_or_lost(
     before: &[(String, pcbmaxxin_core::board::Pour)],
     after: &[(String, pcbmaxxin_core::board::Pour)],
 ) -> Option<(String, String)> {
-    fn counts(fills: &[(String, pcbmaxxin_core::board::Pour)]) -> std::collections::BTreeMap<(&str, &str), usize> {
+    fn counts(
+        fills: &[(String, pcbmaxxin_core::board::Pour)],
+    ) -> std::collections::BTreeMap<(&str, &str), usize> {
         let mut counts = std::collections::BTreeMap::new();
         for (_, fill) in fills {
             if let Some(id) = fill.zone_id.as_deref() {
@@ -538,7 +543,9 @@ pub(super) fn split_or_lost(
     }
     let new = counts(after);
     counts(before).into_iter().find_map(|(key, count)| {
-        new.get(&key).is_none_or(|&n| n > count).then(|| (key.0.to_owned(), key.1.to_owned()))
+        new.get(&key)
+            .is_none_or(|&n| n > count)
+            .then(|| (key.0.to_owned(), key.1.to_owned()))
     })
 }
 
@@ -556,7 +563,10 @@ fn staged(rules_path: &Path) -> Result<(tempfile::TempDir, PathBuf), Box<dyn std
 
 /// Reopen an export, so that every track has an original record to remove.
 /// Net IDs must survive, because routing rules refer to them.
-pub(super) fn reload(board: &Board, rules_path: &Path) -> Result<Board, Box<dyn std::error::Error>> {
+pub(super) fn reload(
+    board: &Board,
+    rules_path: &Path,
+) -> Result<Board, Box<dyn std::error::Error>> {
     let (_scratch, copy) = staged(rules_path)?;
     board.save(&copy)?;
     let fresh = Board::load(&copy)?;
@@ -819,7 +829,7 @@ fn stitch_isolated_thermal(
         let Some(pad) = board.footprints.iter().find_map(|fp| {
             fp.pads.iter().find(|p| {
                 let (u, v) = fp.pad_world_pos(p);
-                p.thru_hole
+                p.is_thru_hole()
                     && (u - x).hypot(v - y) < 1e-5
                     && board
                         .net_name_by_id
@@ -929,12 +939,10 @@ fn planar_bridges(
                 hh: (h / 2.) as f32,
                 radius: pad.corner_radius as f32,
                 net_id: pad.net_id,
-                layer_mask: if pad.thru_hole {
-                    all
-                } else if pad.copper_side.unwrap_or(fp.side) == Side::Front {
-                    1
-                } else {
-                    1 << (layers.len() - 1)
+                layer_mask: match pad.copper {
+                    PadCopper::Through => all,
+                    PadCopper::Smd(Side::Front) => 1,
+                    PadCopper::Smd(Side::Back) => 1 << (layers.len() - 1),
                 },
             });
         }
@@ -974,7 +982,11 @@ fn planar_bridges(
                 .filter(|o| o.layer_mask & task.src_layers != 0)
                 .copied()
                 .collect();
-            let around = Obstacles { pads: &local, tracks: &tracks, vias: &board.vias };
+            let around = Obstacles {
+                pads: &local,
+                tracks: &tracks,
+                vias: &board.vias,
+            };
             let ends = [task.src_xy, task.dst_xy];
             let Some(path) = bridge::route(board, &knobs.route, task.net_id, layer, ends, &around)
             else {

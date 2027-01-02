@@ -58,7 +58,12 @@ impl Window {
         if nx < 4 || ny < 4 || nx.saturating_mul(ny) > 2_000_000 {
             return None;
         }
-        Some(Self { origin: (x0, y0), nx, ny, blocked: vec![false; nx * ny] })
+        Some(Self {
+            origin: (x0, y0),
+            nx,
+            ny,
+            blocked: vec![false; nx * ny],
+        })
     }
 
     fn cell(&self, p: (f64, f64)) -> usize {
@@ -118,8 +123,7 @@ impl Window {
                 continue;
             }
             if cell == goal {
-                let mut path: Vec<_> =
-                    std::iter::successors(Some(cell), |&c| parent[c]).collect();
+                let mut path: Vec<_> = std::iter::successors(Some(cell), |&c| parent[c]).collect();
                 path.reverse();
                 return Some(path);
             }
@@ -129,7 +133,8 @@ impl Window {
             }
             let (x, y) = (cell % self.nx, cell / self.nx);
             for (dx, dy, step) in STEPS {
-                let (Some(x), Some(y)) = (x.checked_add_signed(dx), y.checked_add_signed(dy)) else {
+                let (Some(x), Some(y)) = (x.checked_add_signed(dx), y.checked_add_signed(dy))
+                else {
                     continue;
                 };
                 if x >= self.nx || y >= self.ny {
@@ -164,10 +169,21 @@ pub(super) fn route(
     let half = knobs.trace_width_mm / 2.;
     let gap = knobs.clearance_mm + 0.002;
     for p in obstacles.pads.iter().filter(|p| p.net_id != net) {
-        let (x, y, hw, hh) = (f64::from(p.x), f64::from(p.y), f64::from(p.hw), f64::from(p.hh));
-        window.block([x - hw, y - hh, x + hw, y + hh], half + gap, |x, y| p.distance(x, y));
+        let (x, y, hw, hh) = (
+            f64::from(p.x),
+            f64::from(p.y),
+            f64::from(p.hw),
+            f64::from(p.hh),
+        );
+        window.block([x - hw, y - hh, x + hw, y + hh], half + gap, |x, y| {
+            p.distance(x, y)
+        });
     }
-    for t in obstacles.tracks.iter().filter(|t| t.net_id != net && t.layer == layer) {
+    for t in obstacles
+        .tracks
+        .iter()
+        .filter(|t| t.net_id != net && t.layer == layer)
+    {
         for ab in t.vertices().windows(2) {
             let (a, b) = (ab[0], ab[1]);
             let bounds = [a.0.min(b.0), a.1.min(b.1), a.0.max(b.0), a.1.max(b.1)];

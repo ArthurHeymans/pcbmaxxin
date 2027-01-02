@@ -175,13 +175,10 @@ impl Knobs {
 
         // Infer decoupling cap -> nearest IC power-pin bindings.
         let is_gnd = |net_id: u32| -> bool {
-            board
-                .net_name_by_id
-                .get(&net_id)
-                .is_some_and(|n| {
-                    let u = n.to_uppercase();
-                    u == "GND" || u == "GNDD" || u == "GNDA" || u.ends_with("/GND")
-                })
+            board.net_name_by_id.get(&net_id).is_some_and(|n| {
+                let u = n.to_uppercase();
+                u == "GND" || u == "GNDD" || u == "GNDA" || u.ends_with("/GND")
+            })
         };
         let ics: Vec<&crate::Footprint> = board
             .footprints
@@ -249,11 +246,7 @@ impl Knobs {
                 if other.index == fp.index {
                     continue;
                 }
-                if other
-                    .pads
-                    .iter()
-                    .any(|p| xtal_nets.contains(&p.net_id))
-                {
+                if other.pads.iter().any(|p| xtal_nets.contains(&p.net_id)) {
                     members.push(other.refdes.clone());
                 }
             }
@@ -290,7 +283,13 @@ impl Knobs {
             .collect();
         let mut visited: HashSet<PathBuf> = HashSet::new();
         let mut sheet_clusters: Vec<(String, Vec<String>)> = Vec::new();
-        collect_schematic_sheets(root_sch, None, &board_refs, &mut visited, &mut sheet_clusters)?;
+        collect_schematic_sheets(
+            root_sch,
+            None,
+            &board_refs,
+            &mut visited,
+            &mut sheet_clusters,
+        )?;
 
         let existing_names: HashSet<String> =
             self.clusters.iter().map(|c| c.name.clone()).collect();

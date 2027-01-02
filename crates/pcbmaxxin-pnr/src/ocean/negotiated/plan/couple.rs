@@ -2,11 +2,16 @@
 //! `route_pairs` lays them on an empty board and routes the rest around them.
 //! `couple` works on complete copper: it takes one pair at a time and may move
 //! neighbours, but an edit survives only if KiCad reports no new finding.
-use super::{Attempt, Mode, Pass, Plan, Prepared, Remaining, Route, Rules, Stages, Task, group, prepare_with, ribbon::Ribbon};
+use super::{
+    Attempt, Mode, Pass, Plan, Prepared, Remaining, Route, Rules, Stages, Task, group,
+    prepare_with, ribbon::Ribbon,
+};
 use crate::ocean::OceanSummary;
 use crate::ocean::negotiated::Targets;
 use crate::ocean::planes::{CheckedPlanes, reload, repair_checked, verify_local};
-use pcbmaxxin_core::{Board, Knobs, TrackSegment, Via, metrics::PairMetrics, metrics::differential_pairs};
+use pcbmaxxin_core::{
+    Board, Knobs, TrackSegment, Via, metrics::PairMetrics, metrics::differential_pairs,
+};
 use std::collections::HashSet;
 use std::path::Path;
 use std::time::Instant;
@@ -85,7 +90,12 @@ impl Fit {
 
 impl Pair {
     fn fit(&self, board: &Board) -> Fit {
-        let band = Ribbon { tolerance_mm: TOLERANCE_MM, min_percent: 0., max_uncoupled_mm: None }.band(self.gap);
+        let band = Ribbon {
+            tolerance_mm: TOLERANCE_MM,
+            min_percent: 0.,
+            max_uncoupled_mm: None,
+        }
+        .band(self.gap);
         let m = PairMetrics::in_band(board, self.ids, &board.segments, &board.vias, band);
         let [a, b] = m.trace_mm;
         let total = (a + b).max(1e-9);
@@ -114,27 +124,58 @@ struct Input {
 }
 
 impl Input {
-    fn new(board: &Board, project: &Path, resolved: Resolved, classes: &[String], rounds: usize) -> Result<Self> {
+    fn new(
+        board: &Board,
+        project: &Path,
+        resolved: Resolved,
+        classes: &[String],
+        rounds: usize,
+    ) -> Result<Self> {
         if !(1..=1000).contains(&rounds) {
             return Err("need 1..1000 rounds".into());
         }
-        let Resolved { knobs, rules, targets } = resolved;
+        let Resolved {
+            knobs,
+            rules,
+            targets,
+        } = resolved;
         // Net selection needs original records, not a routed board in memory.
         let board = reload(board, project)?;
         let pairs = declared(&board, &rules, classes)?;
-        if let Some(net) = pairs.iter().flat_map(|p| &p.names).find(|n| targets.contains_key(*n)) {
-            return Err(format!("{net}: widening a pair would undo its gap; taper another class").into());
+        if let Some(net) = pairs
+            .iter()
+            .flat_map(|p| &p.names)
+            .find(|n| targets.contains_key(*n))
+        {
+            return Err(
+                format!("{net}: widening a pair would undo its gap; taper another class").into(),
+            );
         }
-        Ok(Self { board, knobs, rules, pairs })
+        Ok(Self {
+            board,
+            knobs,
+            rules,
+            pairs,
+        })
     }
 }
 
 /// Every differential pair with both nets in one of the named classes.
 fn declared(board: &Board, rules: &Rules, classes: &[String]) -> Result<Vec<Pair>> {
     let mut pairs = Vec::new();
-    let pads = |net| board.footprints.iter().flat_map(|fp| &fp.pads).filter(|p| p.net_id == net).count();
+    let pads = |net| {
+        board
+            .footprints
+            .iter()
+            .flat_map(|fp| &fp.pads)
+            .filter(|p| p.net_id == net)
+            .count()
+    };
     // A class pattern can also match the unused pins of a connector.
-    for (a, b) in differential_pairs(board).into_iter().filter(|&(a, b)| pads(a) > 1 && pads(b) > 1) {
+    for (a, b) in differential_pairs(board)
+        .into_iter()
+        .filter(|&(a, b)| pads(a) > 1 && pads(b) > 1)
+    {
         let Some(class) = rules.pair_class(a, b).filter(|c| classes.contains(&c.name)) else {
             continue;
         };
@@ -149,7 +190,10 @@ fn declared(board: &Board, rules: &Rules, classes: &[String]) -> Result<Vec<Pair
             width,
         });
     }
-    match classes.iter().find(|name| !pairs.iter().any(|p| p.class == **name)) {
+    match classes
+        .iter()
+        .find(|name| !pairs.iter().any(|p| p.class == **name))
+    {
         Some(name) => Err(format!("no differential pair has both nets in class {name:?}").into()),
         None => Ok(pairs),
     }
@@ -159,7 +203,11 @@ fn declared(board: &Board, rules: &Rules, classes: &[String]) -> Result<Vec<Pair
 /// Nets with pours, locked or unassigned copper stay put, and so does every
 /// other differential pair: a signal group would undo its geometry.
 fn neighbours(board: &Board, pair: &Pair, fixed: &HashSet<u32>, reach: f64) -> Vec<String> {
-    let own: Vec<_> = board.segments.iter().filter(|s| pair.ids.contains(&s.net_id)).collect();
+    let own: Vec<_> = board
+        .segments
+        .iter()
+        .filter(|s| pair.ids.contains(&s.net_id))
+        .collect();
     let near: HashSet<u32> = board
         .segments
         .iter()
@@ -172,8 +220,10 @@ fn neighbours(board: &Board, pair: &Pair, fixed: &HashSet<u32>, reach: f64) -> V
         })
         .map(|s| s.net_id)
         .collect();
-    let mut names: Vec<_> =
-        near.iter().filter_map(|id| board.net_name_by_id.get(id).cloned()).collect();
+    let mut names: Vec<_> = near
+        .iter()
+        .filter_map(|id| board.net_name_by_id.get(id).cloned())
+        .collect();
     names.sort();
     names
 }
@@ -201,13 +251,23 @@ fn joint(pair: &Pair, max_skew_mm: f64, min_percent: f64) -> Task {
         gap_mm: pair.gap,
         max_skew_mm,
         min_parallel_percent: 0.,
-        ribbon: Some(Ribbon { tolerance_mm: TOLERANCE_MM, min_percent, max_uncoupled_mm: None }),
+        ribbon: Some(Ribbon {
+            tolerance_mm: TOLERANCE_MM,
+            min_percent,
+            max_uncoupled_mm: None,
+        }),
         equal_vias: false,
     })
 }
 
 fn plan(remaining: Remaining, tasks: Vec<Task>) -> Plan {
-    Plan { remaining, tasks, stitch_nets: vec![], shift_mm: None, guide: Default::default() }
+    Plan {
+        remaining,
+        tasks,
+        stitch_nets: vec![],
+        shift_mm: None,
+        guide: Default::default(),
+    }
 }
 
 /// Route one pair and its released neighbours without consulting KiCad.
@@ -219,16 +279,32 @@ fn propose(
     released: &[String],
     rounds: usize,
 ) -> Result<Board> {
-    let gain = if now.at_width_percent > 99.9 { GAIN_PERCENT } else { 0. };
-    let mut tasks = vec![joint(pair, now.skew_mm.max(SKEW_MM), (now.coupled_percent + gain).min(100.))];
+    let gain = if now.at_width_percent > 99.9 {
+        GAIN_PERCENT
+    } else {
+        0.
+    };
+    let mut tasks = vec![joint(
+        pair,
+        now.skew_mm.max(SKEW_MM),
+        (now.coupled_percent + gain).min(100.),
+    )];
     match released {
         [] => {}
         [net] => tasks.push(task(Route::Signal { net: net.clone() })),
-        nets => tasks.push(task(Route::Group { nets: nets.to_vec() })),
+        nets => tasks.push(task(Route::Group {
+            nets: nets.to_vec(),
+        })),
     }
     let plan = plan(Remaining::Keep, tasks);
-    let mut prepared =
-        prepare_with(project, board.clone(), &plan, rounds, input.knobs.clone(), input.rules.clone())?;
+    let mut prepared = prepare_with(
+        project,
+        board.clone(),
+        &plan,
+        rounds,
+        input.knobs.clone(),
+        input.rules.clone(),
+    )?;
     prepared.route(
         &mut Pass {
             rounds,
@@ -255,7 +331,11 @@ fn verify(
     before: &CheckedPlanes,
 ) -> Result<std::result::Result<CheckedPlanes, String>> {
     let mut state = verify_local(board, project)?;
-    let nets: HashSet<_> = state.checked.islands_above(Some(&before.checked)).map(|i| i.net.clone()).collect();
+    let nets: HashSet<_> = state
+        .checked
+        .islands_above(Some(&before.checked))
+        .map(|i| i.net.clone())
+        .collect();
     if !nets.is_empty() && board.doc.ast().arcs.is_empty() {
         state.stitch_selected(board, project, knobs, &Vec::from_iter(nets))?;
     }
@@ -281,7 +361,10 @@ fn improve(
     // Find locked legs and teardrops now, not as a failure of every attempt.
     let legs = input.pairs.iter().flat_map(|p| p.ids).collect();
     board.clone().strip_nets(&legs)?;
-    let paired: Vec<u32> = differential_pairs(&board).into_iter().flat_map(|(a, b)| [a, b]).collect();
+    let paired: Vec<u32> = differential_pairs(&board)
+        .into_iter()
+        .flat_map(|(a, b)| [a, b])
+        .collect();
     for &reach in reaches {
         for pair in &input.pairs {
             let now = pair.fit(&board);
@@ -313,14 +396,20 @@ fn improve(
             let next = pair.fit(&trial);
             // One joint layer change is a fair price for coupling.
             if next.vias() > now.vias() + 2 {
-                eprintln!("[couple] {name}: kept, {:?} vias instead of {:?}", next.vias, now.vias);
+                eprintln!(
+                    "[couple] {name}: kept, {:?} vias instead of {:?}",
+                    next.vias, now.vias
+                );
                 continue;
             }
             match verify(&mut trial, project, &input.knobs, &state)? {
                 Ok(checked) => {
                     eprintln!(
                         "[couple] {name}: {:.0}% -> {:.0}% at {} mm, moved {} other nets",
-                        now.coupled_percent, next.coupled_percent, pair.gap, released.len()
+                        now.coupled_percent,
+                        next.coupled_percent,
+                        pair.gap,
+                        released.len()
                     );
                     (board, state) = (reload(&trial, project)?, checked);
                 }
@@ -333,13 +422,35 @@ fn improve(
 
 /// Improve the pairs of the named net classes on an already routed board. A
 /// pair that cannot improve keeps its routed copper.
-pub fn couple(input: &Board, project: &Path, classes: &[String], rounds: usize) -> Result<(Board, Vec<Coupled>)> {
+pub fn couple(
+    input: &Board,
+    project: &Path,
+    classes: &[String],
+    rounds: usize,
+) -> Result<(Board, Vec<Coupled>)> {
     let mut knobs = Knobs::default();
     knobs.infer_from_board(input, project);
     let rules = Rules::for_routed(input, &knobs, project)?;
-    let input = Input::new(input, project, Resolved { knobs, rules, targets: Targets::new() }, classes, rounds)?;
+    let input = Input::new(
+        input,
+        project,
+        Resolved {
+            knobs,
+            rules,
+            targets: Targets::new(),
+        },
+        classes,
+        rounds,
+    )?;
     let state = verify_local(&input.board, project)?;
-    let board = improve(&input, project, input.board.clone(), state, &REACH_MM, rounds)?;
+    let board = improve(
+        &input,
+        project,
+        input.board.clone(),
+        state,
+        &REACH_MM,
+        rounds,
+    )?;
     let report = report(&input.pairs, Some(&input.board), &board);
     Ok((board, report))
 }
@@ -417,14 +528,24 @@ fn lay(prepared: &Prepared<'_>, pairs: &[&Pair], pass: &mut Pass<'_>) -> Vec<Lai
 /// unless `keep` holds on to every pair and accepts the first result. Then a
 /// rest that cannot be routed is an error, not a reason to drop the pairs.
 /// Returns the board with the fewest opens, or `None` if no pair stayed.
-fn pairs_first(input: &Input, project: &Path, rounds: usize, keep: bool) -> Result<Option<Candidate>> {
+fn pairs_first(
+    input: &Input,
+    project: &Path,
+    rounds: usize,
+    keep: bool,
+) -> Result<Option<Candidate>> {
     // Short pairs have the fewest ways around an obstacle.
     let span = |pair: &Pair| {
         let pads: Vec<_> = input
             .board
             .footprints
             .iter()
-            .flat_map(|fp| fp.pads.iter().filter(|p| p.net_id == pair.ids[0]).map(|p| fp.pad_world_pos(p)))
+            .flat_map(|fp| {
+                fp.pads
+                    .iter()
+                    .filter(|p| p.net_id == pair.ids[0])
+                    .map(|p| fp.pad_world_pos(p))
+            })
             .collect();
         pads.iter()
             .flat_map(|p| pads.iter().map(move |q| (p.0 - q.0).hypot(p.1 - q.1)))
@@ -432,9 +553,19 @@ fn pairs_first(input: &Input, project: &Path, rounds: usize, keep: bool) -> Resu
     };
     let mut pairs: Vec<_> = input.pairs.iter().collect();
     pairs.sort_by(|a, b| span(a).total_cmp(&span(b)));
-    let plan = plan(Remaining::Route, pairs.iter().map(|p| joint(p, FIRST_SKEW_MM, 0.)).collect());
+    let plan = plan(
+        Remaining::Route,
+        pairs.iter().map(|p| joint(p, FIRST_SKEW_MM, 0.)).collect(),
+    );
     let board = input.board.clone();
-    let prepared = prepare_with(project, board, &plan, rounds, input.knobs.clone(), input.rules.clone())?;
+    let prepared = prepare_with(
+        project,
+        board,
+        &plan,
+        rounds,
+        input.knobs.clone(),
+        input.rules.clone(),
+    )?;
     let mut stages = Stages::default();
     let mut pass = Pass {
         rounds,
@@ -460,7 +591,11 @@ fn pairs_first(input: &Input, project: &Path, rounds: usize, keep: bool) -> Resu
         let rest = match group(&mut board, &prepared.base, None, &fixed, &mut pass) {
             Ok(rest) => rest,
             Err(e) if keep => {
-                return Err(format!("cannot route around the {} pairs laid first: {e}", laid.len()).into());
+                return Err(format!(
+                    "cannot route around the {} pairs laid first: {e}",
+                    laid.len()
+                )
+                .into());
             }
             Err(e) => {
                 eprintln!("[couple] {} pairs first: {e}", laid.len());
@@ -482,8 +617,16 @@ fn pairs_first(input: &Input, project: &Path, rounds: usize, keep: bool) -> Resu
                     .map(|p| p.ids[0])
             })
             .collect();
-        if best.as_ref().is_none_or(|b| opens < b.state.checked.report.unconnected_count) {
-            best = Some(Candidate { board, state, connected, missing: rest.missing });
+        if best
+            .as_ref()
+            .is_none_or(|b| opens < b.state.checked.report.unconnected_count)
+        {
+            best = Some(Candidate {
+                board,
+                state,
+                connected,
+                missing: rest.missing,
+            });
         }
         if keep || blocking.is_empty() {
             break;
@@ -550,10 +693,18 @@ pub fn route_pairs(
         board = improve(&input, project, board, state, reaches, rounds)?;
     }
     let pairs = report(&input.pairs, None, &board);
-    Ok(PairRoute { board, summary, pairs })
+    Ok(PairRoute {
+        board,
+        summary,
+        pairs,
+    })
 }
 
-fn finish(c: Candidate, input: &Input, start: Instant) -> (Board, CheckedPlanes, OceanSummary, &'static [f64]) {
+fn finish(
+    c: Candidate,
+    input: &Input,
+    start: Instant,
+) -> (Board, CheckedPlanes, OceanSummary, &'static [f64]) {
     let total_ms = start.elapsed().as_secs_f64() * 1000.;
     let summary = OceanSummary {
         coarse_pitch_mm: input.rules.pitch,

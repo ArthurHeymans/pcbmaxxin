@@ -179,7 +179,10 @@ impl Snapshot {
     fn validate(&self, board: &Board, key: &str) -> Result<()> {
         if self.key != key
             || self.positions.len() != board.footprints.len()
-            || self.positions.iter().any(|&(x, y)| !x.is_finite() || !y.is_finite())
+            || self
+                .positions
+                .iter()
+                .any(|&(x, y)| !x.is_finite() || !y.is_finite())
         {
             return Err("board, rules, settings or binary changed".into());
         }
@@ -204,8 +207,7 @@ impl Snapshot {
                 || !v.size.is_finite()
                 || v.drill <= 0.
                 || v.size <= v.drill
-        })
-            || self.summary.total_segments != self.tracks.len()
+        }) || self.summary.total_segments != self.tracks.len()
             || self
                 .summary
                 .signal_vias
@@ -285,10 +287,13 @@ impl Snapshot {
         }
         let old = &board.footprints[idx];
         for pad in &old.pads {
-            if pad.net_id == 0 || pad.thru_hole || pad.polygon_half_size != [0.; 2] {
+            let Some(side) = pad.smd_side() else {
+                return Err("unsupported pad".into());
+            };
+            if pad.net_id == 0 || pad.polygon_half_size != [0.; 2] {
                 return Err("unsupported pad".into());
             }
-            let layer = match pad.copper_side.unwrap_or(old.side) {
+            let layer = match side {
                 Side::Front => "F.Cu",
                 Side::Back => "B.Cu",
             };

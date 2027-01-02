@@ -4,7 +4,7 @@ use std::process::Command;
 
 use kiutils_sexpr::{Node, parse_one};
 use pcbmaxxin_core::sexpr::{atom_str, find_child, list_head};
-use pcbmaxxin_core::{Board, Knobs, Side, TrackSegment, Via};
+use pcbmaxxin_core::{Board, Knobs, PadCopper, Side, TrackSegment, Via};
 
 use crate::PnrError;
 
@@ -41,7 +41,11 @@ pub fn export_specctra_dsn(
         signal_layers
     };
     for (idx, lname) in layers.iter().enumerate() {
-        let dir = if idx % 2 == 0 { "horizontal" } else { "vertical" };
+        let dir = if idx % 2 == 0 {
+            "horizontal"
+        } else {
+            "vertical"
+        };
         out.push_str(&format!(
             "    (layer \"{lname}\"\n      (type signal)\n      (property (index {idx}))\n      (direction {dir})\n    )\n"
         ));
@@ -102,33 +106,34 @@ pub fn export_specctra_dsn(
         let img = format!("IMG_{}", fp.index);
         out.push_str(&format!("    (image \"{img}\"\n"));
         for (p_idx, pad) in fp.pads.iter().enumerate() {
-            let fp_layer = match pad.copper_side.unwrap_or(fp.side) {
-                Side::Front => layers[0],
-                Side::Back => layers[layers.len() - 1],
-            };
             let (wx, wy) = fp.pad_world_pos(pad);
             let (w, h) = pad.world_size();
             let hw = to_um(0.5 * w).max(50);
             let hh = to_um(0.5 * h).max(50);
-            let ps_name = if pad.thru_hole {
-                format!("TH_{hw}_{hh}")
-            } else {
-                format!("SMD_{fp_layer}_{hw}_{hh}")
+            let (ps_name, smd_layer) = match pad.copper {
+                PadCopper::Through => (format!("TH_{hw}_{hh}"), None),
+                PadCopper::Smd(side) => {
+                    let lname = match side {
+                        Side::Front => layers[0],
+                        Side::Back => layers[layers.len() - 1],
+                    };
+                    (format!("SMD_{lname}_{hw}_{hh}"), Some(lname))
+                }
             };
             padstacks.entry(ps_name.clone()).or_insert_with(|| {
                 let mut s = format!("    (padstack \"{ps_name}\"\n");
-                if pad.thru_hole {
+                if let Some(fp_layer) = smd_layer {
+                    s.push_str(&format!(
+                        "      (shape (rect \"{fp_layer}\" {} {} {} {}))\n",
+                        -hw, -hh, hw, hh
+                    ));
+                } else {
                     for lname in &layers {
                         s.push_str(&format!(
                             "      (shape (rect \"{lname}\" {} {} {} {}))\n",
                             -hw, -hh, hw, hh
                         ));
                     }
-                } else {
-                    s.push_str(&format!(
-                        "      (shape (rect \"{fp_layer}\" {} {} {} {}))\n",
-                        -hw, -hh, hw, hh
-                    ));
                 }
                 s.push_str("      (attach off)\n    )\n");
                 s
@@ -185,7 +190,10 @@ pub fn export_specctra_dsn(
             .cloned()
             .unwrap_or_else(|| format!("NET_{net_id}"));
         let qn = format!("\"{}\"", escape_dsn(&nname));
-        out.push_str(&format!("    (net {qn}\n      (pins {})\n    )\n", pins.join(" ")));
+        out.push_str(&format!(
+            "    (net {qn}\n      (pins {})\n    )\n",
+            pins.join(" ")
+        ));
         class_nets.push(qn);
     }
     out.push_str(&format!(
@@ -232,7 +240,11 @@ pub fn export_specctra_dsn(
 }
 
 /// Import routed segments & vias from a Specctra `.ses` session file into `board`.
-pub fn import_specctra_ses(board: &mut Board, knobs: &Knobs, ses_path: &Path) -> Result<(usize, usize), PnrError> {
+pub fn import_specctra_ses(
+    board: &mut Board,
+    knobs: &Knobs,
+    ses_path: &Path,
+) -> Result<(usize, usize), PnrError> {
     let text = std::fs::read_to_string(ses_path)
         .map_err(|e| PnrError::Drc(format!("failed reading SES: {e}")))?;
     let cst = parse_one(&text).map_err(|e| PnrError::Drc(format!("SES parse error: {e}")))?;
@@ -240,11 +252,8 @@ pub fn import_specctra_ses(board: &mut Board, knobs: &Knobs, ses_path: &Path) ->
         return Err(PnrError::Drc("empty SES file".into()));
     };
 
-    let net_id_by_name: HashMap<&str, u32> = board
-        .nets
-        .iter()
-        .map(|n| (n.name.as_str(), n.id))
-        .collect();
+    let net_id_by_name: HashMap<&str, u32> =
+        board.nets.iter().map(|n| (n.name.as_str(), n.id)).collect();
     // `escape_dsn` strips quotes on export, so also map unique quote-stripped
     // names back to their KiCad net ID.
     let mut escaped_net_id: HashMap<String, Option<u32>> = HashMap::new();
@@ -276,7 +285,9 @@ pub fn import_specctra_ses(board: &mut Board, knobs: &Knobs, ses_path: &Path) ->
                 .and_then(atom_str)
                 .and_then(|s| s.parse::<f64>().ok())
                 .filter(|&v| v.is_finite() && v > 0.0)
-                .ok_or_else(|| PnrError::Drc("SES resolution missing positive multiplier".into()))?;
+                .ok_or_else(|| {
+                    PnrError::Drc("SES resolution missing positive multiplier".into())
+                })?;
             res_scale = match unit {
                 "um" => 1.0 / (1000.0 * mul),
                 "mm" => 1.0 / mul,
@@ -289,7 +300,9 @@ pub fn import_specctra_ses(board: &mut Board, knobs: &Knobs, ses_path: &Path) ->
             };
         }
         if let Some(net_out) = find_child(routes, "network_out")
-            && let Node::List { items: net_nodes, .. } = net_out
+            && let Node::List {
+                items: net_nodes, ..
+            } = net_out
         {
             for net_node in net_nodes {
                 if list_head(net_node) != Some("net") {
@@ -315,8 +328,10 @@ pub fn import_specctra_ses(board: &mut Board, knobs: &Knobs, ses_path: &Path) ->
                             if let Some(path_node) = find_child(child, "path")
                                 && let Node::List { items: p_items, .. } = path_node
                                 && let Some(layer) = p_items.get(1).and_then(atom_str)
-                                && let Some(w_raw) =
-                                    p_items.get(2).and_then(atom_str).and_then(|s| s.parse::<f64>().ok())
+                                && let Some(w_raw) = p_items
+                                    .get(2)
+                                    .and_then(atom_str)
+                                    .and_then(|s| s.parse::<f64>().ok())
                             {
                                 let width = w_raw * res_scale;
                                 if !width.is_finite() || width <= 0.0 {
@@ -366,8 +381,14 @@ pub fn import_specctra_ses(board: &mut Board, knobs: &Knobs, ses_path: &Path) ->
                         Some("via") => {
                             if let Node::List { items: v_items, .. } = child
                                 && let (Some(x), Some(y)) = (
-                                    v_items.get(2).and_then(atom_str).and_then(|s| s.parse::<f64>().ok()),
-                                    v_items.get(3).and_then(atom_str).and_then(|s| s.parse::<f64>().ok()),
+                                    v_items
+                                        .get(2)
+                                        .and_then(atom_str)
+                                        .and_then(|s| s.parse::<f64>().ok()),
+                                    v_items
+                                        .get(3)
+                                        .and_then(atom_str)
+                                        .and_then(|s| s.parse::<f64>().ok()),
                                 )
                             {
                                 vias.push(Via {
@@ -425,7 +446,11 @@ pub fn run_viahop_inprocess(
 }
 
 /// Run Freerouting headless via `freerouting` (or `nix-shell -p freerouting`) on a DSN file.
-pub fn run_freerouting_cli(dsn_path: &Path, ses_path: &Path, max_passes: usize) -> Result<(), PnrError> {
+pub fn run_freerouting_cli(
+    dsn_path: &Path,
+    ses_path: &Path,
+    max_passes: usize,
+) -> Result<(), PnrError> {
     let mp = max_passes.to_string();
     let direct = Command::new("freerouting")
         .args(["-de"])
@@ -453,7 +478,9 @@ pub fn run_freerouting_cli(dsn_path: &Path, ses_path: &Path, max_passes: usize) 
 
     if !ses_path.exists() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(PnrError::Drc(format!("freerouting produced no SES: {stderr}")));
+        return Err(PnrError::Drc(format!(
+            "freerouting produced no SES: {stderr}"
+        )));
     }
     Ok(())
 }

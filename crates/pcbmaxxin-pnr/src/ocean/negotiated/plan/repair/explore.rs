@@ -259,7 +259,12 @@ impl super::Site<'_> {
 }
 
 impl Window<'_> {
-    fn groups(&self, cap: usize, allowed: Option<&HashSet<u32>>, preserved: &[String]) -> Result<Vec<Vec<u32>>> {
+    fn groups(
+        &self,
+        cap: usize,
+        allowed: Option<&HashSet<u32>>,
+        preserved: &[String],
+    ) -> Result<Vec<Vec<u32>>> {
         let board = self.original;
         let grid = self.base.for_net(self.target);
         let circuit =
@@ -275,8 +280,12 @@ impl Window<'_> {
             return Ok(vec![vec![]]);
         }
         let cut = self.eligible(|id| {
-            id != self.target && allowed.is_none_or(|a| a.contains(&id))
-                && !board.net_name_by_id.get(&id).is_some_and(|n| preserved.contains(n))
+            id != self.target
+                && allowed.is_none_or(|a| a.contains(&id))
+                && !board
+                    .net_name_by_id
+                    .get(&id)
+                    .is_some_and(|n| preserved.contains(n))
         })?;
         let mut eligible: HashSet<_> = cut
             .segments
@@ -300,12 +309,13 @@ impl Window<'_> {
                         .any(|rail| leaf.starts_with(rail))
             });
         }
-        let signals: HashSet<_> =
-            selected_requests(self.base, board, self.scope.rules(), |id| eligible.contains(&id))
-                .into_iter()
-                .filter(|n| n.tasks.iter().all(|t| matches!(t.goal, Goal::Pin(_))))
-                .map(|n| n.id)
-                .collect();
+        let signals: HashSet<_> = selected_requests(self.base, board, self.scope.rules(), |id| {
+            eligible.contains(&id)
+        })
+        .into_iter()
+        .filter(|n| n.tasks.iter().all(|t| matches!(t.goal, Goal::Pin(_))))
+        .map(|n| n.id)
+        .collect();
         let mut direct = self.crossings(&gaps)?;
         direct.retain(|id| signals.contains(id));
         direct.truncate(cap);

@@ -137,7 +137,13 @@ pub(crate) struct Checked {
 impl Checked {
     // Compare fresh refills, not just totals. A translated reference and its
     // library warning move with the part; only translate those two anchors.
-    pub(crate) fn validate_translation(&self, before: &Self, reference: &str, dx: f64, dy: f64) -> Result<(), PnrError> {
+    pub(crate) fn validate_translation(
+        &self,
+        before: &Self,
+        reference: &str,
+        dx: f64,
+        dy: f64,
+    ) -> Result<(), PnrError> {
         self.validate_against(before)?;
         let mut allowed = before.violations.clone();
         for ((kind, objects), n) in &self.violations {
@@ -149,16 +155,19 @@ impl Checked {
             let mut key = objects.clone();
             if let Some(prefix) = prefix {
                 for item in &mut key {
-                    if let Some((x,y)) = item.strip_prefix(&prefix).and_then(|s| s.split_once(','))
-                        && let (Ok(x),Ok(y)) = (x.parse::<f64>(),y.parse::<f64>()) {
+                    if let Some((x, y)) = item.strip_prefix(&prefix).and_then(|s| s.split_once(','))
+                        && let (Ok(x), Ok(y)) = (x.parse::<f64>(), y.parse::<f64>())
+                    {
                         let nm = |v: f64| (v * 1e6).round() / 1e6;
-                        *item = format!("{prefix}{},{}",nm(x-dx),nm(y-dy));
+                        *item = format!("{prefix}{},{}", nm(x - dx), nm(y - dy));
                     }
                 }
                 key.sort();
             }
-            let count = allowed.entry((kind.clone(),key)).or_default();
-            *count = count.checked_sub(*n).ok_or_else(|| PnrError::Drc(format!("new {kind}: {}", objects.join(", "))))?;
+            let count = allowed.entry((kind.clone(), key)).or_default();
+            *count = count
+                .checked_sub(*n)
+                .ok_or_else(|| PnrError::Drc(format!("new {kind}: {}", objects.join(", "))))?;
         }
         Ok(())
     }
@@ -176,14 +185,18 @@ impl Checked {
     }
 
     pub(crate) fn repair_layers(&mut self) -> impl Iterator<Item = &mut String> {
-        self.thermals.iter_mut().map(|t| &mut t.layer)
+        self.thermals
+            .iter_mut()
+            .map(|t| &mut t.layer)
             .chain(self.islands.values_mut().map(|i| &mut i.layer))
     }
 
     pub(crate) fn island_counts(&self) -> BTreeMap<&str, usize> {
         let mut counts = BTreeMap::new();
         for ((kind, objects), n) in &self.violations {
-            if kind == "isolated_copper" && let Some(island) = self.islands.get(objects) {
+            if kind == "isolated_copper"
+                && let Some(island) = self.islands.get(objects)
+            {
                 *counts.entry(island.net.as_str()).or_default() += n;
             }
         }
@@ -207,34 +220,54 @@ impl Checked {
     }
 
     fn more_opens<'a>(&'a self, before: &'a Self) -> impl Iterator<Item = &'a str> {
-        self.open_items.iter().filter(|(net, pairs)| {
-            pairs.len() > before.open_items.get(*net).map_or(0, Vec::len)
-        }).map(|(net, _)| net.as_str())
+        self.open_items
+            .iter()
+            .filter(|(net, pairs)| pairs.len() > before.open_items.get(*net).map_or(0, Vec::len))
+            .map(|(net, _)| net.as_str())
     }
 
     /// Nets whose poured copper this refill left open or in more pieces.
-    pub(crate) fn broken_pours<'a>(&'a self, before: &'a Self) -> std::collections::BTreeSet<&'a str> {
+    pub(crate) fn broken_pours<'a>(
+        &'a self,
+        before: &'a Self,
+    ) -> std::collections::BTreeSet<&'a str> {
         self.more_opens(before)
-            .chain(self.islands_above(Some(before)).map(|island| island.net.as_str()))
+            .chain(
+                self.islands_above(Some(before))
+                    .map(|island| island.net.as_str()),
+            )
             .collect()
     }
 
     /// Pads that only this refill left with too few thermal spokes. Both
     /// reports must use the same layer names.
-    pub(crate) fn newly_starved<'a>(&'a self, before: &'a Self) -> impl Iterator<Item = &'a Thermal> {
+    pub(crate) fn newly_starved<'a>(
+        &'a self,
+        before: &'a Self,
+    ) -> impl Iterator<Item = &'a Thermal> {
         self.thermals.iter().filter(|t| {
-            !before.thermals.iter().any(|b| (&b.layer, b.center, &b.item) == (&t.layer, t.center, &t.item))
+            !before
+                .thermals
+                .iter()
+                .any(|b| (&b.layer, b.center, &b.item) == (&t.layer, t.center, &t.item))
         })
     }
 
     pub(crate) fn validate_against(&self, before: &Self) -> Result<(), PnrError> {
         if self.report.unconnected_count != 0 {
-            return Err(PnrError::Drc(format!("{} open connections after refill: {:?}",
-                self.report.unconnected_count, self.open_items.keys().take(6).collect::<Vec<_>>())));
+            return Err(PnrError::Drc(format!(
+                "{} open connections after refill: {:?}",
+                self.report.unconnected_count,
+                self.open_items.keys().take(6).collect::<Vec<_>>()
+            )));
         }
         for (item, count) in &self.blocking {
             if *count > before.blocking.get(item).copied().unwrap_or(0) {
-                return Err(PnrError::Drc(format!("new {}: {}", item.0, item.1.join(", "))));
+                return Err(PnrError::Drc(format!(
+                    "new {}: {}",
+                    item.0,
+                    item.1.join(", ")
+                )));
             }
         }
         Ok(())
@@ -269,9 +302,18 @@ impl Checked {
     /// opens, no error is new and the pours have no more loose islands.
     /// Reroutes move islands around, so those compare by total only.
     pub(crate) fn replaces(&self, other: &Self) -> bool {
-        let islands = |c: &Self| c.report.by_type.get("isolated_copper").copied().unwrap_or(0);
+        let islands = |c: &Self| {
+            c.report
+                .by_type
+                .get("isolated_copper")
+                .copied()
+                .unwrap_or(0)
+        };
         self.open_items.iter().all(|(net, pairs)| {
-            other.open_items.get(net).is_some_and(|prior| pairs.len() <= prior.len())
+            other
+                .open_items
+                .get(net)
+                .is_some_and(|prior| pairs.len() <= prior.len())
         }) && self.new_errors(other).next().is_none()
             && islands(self) <= islands(other)
     }
@@ -280,8 +322,9 @@ impl Checked {
     /// project only warns about.
     pub(crate) fn new_errors(&self, before: &Self) -> impl Iterator<Item = &(String, Vec<String>)> {
         self.blocking.iter().filter_map(|(item, n)| {
-            ((self.island_errors || item.0 != "isolated_copper") && *n > before.blocking.get(item).copied().unwrap_or(0))
-                .then_some(item)
+            ((self.island_errors || item.0 != "isolated_copper")
+                && *n > before.blocking.get(item).copied().unwrap_or(0))
+            .then_some(item)
         })
     }
 
@@ -295,10 +338,14 @@ impl Checked {
             }
             if matches!(input, PlanInput::Bare)
                 || before.open_items.contains_key("")
-                || self.islands.get(items).is_none_or(|island| before.open_items.contains_key(&island.net))
+                || self
+                    .islands
+                    .get(items)
+                    .is_none_or(|island| before.open_items.contains_key(&island.net))
             {
                 return Err(PnrError::Drc(format!(
-                    "isolated_copper without a connected input net: {}", items.join(", ")
+                    "isolated_copper without a connected input net: {}",
+                    items.join(", ")
                 )));
             }
         }
@@ -311,7 +358,10 @@ impl Checked {
         self.report.unconnected_count == 0
             && !self.report.by_type.contains_key("isolated_copper")
             && !self.report.by_type.contains_key("net_conflict")
-            && self.blocking.iter().all(|(item, n)| *n <= input.blocking.get(item).copied().unwrap_or(0))
+            && self
+                .blocking
+                .iter()
+                .all(|(item, n)| *n <= input.blocking.get(item).copied().unwrap_or(0))
     }
 
     pub fn improves(&self, before: &Self) -> bool {
@@ -328,7 +378,8 @@ impl Checked {
     }
 
     pub(crate) fn reject_new_findings(&self, before: &Self) -> Result<(), PnrError> {
-        let findings: Vec<_> = self.new_findings(before)
+        let findings: Vec<_> = self
+            .new_findings(before)
             .take(8)
             .map(|(kind, items)| format!("{kind}: {}", items.join(", ")))
             .collect();
@@ -336,11 +387,15 @@ impl Checked {
             return Ok(());
         }
         Err(PnrError::Drc(format!(
-            "routing introduced new KiCad findings: {}", findings.join("; ")
+            "routing introduced new KiCad findings: {}",
+            findings.join("; ")
         )))
     }
 
-    pub(crate) fn new_findings(&self, before: &Self) -> impl Iterator<Item = &(String, Vec<String>)> {
+    pub(crate) fn new_findings(
+        &self,
+        before: &Self,
+    ) -> impl Iterator<Item = &(String, Vec<String>)> {
         self.violations.iter().filter_map(|(item, n)| {
             (*n > before.violations.get(item).copied().unwrap_or(0)).then_some(item)
         })
@@ -359,7 +414,10 @@ pub(crate) fn isolated_check(
     }
     let io = |e: std::io::Error| PnrError::Drc(e.to_string());
     let dir = tempfile::tempdir().map_err(io)?;
-    let copy = dir.path().join(path.file_name().ok_or_else(|| PnrError::Drc("missing board name".into()))?);
+    let copy = dir.path().join(
+        path.file_name()
+            .ok_or_else(|| PnrError::Drc("missing board name".into()))?,
+    );
     std::fs::copy(path, &copy).map_err(io)?;
     for ext in ["kicad_pro", "kicad_dru"] {
         let rules = path.with_extension(ext);
@@ -378,9 +436,15 @@ pub(crate) fn isolated_check(
 
 pub fn score_report(board: &Path) -> Result<serde_json::Value, PnrError> {
     let checked = isolated_check(board, false, None)?;
-    let mut report = serde_json::to_value(&checked.report).map_err(|e| PnrError::Drc(e.to_string()))?;
-    report["opens_by_net"] = serde_json::json!(checked.open_items.iter()
-        .map(|(name, pairs)| (name, pairs.len())).collect::<BTreeMap<_,_>>());
+    let mut report =
+        serde_json::to_value(&checked.report).map_err(|e| PnrError::Drc(e.to_string()))?;
+    report["opens_by_net"] = serde_json::json!(
+        checked
+            .open_items
+            .iter()
+            .map(|(name, pairs)| (name, pairs.len()))
+            .collect::<BTreeMap<_, _>>()
+    );
     Ok(report)
 }
 
@@ -388,18 +452,27 @@ pub fn score_report(board: &Path) -> Result<serde_json::Value, PnrError> {
 pub fn compare(before: &Path, after: &Path) -> Result<serde_json::Value, PnrError> {
     use serde_json::json;
     fn extra(a: &Findings, b: &Findings) -> Vec<serde_json::Value> {
-        a.iter().filter_map(|(key, n)| {
-            let count = n.saturating_sub(b.get(key).copied().unwrap_or_default());
-            (count > 0).then(|| json!({"kind":key.0,"items":key.1,"count":count}))
-        }).collect()
+        a.iter()
+            .filter_map(|(key, n)| {
+                let count = n.saturating_sub(b.get(key).copied().unwrap_or_default());
+                (count > 0).then(|| json!({"kind":key.0,"items":key.1,"count":count}))
+            })
+            .collect()
     }
     let a = isolated_check(before, true, None)?;
     let b = isolated_check(after, true, None)?;
-    let opens = |report: &Checked| report.open_items.iter()
-        .map(|(name, pairs)| (name.clone(), pairs.len())).collect::<BTreeMap<_,_>>();
-    Ok(json!({"before":a.report,"after":b.report,"opens_before":opens(&a),"opens_after":opens(&b),
+    let opens = |report: &Checked| {
+        report
+            .open_items
+            .iter()
+            .map(|(name, pairs)| (name.clone(), pairs.len()))
+            .collect::<BTreeMap<_, _>>()
+    };
+    Ok(
+        json!({"before":a.report,"after":b.report,"opens_before":opens(&a),"opens_after":opens(&b),
         "added":extra(&b.violations,&a.violations),"removed":extra(&a.violations,&b.violations),
-        "new_blocking":extra(&b.blocking,&a.blocking)}))
+        "new_blocking":extra(&b.blocking,&a.blocking)}),
+    )
 }
 
 pub(crate) fn default_timeout(board_path: &Path) -> Duration {
@@ -649,7 +722,10 @@ pub(crate) fn parse_report(text: &str) -> Result<Checked, PnrError> {
             })
             && let Some(p) = &pad.pos
         {
-            let zone = item.items.iter().find(|i| i.description.starts_with("Zone "));
+            let zone = item
+                .items
+                .iter()
+                .find(|i| i.description.starts_with("Zone "));
             thermals.push(Thermal {
                 zone_id: zone.and_then(|z| z.uuid.clone()),
                 isolated: item.description.contains("connected to isolated island"),
@@ -669,22 +745,35 @@ pub(crate) fn parse_report(text: &str) -> Result<Checked, PnrError> {
             .collect();
         objects.sort();
         if item.kind == "isolated_copper"
-            && let Some(zone) = item.items.iter().find(|i| i.description.starts_with("Zone "))
+            && let Some(zone) = item
+                .items
+                .iter()
+                .find(|i| i.description.starts_with("Zone "))
             && let Some(pos) = &zone.pos
             && let Some(net) = zone.net().filter(|name| !name.is_empty())
             && let Some((_, tail)) = zone.description.rsplit_once("] on ")
             && let Some(layer) = tail.split(',').next()
         {
-            islands.insert(objects.clone(), Island {
-                net: net.to_owned(), layer: layer.to_owned(), anchor: (pos.x, pos.y),
-            });
+            islands.insert(
+                objects.clone(),
+                Island {
+                    net: net.to_owned(),
+                    layer: layer.to_owned(),
+                    anchor: (pos.x, pos.y),
+                },
+            );
         }
         // KiCad reports isolated fill once per island, often with identical
         // zone anchors. Keep the multiplicity, not just the set of zones.
         if item.severity != "warning"
-            || matches!(item.kind.as_str(), "track_dangling" | "via_dangling" | "isolated_copper")
+            || matches!(
+                item.kind.as_str(),
+                "track_dangling" | "via_dangling" | "isolated_copper"
+            )
         {
-            *blocking.entry((item.kind.clone(), objects.clone())).or_insert(0) += 1;
+            *blocking
+                .entry((item.kind.clone(), objects.clone()))
+                .or_insert(0) += 1;
         }
         *violations.entry((item.kind.clone(), objects)).or_insert(0) += 1;
     }
@@ -692,7 +781,8 @@ pub(crate) fn parse_report(text: &str) -> Result<Checked, PnrError> {
     // KiCad can return the same thermal violations in different orders.
     // Keep spoke placement, batch splits and the exported trace order stable.
     thermals.sort_by(|a, b| {
-        a.layer.cmp(&b.layer)
+        a.layer
+            .cmp(&b.layer)
             .then_with(|| a.center.0.total_cmp(&b.center.0))
             .then_with(|| a.center.1.total_cmp(&b.center.1))
             .then_with(|| a.item.cmp(&b.item))
@@ -763,16 +853,28 @@ fn bare_input_cannot_grandfather_isolated_copper() {
     let routed = isolated_check(&input, true, None).unwrap();
     assert_eq!(routed.report.unconnected_count, 0);
     assert!(routed.islands.values().any(|island| island.net == "GND"));
-    assert!(routed.validate_plan(&routed, PlanInput::from(&board)).is_ok());
+    assert!(
+        routed
+            .validate_plan(&routed, PlanInput::from(&board))
+            .is_ok()
+    );
     assert!(!routed.clean_route_from(&routed));
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("partial.kicad_pcb");
-    std::fs::copy(input.with_extension("kicad_pro"), path.with_extension("kicad_pro")).unwrap();
+    std::fs::copy(
+        input.with_extension("kicad_pro"),
+        path.with_extension("kicad_pro"),
+    )
+    .unwrap();
     let mut bare = board.clone();
     bare.strip_routes();
     bare.save(&path).unwrap();
     let bare = Board::load(&path).unwrap();
-    assert!(routed.validate_plan(&routed, PlanInput::from(&bare)).is_err());
+    assert!(
+        routed
+            .validate_plan(&routed, PlanInput::from(&bare))
+            .is_err()
+    );
 
     // Both partial boards retain the same GND zone warning. Only the one
     // with an unrelated PCIe open has a completed GND reference.
@@ -784,7 +886,13 @@ fn bare_input_cannot_grandfather_isolated_copper() {
         let before = check(&path).unwrap();
         assert!(before.open_items.contains_key(name));
         assert!(routed.validate_against(&before).is_ok());
-        assert_eq!(routed.validate_plan(&before, PlanInput::from(&partial)).is_ok(), allowed, "{name}");
+        assert_eq!(
+            routed
+                .validate_plan(&before, PlanInput::from(&partial))
+                .is_ok(),
+            allowed,
+            "{name}"
+        );
     }
 }
 
@@ -905,7 +1013,11 @@ fn validate_translation_consumes_each_baseline_anchor_at_most_once() {
         ],"unconnected_items":[]}"#,
     )
     .unwrap();
-    assert!(moved_once.validate_translation(&before, "R2", 1.0, -0.5).is_ok());
+    assert!(
+        moved_once
+            .validate_translation(&before, "R2", 1.0, -0.5)
+            .is_ok()
+    );
 
     // Prefix boundary: moving R2 must not translate R20 or non-whitelisted silk_overlap,
     // even when matching baseline findings exist at the unshifted position.
@@ -915,14 +1027,22 @@ fn validate_translation_consumes_each_baseline_anchor_at_most_once() {
         ],"unconnected_items":[]}"#,
     )
     .unwrap();
-    assert!(wrong_ref.validate_translation(&before, "R2", 1.0, -0.5).is_err());
+    assert!(
+        wrong_ref
+            .validate_translation(&before, "R2", 1.0, -0.5)
+            .is_err()
+    );
     let wrong_kind = parse_report(
         r#"{"violations":[
             {"type":"silk_overlap","severity":"warning","items":[{"description":"Reference field of R2","pos":{"x":11.0,"y":19.5}}]}
         ],"unconnected_items":[]}"#,
     )
     .unwrap();
-    assert!(wrong_kind.validate_translation(&before, "R2", 1.0, -0.5).is_err());
+    assert!(
+        wrong_kind
+            .validate_translation(&before, "R2", 1.0, -0.5)
+            .is_err()
+    );
 
     // Two distinct coordinates that round to the same baseline anchor must not both consume it.
     let collision = parse_report(
@@ -932,5 +1052,9 @@ fn validate_translation_consumes_each_baseline_anchor_at_most_once() {
         ],"unconnected_items":[]}"#,
     )
     .unwrap();
-    assert!(collision.validate_translation(&before, "R2", 1.0, -0.5).is_err());
+    assert!(
+        collision
+            .validate_translation(&before, "R2", 1.0, -0.5)
+            .is_err()
+    );
 }
