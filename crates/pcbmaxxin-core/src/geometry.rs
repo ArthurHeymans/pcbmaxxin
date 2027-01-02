@@ -1,7 +1,8 @@
 //! Shared 2D Euclidean distance and signed-distance primitives.
 
-/// Signed distance from `(x, y)` to an axis-aligned rounded box centered at the origin
-/// with half-extents `(hx, hy)` and corner `radius`. Negative inside, zero on the boundary.
+/// Distance from `(x, y)` to an axis-aligned rounded box centered at the origin
+/// with half-extents `(hx, hy)` and corner `radius`. Positive outside, zero on
+/// the boundary, and down to `-radius` inside the rounded rim (0 inside a sharp box).
 pub fn rounded_box_sdf(x: f64, y: f64, hx: f64, hy: f64, radius: f64) -> f64 {
     let r = radius.clamp(0.0, hx.min(hy).max(0.0));
     let dx = (x.abs() - hx + r).max(0.0);

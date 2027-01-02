@@ -71,12 +71,4 @@ impl ProjectFile {
             .iter()
             .find(|c| c.name == "Default")
     }
-
-    pub fn max_class_clearance(&self) -> f64 {
-        self.net_settings
-            .classes
-            .iter()
-            .filter_map(|c| c.clearance)
-            .fold(self.board.design_settings.rules.min_clearance, f64::max)
-    }
 }

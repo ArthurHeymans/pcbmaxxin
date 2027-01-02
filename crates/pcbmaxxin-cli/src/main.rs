@@ -31,7 +31,7 @@ enum Cmd {
         #[arg(long)]
         init_knobs: Option<PathBuf>,
         /// Sample saved adjacent pour coverage under named pairs (JSON).
-        #[arg(long, requires = "json")]
+        #[arg(long)]
         reference_net: Option<String>,
         /// Optional root .kicad_sch for hierarchical cluster inference (defaults to sibling .kicad_sch)
         #[arg(long)]
@@ -294,7 +294,12 @@ fn single_class_knobs(
         route.clearance_mm = preferred(class.clearance, route.clearance_mm);
     }
     let width = rules.min_track_width.max(rules.min_connection);
-    let gap = project.max_class_clearance();
+    let gap = project
+        .net_settings
+        .classes
+        .iter()
+        .filter_map(|c| c.clearance)
+        .fold(rules.min_clearance, f64::max);
     let drill = route.via_drill_mm.max(rules.min_through_hole_diameter);
     let diameter = rules
         .min_via_diameter
@@ -488,6 +493,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
             if let Some(png_path) = render {
                 render_board_png(&board, &knobs, Some(&cong), &png_path, 1600)?;
+            }
+
+            if reference_net.is_some() && !cli.json {
+                return Err("--reference-net requires --json".into());
             }
 
             let out = InspectOutput {

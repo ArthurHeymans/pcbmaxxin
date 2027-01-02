@@ -46,10 +46,6 @@ pub fn find_child<'a>(node: &'a Node, name: &str) -> Option<&'a Node> {
     items.iter().find(|child| list_head(child) == Some(name))
 }
 
-pub fn find_child_span(node: &Node, name: &str) -> Option<Span> {
-    find_child(node, name).map(node_span)
-}
-
 pub fn node_xy(node: &Node) -> Option<(f64, f64)> {
     let Node::List { items, .. } = node else {
         return None;

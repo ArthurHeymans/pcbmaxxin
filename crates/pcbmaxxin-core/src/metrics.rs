@@ -131,7 +131,7 @@ impl PairMetrics {
             nets: ids.map(|id| board.net_name_by_id[&id].clone()),
             trace_mm: sides
                 .each_ref()
-                .map(|side| side.iter().map(|s| (s.x1 - s.x0).hypot(s.y1 - s.y0)).sum()),
+                .map(|side| side.iter().map(|s| s.length()).sum()),
             vias: ids.map(|id| vias.iter().filter(|v| v.net_id == id).count()),
             parallel_mm: [0, 1].map(|i| {
                 sides[i]
@@ -494,7 +494,7 @@ pub fn evaluate_board(board: &Board, knobs: &Knobs) -> (LayoutMetrics, Congestio
     let routed_length_mm: f64 = board
         .segments
         .iter()
-        .map(|s| (s.x1 - s.x0).hypot(s.y1 - s.y0))
+        .map(crate::TrackSegment::length)
         .sum();
     let octilinear_length_mm: f64 = board
         .segments
@@ -875,10 +875,6 @@ struct NetGraph {
     via_nodes: HashSet<usize>,
 }
 
-fn pad_sdf_metrics(fp: &crate::Footprint, pad: &crate::Pad, px: f64, py: f64) -> f64 {
-    fp.pad_sdf(pad, (px, py))
-}
-
 impl NetGraph {
     fn intern(&mut self, key: NodeKey) -> usize {
         if let Some(&idx) = self.index.get(&key) {
@@ -1008,7 +1004,7 @@ impl NetGraph {
                 continue;
             }
             let (nx, ny) = (x_um as f64 * 1e-3, y_um as f64 * 1e-3);
-            if pad_sdf_metrics(fp, pad, nx, ny) <= 0.05 {
+            if pad.sdf_from_center(fp.pad_world_pos(pad), (nx, ny)) <= 0.05 {
                 out.push(idx);
             }
         }

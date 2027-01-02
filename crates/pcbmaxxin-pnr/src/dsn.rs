@@ -245,6 +245,18 @@ pub fn import_specctra_ses(board: &mut Board, knobs: &Knobs, ses_path: &Path) ->
         .iter()
         .map(|n| (n.name.as_str(), n.id))
         .collect();
+    // `escape_dsn` strips quotes on export, so also map unique quote-stripped
+    // names back to their KiCad net ID.
+    let mut escaped_net_id: HashMap<String, Option<u32>> = HashMap::new();
+    for n in &board.nets {
+        let esc = escape_dsn(&n.name);
+        if esc != n.name {
+            escaped_net_id
+                .entry(esc)
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(n.id));
+        }
+    }
 
     // Find `(routes (resolution um <mul>) (network_out (net ...)))`.
     let mut res_scale = 1.0 / 1000.0; // default um -> mm
@@ -289,9 +301,11 @@ pub fn import_specctra_ses(board: &mut Board, knobs: &Knobs, ses_path: &Path) ->
                 let Some(nname) = n_items.get(1).and_then(atom_str) else {
                     continue;
                 };
-                let net_id = *net_id_by_name.get(nname).ok_or_else(|| {
-                    PnrError::Drc(format!("SES references unknown net: {nname}"))
-                })?;
+                let net_id = net_id_by_name
+                    .get(nname)
+                    .copied()
+                    .or_else(|| escaped_net_id.get(nname).copied().flatten())
+                    .ok_or_else(|| PnrError::Drc(format!("SES references unknown net: {nname}")))?;
                 if net_id == 0 {
                     continue;
                 }
@@ -428,12 +442,11 @@ pub fn run_freerouting_cli(dsn_path: &Path, ses_path: &Path, max_passes: usize) 
                 "-p",
                 "freerouting",
                 "--run",
-                "exec freerouting -de \"$1\" -do \"$2\" -mp \"$3\" --gui.enabled=false",
-                "--",
+                "exec freerouting -de \"$DSN\" -do \"$SES\" -mp \"$MP\" --gui.enabled=false",
             ])
-            .arg(dsn_path)
-            .arg(ses_path)
-            .arg(&mp)
+            .env("DSN", dsn_path)
+            .env("SES", ses_path)
+            .env("MP", &mp)
             .output()
             .map_err(|e| PnrError::Drc(format!("failed running freerouting: {e}")))?,
     };

@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::CoreError;
 use crate::geometry::{rounded_box_sdf, segment_segment_distance};
-use crate::sexpr::{atom_str, children, find_child_span, list_head, node_span, node_xy};
+use crate::sexpr::{atom_str, children, find_child, list_head, node_span, node_xy};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Side {
@@ -200,10 +200,6 @@ impl Footprint {
         let wy = self.y - pad.local_x * s + pad.local_y * c;
         (wx, wy)
     }
-    /// Signed distance from world point `p` to `pad` on this footprint.
-    pub fn pad_sdf(&self, pad: &Pad, p: (f64, f64)) -> f64 {
-        pad.sdf_from_center(self.pad_world_pos(pad), p)
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -220,10 +216,6 @@ pub struct TrackSegment {
 impl TrackSegment {
     pub fn length(&self) -> f64 {
         (self.x1 - self.x0).hypot(self.y1 - self.y0)
-    }
-
-    pub fn ends(&self) -> ((f64, f64), (f64, f64)) {
-        ((self.x0, self.y0), (self.x1, self.y1))
     }
 }
 
@@ -507,16 +499,22 @@ impl Board {
         let cst_pad_nets = extract_pad_nets_from_cst(doc.cst().nodes.first());
         let cst_pad_rots = extract_pad_rots_from_cst(doc.cst().nodes.first());
         let custom = custom_pad_bounds(doc.cst().nodes.first());
-        // The PCB AST exposes pad overrides but not the footprint default.
-        let local_clearances: Vec<Option<f64>> = match doc.cst().nodes.first() {
-            Some(Node::List { items, .. }) => children(items, "footprint")
-                .map(|fp| {
-                    let value = children(fp, "clearance").next()?.get(1)?;
-                    atom_str(value)?.parse().ok()
-                })
-                .collect(),
-            _ => Vec::new(),
-        };
+        // The PCB AST exposes pad overrides but not the footprint default, and
+        // treats `(locked no)` as locked. Read both from the lossless CST.
+        let (local_clearances, cst_locked): (Vec<Option<f64>>, Vec<bool>) =
+            match doc.cst().nodes.first() {
+                Some(Node::List { items, .. }) => children(items, "footprint")
+                    .map(|fp| {
+                        let clr = children(fp, "clearance")
+                            .next()
+                            .and_then(|c| c.get(1))
+                            .and_then(atom_str)
+                            .and_then(|s| s.parse().ok());
+                        (clr, copper_locked(fp))
+                    })
+                    .unzip(),
+                _ => (Vec::new(), Vec::new()),
+            };
 
         let mut footprints = Vec::with_capacity(ast.footprints.len());
         for (index, fp) in ast.footprints.iter().enumerate() {
@@ -612,7 +610,7 @@ impl Board {
                 x,
                 y,
                 rot_deg,
-                locked: fp.locked,
+                locked: cst_locked.get(index).copied().unwrap_or(fp.locked),
                 half_w,
                 half_h,
                 pads,
@@ -1525,7 +1523,7 @@ impl Board {
                         });
                         if (!matches!(self.copper_edit, CopperEdit::Selected(_))
                             || moved_or_rotated)
-                            && let Some(at_span) = find_child_span(node, "at")
+                            && let Some(at_span) = find_child(node, "at").map(node_span)
                         {
                             let replacement = if fp.rot_deg.abs() > 1e-6 {
                                 format!(

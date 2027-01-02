@@ -1952,10 +1952,6 @@ impl Net {
     fn is_contested(&self) -> bool {
         self.contested != Some(0)
     }
-
-    fn contested_key(&self) -> usize {
-        self.contested.unwrap_or(usize::MAX)
-    }
     fn conflicts<'a>(&'a self, grid: &'a Grid) -> impl Iterator<Item = usize> + 'a {
         let cells = &grid.for_net(self.id).cells;
         self.route.used().filter(|&id| cells[id].demand > 1)
@@ -3252,7 +3248,7 @@ impl<'a> Solver<'a> {
                 flat_rounds = 0;
             }
             order.reverse();
-            order.sort_by_key(|&i| std::cmp::Reverse(nets[i].contested_key()));
+            order.sort_by_key(|&i| std::cmp::Reverse(nets[i].contested.unwrap_or(usize::MAX)));
         }
         saved
     }

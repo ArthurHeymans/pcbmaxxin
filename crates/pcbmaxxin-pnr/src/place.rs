@@ -31,35 +31,41 @@ pub fn run_placement(
     // Apply explicit anchor rotations and fixed coordinates before building the
     // solver problem so footprint extents and edge anchors reflect the final
     // orientation and fixed poses never lose precision through an `f32` round-trip.
-    let by_ref: HashMap<String, usize> = board
-        .footprints
-        .iter()
-        .enumerate()
-        .map(|(i, f)| (f.refdes.clone(), i))
-        .collect();
+    // KiCad-locked footprints are never moved or rotated by anchors.
+    let anchor_indices: Vec<(usize, usize)> = {
+        let by_ref = board.footprint_index_by_refdes();
+        knobs
+            .anchors
+            .iter()
+            .enumerate()
+            .filter_map(|(ai, anchor)| by_ref.get(anchor.refdes.as_str()).map(|&idx| (ai, idx)))
+            .collect()
+    };
     let margin = knobs.place.courtyard_margin_mm;
-    for anchor in &knobs.anchors {
-        if let Some(&idx) = by_ref.get(&anchor.refdes) {
-            let fp = &mut board.footprints[idx];
-            if let Some(rot) = anchor.rot_deg {
-                fp.set_rotation(rot);
-            }
-            if let Some(x) = anchor.x_mm {
-                fp.x = x;
-            }
-            if let Some(y) = anchor.y_mm {
-                fp.y = y;
-            }
-            if let Some(edge) = anchor.edge {
-                let bbox = fp.world_bbox(margin);
-                let hw = 0.5 * bbox.width();
-                let hh = 0.5 * bbox.height();
-                match edge {
-                    BoardEdge::Left => fp.x = board.outline.x0 + hw,
-                    BoardEdge::Right => fp.x = board.outline.x1 - hw,
-                    BoardEdge::Top => fp.y = board.outline.y0 + hh,
-                    BoardEdge::Bottom => fp.y = board.outline.y1 - hh,
-                }
+    for (ai, idx) in anchor_indices {
+        let anchor = &knobs.anchors[ai];
+        let fp = &mut board.footprints[idx];
+        if fp.locked {
+            continue;
+        }
+        if let Some(rot) = anchor.rot_deg {
+            fp.set_rotation(rot);
+        }
+        if let Some(x) = anchor.x_mm {
+            fp.x = x;
+        }
+        if let Some(y) = anchor.y_mm {
+            fp.y = y;
+        }
+        if let Some(edge) = anchor.edge {
+            let bbox = fp.world_bbox(margin);
+            let hw = 0.5 * bbox.width();
+            let hh = 0.5 * bbox.height();
+            match edge {
+                BoardEdge::Left => fp.x = board.outline.x0 + hw,
+                BoardEdge::Right => fp.x = board.outline.x1 - hw,
+                BoardEdge::Top => fp.y = board.outline.y0 + hh,
+                BoardEdge::Bottom => fp.y = board.outline.y1 - hh,
             }
         }
     }
@@ -571,7 +577,8 @@ fn legalize_overlaps(
                 }
             }
         }
-        // Expel movable footprints from keepouts and clamp inside board outline.
+        // Expel movable footprints from keepouts along the shortest feasible exit
+        // inside the board outline, then clamp inside the outline.
         for (fp, &is_fixed) in board.footprints.iter_mut().zip(fixed.iter()) {
             if is_fixed != 0 {
                 continue;
@@ -581,13 +588,30 @@ fn legalize_overlaps(
                 let ox = b.x1.min(ko.x1_mm) - b.x0.max(ko.x0_mm);
                 let oy = b.y1.min(ko.y1_mm) - b.y0.max(ko.y0_mm);
                 if ox > 1e-3 && oy > 1e-3 {
-                    moved = true;
-                    let kcx = 0.5 * (ko.x0_mm + ko.x1_mm);
-                    let kcy = 0.5 * (ko.y0_mm + ko.y1_mm);
-                    if ox < oy {
-                        fp.x += if fp.x >= kcx { ox + 0.02 } else { -(ox + 0.02) };
-                    } else {
-                        fp.y += if fp.y >= kcy { oy + 0.02 } else { -(oy + 0.02) };
+                    let hw = 0.5 * b.width();
+                    let hh = 0.5 * b.height();
+                    let min_x = board.outline.x0 + hw;
+                    let max_x = board.outline.x1 - hw;
+                    let min_y = board.outline.y0 + hh;
+                    let max_y = board.outline.y1 - hh;
+                    let candidates = [
+                        (ko.x0_mm - hw - 0.02, fp.y),
+                        (ko.x1_mm + hw + 0.02, fp.y),
+                        (fp.x, ko.y0_mm - hh - 0.02),
+                        (fp.x, ko.y1_mm + hh + 0.02),
+                    ];
+                    if let Some((nx, ny)) = candidates
+                        .into_iter()
+                        .filter(|&(x, y)| x >= min_x && x <= max_x && y >= min_y && y <= max_y)
+                        .min_by(|&(ax, ay), &(bx, by)| {
+                            (ax - fp.x)
+                                .hypot(ay - fp.y)
+                                .total_cmp(&(bx - fp.x).hypot(by - fp.y))
+                        })
+                    {
+                        fp.x = nx;
+                        fp.y = ny;
+                        moved = true;
                     }
                 }
             }

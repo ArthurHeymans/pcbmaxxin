@@ -65,7 +65,8 @@ impl GpuPlaceProblem {
             .map_err(|_| GpuError::Invalid("num_seeds exceeds u32".into()))?;
         num_seeds
             .checked_mul(self.num_fp)
-            .ok_or_else(|| GpuError::Invalid("num_seeds * num_fp overflows usize".into()))?;
+            .and_then(|slots| slots.checked_mul(std::mem::size_of::<f32>()))
+            .ok_or_else(|| GpuError::Invalid("placement buffer size overflows usize".into()))?;
 
         let check_len = |name: &str, len: usize, expected: usize| -> Result<(), GpuError> {
             if len != expected {
@@ -157,12 +158,27 @@ impl GpuWaveProblem {
             .and_then(|v| v.checked_mul(self.nlayers as usize))
             .ok_or_else(|| GpuError::Invalid("grid cell count overflows usize".into()))?;
         let ncells_u32 = u32::try_from(ncells)
-            .map_err(|_| GpuError::Invalid("grid cell count exceeds u32".into()))?;
+            .ok()
+            .filter(|&n| n <= u32::MAX - 31)
+            .ok_or_else(|| GpuError::Invalid("grid cell count exceeds u32 mask limit".into()))?;
         if self.cell_cost.len() != ncells {
             return Err(GpuError::Invalid(format!(
                 "cell_cost length {} != expected {ncells}",
                 self.cell_cost.len()
             )));
+        }
+        let max_step = self.via_cost.max(10);
+        let max_cell_cost = 0x3FFF_FFFFu32
+            .checked_sub(max_step)
+            .ok_or_else(|| GpuError::Invalid("via_cost exceeds wavefront cost ceiling".into()))?;
+        if self
+            .cell_cost
+            .iter()
+            .any(|&c| c != u32::MAX && c > max_cell_cost)
+        {
+            return Err(GpuError::Invalid(
+                "cell_cost exceeds wavefront cost ceiling".into(),
+            ));
         }
         if self.src_cells.len() != self.dst_cells.len() {
             return Err(GpuError::Invalid(format!(
@@ -176,7 +192,8 @@ impl GpuWaveProblem {
             .map_err(|_| GpuError::Invalid("net count exceeds u32".into()))?;
         num_nets
             .checked_mul(ncells)
-            .ok_or_else(|| GpuError::Invalid("num_nets * ncells overflows usize".into()))?;
+            .and_then(|v| v.checked_mul(std::mem::size_of::<u64>()))
+            .ok_or_else(|| GpuError::Invalid("wavefront buffer size overflows usize".into()))?;
         if self
             .src_cells
             .iter()
@@ -646,7 +663,11 @@ extern "C" __global__ void grid_wavefront_route(
 
     pub fn probe_available() -> bool {
         *GPU_AVAILABLE.get_or_init(|| {
-            std::panic::catch_unwind(|| CudaContext::new(0).is_ok()).unwrap_or(false)
+            let prev = std::panic::take_hook();
+            std::panic::set_hook(Box::new(|_| {}));
+            let ok = std::panic::catch_unwind(|| CudaContext::new(0).is_ok()).unwrap_or(false);
+            std::panic::set_hook(prev);
+            ok
         })
     }
 

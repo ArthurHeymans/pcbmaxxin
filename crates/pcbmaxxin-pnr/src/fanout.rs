@@ -130,7 +130,6 @@ pub fn run_template_fanout(board: &Board, knobs: &Knobs) -> FanoutResult {
     let tw = knobs.route.trace_width_mm;
     let via_r = 0.5 * knobs.route.via_diameter_mm;
     let via_pad_clr = via_r + clr + 0.005;
-    let via_via_clr = knobs.route.via_diameter_mm + clr + 0.02;
     let seg_clr = 0.5 * tw + clr + 0.005;
 
     let mut segments: Vec<TrackSegment> = Vec::new();
@@ -161,7 +160,7 @@ pub fn run_template_fanout(board: &Board, knobs: &Knobs) -> FanoutResult {
         if placed_vias
             .iter()
             .chain(board.vias.iter())
-            .any(|v| (v.x - x).hypot(v.y - y) < via_via_clr)
+            .any(|v| (v.x - x).hypot(v.y - y) < via_r + 0.5 * v.size + clr + 0.02)
         {
             return false;
         }
@@ -230,10 +229,13 @@ pub fn run_template_fanout(board: &Board, knobs: &Knobs) -> FanoutResult {
         let rad = fp.rot_deg.to_radians();
 
         for pad in &fp.pads {
-            if pad.thru_hole || !plane_nets.contains(&pad.net_id) {
+            let PadCopper::Smd(side) = pad.copper(fp.side) else {
+                continue;
+            };
+            if !plane_nets.contains(&pad.net_id) {
                 continue;
             }
-            let pad_layer = match pad.copper_side.unwrap_or(fp.side) {
+            let pad_layer = match side {
                 Side::Front => 0usize,
                 Side::Back => nlayers - 1,
             };
@@ -370,10 +372,13 @@ pub fn run_template_fanout(board: &Board, knobs: &Knobs) -> FanoutResult {
             let half_p = 0.5 * bga_pitch;
 
             for pad in &fp.pads {
-                if pad.thru_hole || pad.net_id == 0 || plane_nets.contains(&pad.net_id) {
+                let PadCopper::Smd(side) = pad.copper(fp.side) else {
+                    continue;
+                };
+                if pad.net_id == 0 || plane_nets.contains(&pad.net_id) {
                     continue;
                 }
-                let pad_layer = match pad.copper_side.unwrap_or(fp.side) {
+                let pad_layer = match side {
                     Side::Front => 0usize,
                     Side::Back => nlayers - 1,
                 };
@@ -434,10 +439,13 @@ pub fn run_template_fanout(board: &Board, knobs: &Knobs) -> FanoutResult {
         }
 
         for (pad_idx, pad) in fp.pads.iter().enumerate() {
-            if pad.thru_hole || pad.net_id == 0 || plane_nets.contains(&pad.net_id) {
+            let PadCopper::Smd(side) = pad.copper(fp.side) else {
+                continue;
+            };
+            if pad.net_id == 0 || plane_nets.contains(&pad.net_id) {
                 continue;
             }
-            let pad_layer = match pad.copper_side.unwrap_or(fp.side) {
+            let pad_layer = match side {
                 Side::Front => 0usize,
                 Side::Back => nlayers - 1,
             };
