@@ -6,6 +6,7 @@ use kiutils_sexpr::{Atom, Node, Span};
 use serde::{Deserialize, Serialize};
 
 use crate::CoreError;
+use crate::geometry::{rounded_box_sdf, segment_segment_distance};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Side {
@@ -103,6 +104,13 @@ pub struct Pad {
     pub thru_hole: bool,
 }
 
+/// Copper face attachment of a pad, resolved against its parent footprint's side.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PadCopper {
+    Through,
+    Smd(Side),
+}
+
 impl Pad {
     /// World-space bounding `(width, height)` of the pad using its exact KiCad world rotation.
     pub fn world_size(&self) -> (f64, f64) {
@@ -112,6 +120,28 @@ impl Pad {
         (
             self.size_x * rc + self.size_y * rs,
             self.size_x * rs + self.size_y * rc,
+        )
+    }
+
+    /// Resolve whether this pad is through-hole or SMD on a specific copper face.
+    pub fn copper(&self, footprint_side: Side) -> PadCopper {
+        if self.thru_hole {
+            PadCopper::Through
+        } else {
+            PadCopper::Smd(self.copper_side.unwrap_or(footprint_side))
+        }
+    }
+
+    /// Signed distance from `p` to this rotated rounded-rectangle pad centered at `center`.
+    pub fn sdf_from_center(&self, center: (f64, f64), p: (f64, f64)) -> f64 {
+        let (sin, cos) = self.rot_deg.to_radians().sin_cos();
+        let (x, y) = (p.0 - center.0, p.1 - center.1);
+        rounded_box_sdf(
+            cos * x - sin * y,
+            sin * x + cos * y,
+            self.size_x * 0.5,
+            self.size_y * 0.5,
+            self.corner_radius,
         )
     }
 }
@@ -169,6 +199,10 @@ impl Footprint {
         let wy = self.y - pad.local_x * s + pad.local_y * c;
         (wx, wy)
     }
+    /// Signed distance from world point `p` to `pad` on this footprint.
+    pub fn pad_sdf(&self, pad: &Pad, p: (f64, f64)) -> f64 {
+        pad.sdf_from_center(self.pad_world_pos(pad), p)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -180,6 +214,16 @@ pub struct TrackSegment {
     pub width: f64,
     pub layer: String,
     pub net_id: u32,
+}
+
+impl TrackSegment {
+    pub fn length(&self) -> f64 {
+        (self.x1 - self.x0).hypot(self.y1 - self.y0)
+    }
+
+    pub fn ends(&self) -> ((f64, f64), (f64, f64)) {
+        ((self.x0, self.y0), (self.x1, self.y1))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2053,35 +2097,6 @@ impl Pour {
             })
             .sum()
     }
-}
-
-fn point_segment_distance(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
-    let (vx, vy) = (b.0 - a.0, b.1 - a.1);
-    let l2 = vx * vx + vy * vy;
-    let t = if l2 > 1e-12 {
-        (((p.0 - a.0) * vx + (p.1 - a.1) * vy) / l2).clamp(0., 1.)
-    } else {
-        0.
-    };
-    (p.0 - (a.0 + t * vx)).hypot(p.1 - (a.1 + t * vy))
-}
-
-fn segment_segment_distance(a: (f64, f64), b: (f64, f64), c: (f64, f64), d: (f64, f64)) -> f64 {
-    let (rx, ry) = (b.0 - a.0, b.1 - a.1);
-    let (sx, sy) = (d.0 - c.0, d.1 - c.1);
-    let denom = rx * sy - ry * sx;
-    if denom.abs() > 1e-12 {
-        let (qx, qy) = (c.0 - a.0, c.1 - a.1);
-        let t = (qx * sy - qy * sx) / denom;
-        let u = (qx * ry - qy * rx) / denom;
-        if (0.0..=1.0).contains(&t) && (0.0..=1.0).contains(&u) {
-            return 0.;
-        }
-    }
-    point_segment_distance(a, c, d)
-        .min(point_segment_distance(b, c, d))
-        .min(point_segment_distance(c, a, b))
-        .min(point_segment_distance(d, a, b))
 }
 
 enum DiskLocation {

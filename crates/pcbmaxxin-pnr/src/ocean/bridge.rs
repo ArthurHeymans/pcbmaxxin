@@ -22,10 +22,13 @@ pub(super) struct PadShape {
 
 impl PadShape {
     fn distance(self, x: f64, y: f64) -> f64 {
-        let r = f64::from(self.radius);
-        let dx = ((x - f64::from(self.x)).abs() - f64::from(self.hw) + r).max(0.0);
-        let dy = ((y - f64::from(self.y)).abs() - f64::from(self.hh) + r).max(0.0);
-        dx.hypot(dy) - r
+        pcbmaxxin_core::geometry::rounded_box_sdf(
+            x - f64::from(self.x),
+            y - f64::from(self.y),
+            f64::from(self.hw),
+            f64::from(self.hh),
+            f64::from(self.radius),
+        )
     }
 }
 

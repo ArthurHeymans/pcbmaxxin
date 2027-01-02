@@ -1,6 +1,9 @@
 use std::collections::HashSet;
 
-use pcbmaxxin_core::{Board, Knobs, Side, TrackSegment, Via};
+use pcbmaxxin_core::geometry::{
+    point_segment_distance, segment_box_distance, segment_segment_distance,
+};
+use pcbmaxxin_core::{Board, Knobs, PadCopper, Side, TrackSegment, Via};
 use rstar::{AABB, RTree, RTreeObject};
 use serde::{Deserialize, Serialize};
 
@@ -82,14 +85,10 @@ pub fn run_template_fanout(board: &Board, knobs: &Knobs) -> FanoutResult {
             let (pw, ph) = pad.world_size();
             let hw = 0.5 * pw;
             let hh = 0.5 * ph;
-            let pad_layer = match pad.copper_side.unwrap_or(fp.side) {
-                Side::Front => 0u32,
-                Side::Back => (nlayers - 1) as u32,
-            };
-            let mask = if pad.thru_hole {
-                all_layers_mask
-            } else {
-                1u32 << (pad_layer & 31)
+            let mask = match pad.copper(fp.side) {
+                PadCopper::Through => all_layers_mask,
+                PadCopper::Smd(Side::Front) => 1u32 << 0,
+                PadCopper::Smd(Side::Back) => 1u32 << ((nlayers - 1) & 31),
             };
             obs.push(ObsBox {
                 x0: wx - hw,
@@ -148,18 +147,6 @@ pub fn run_template_fanout(board: &Board, knobs: &Knobs) -> FanoutResult {
             && y <= board.outline.y1 - m
     };
 
-    let pt_seg_dist = |px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64| -> f64 {
-        let vx = bx - ax;
-        let vy = by - ay;
-        let l2 = vx * vx + vy * vy;
-        let u = if l2 > 1e-12 {
-            (((px - ax) * vx + (py - ay) * vy) / l2).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        (px - (ax + u * vx)).hypot(py - (ay + u * vy))
-    };
-
     let via_clear = |x: f64, y: f64, net_id: u32, placed_vias: &[Via], placed_segs: &[TrackSegment]| -> bool {
         if !in_board(x, y, 0.55 + via_r) {
             return false;
@@ -167,7 +154,7 @@ pub fn run_template_fanout(board: &Board, knobs: &Knobs) -> FanoutResult {
         if board
             .edge_cuts
             .iter()
-            .any(|&(ax, ay, bx, by)| pt_seg_dist(x, y, ax, ay, bx, by) < 0.52 + via_r)
+            .any(|&(ax, ay, bx, by)| point_segment_distance((x, y), (ax, ay), (bx, by)) < 0.52 + via_r)
         {
             return false;
         }
@@ -181,7 +168,7 @@ pub fn run_template_fanout(board: &Board, knobs: &Knobs) -> FanoutResult {
         if placed_segs
             .iter()
             .chain(board.segments.iter())
-            .any(|s| s.net_id != net_id && pt_seg_dist(x, y, s.x0, s.y0, s.x1, s.y1) < via_r + 0.5 * s.width + clr + 0.02)
+            .any(|s| s.net_id != net_id && point_segment_distance((x, y), (s.x0, s.y0), (s.x1, s.y1)) < via_r + 0.5 * s.width + clr + 0.02)
         {
             return false;
         }
@@ -207,7 +194,7 @@ pub fn run_template_fanout(board: &Board, knobs: &Knobs) -> FanoutResult {
         if placed_vias
             .iter()
             .chain(board.vias.iter())
-            .any(|v| v.net_id != net_id && pt_seg_dist(v.x, v.y, x0, y0, x1, y1) < 0.5 * v.size + seg_clr + 0.02)
+            .any(|v| v.net_id != net_id && point_segment_distance((v.x, v.y), (x0, y0), (x1, y1)) < 0.5 * v.size + seg_clr + 0.02)
         {
             return false;
         }
@@ -217,7 +204,7 @@ pub fn run_template_fanout(board: &Board, knobs: &Knobs) -> FanoutResult {
             .any(|s| {
                 s.net_id != net_id
                     && s.layer == layer_name
-                    && crate::ocean::seg_seg_dist((x0, y0), (x1, y1), (s.x0, s.y0), (s.x1, s.y1))
+                    && segment_segment_distance((x0, y0), (x1, y1), (s.x0, s.y0), (s.x1, s.y1))
                         < 0.5 * s.width + seg_clr
             })
         {
@@ -231,7 +218,7 @@ pub fn run_template_fanout(board: &Board, knobs: &Knobs) -> FanoutResult {
             if o.net_id == net_id || (o.layer_mask & lbit) == 0 {
                 continue;
             }
-            if crate::ocean::seg_box_dist((x0, y0), (x1, y1), o.x0, o.y0, o.x1, o.y1) < seg_clr {
+            if segment_box_distance((x0, y0), (x1, y1), o.x0, o.y0, o.x1, o.y1) < seg_clr {
                 return false;
             }
         }

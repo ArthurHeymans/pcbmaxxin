@@ -1972,35 +1972,12 @@ fn requests(grid: &Grid, board: &Board, rules: &Rules) -> Vec<Net> {
 }
 
 pub(super) fn pad_sdf(center: Point, pad: &pcbmaxxin_core::Pad, p: Point) -> f64 {
-    let (sin, cos) = pad.rot_deg.to_radians().sin_cos();
-    let (x, y) = (p.0 - center.0, p.1 - center.1);
-    let dx = ((cos * x - sin * y).abs() - pad.size_x * 0.5 + pad.corner_radius).max(0.);
-    let dy = ((sin * x + cos * y).abs() - pad.size_y * 0.5 + pad.corner_radius).max(0.);
-    dx.hypot(dy) - pad.corner_radius
+    pad.sdf_from_center(center, p)
 }
 
-fn pt_seg_dist(p: Point, a: Point, b: Point) -> f64 {
-    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
-    let d2 = dx * dx + dy * dy;
-    if d2 <= 1e-18 {
-        return (p.0 - a.0).hypot(p.1 - a.1);
-    }
-    let t = (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / d2).clamp(0., 1.);
-    (p.0 - (a.0 + t * dx)).hypot(p.1 - (a.1 + t * dy))
-}
-
-fn seg_seg_dist(a: Point, b: Point, c: Point, d: Point) -> f64 {
-    let cross = |o: Point, u: Point, v: Point| (u.0 - o.0) * (v.1 - o.1) - (u.1 - o.1) * (v.0 - o.0);
-    let (c1, c2) = (cross(a, b, c), cross(a, b, d));
-    let (c3, c4) = (cross(c, d, a), cross(c, d, b));
-    if c1 * c2 < 0. && c3 * c4 < 0. {
-        return 0.;
-    }
-    pt_seg_dist(a, c, d)
-        .min(pt_seg_dist(b, c, d))
-        .min(pt_seg_dist(c, a, b))
-        .min(pt_seg_dist(d, a, b))
-}
+use pcbmaxxin_core::geometry::{
+    point_segment_distance as pt_seg_dist, segment_segment_distance as seg_seg_dist,
+};
 
 /// True when two copper pads of the same footprint physically touch or overlap.
 /// Uses exact rounded-OBB distance to avoid false positives on diagonal round

@@ -876,17 +876,7 @@ struct NetGraph {
 }
 
 fn pad_sdf_metrics(fp: &crate::Footprint, pad: &crate::Pad, px: f64, py: f64) -> f64 {
-    let (wx, wy) = fp.pad_world_pos(pad);
-    let (sin, cos) = pad.rot_deg.to_radians().sin_cos();
-    let (x, y) = (px - wx, py - wy);
-    let r = pad
-        .corner_radius
-        .min(pad.size_x * 0.5)
-        .min(pad.size_y * 0.5)
-        .max(0.);
-    let dx = ((cos * x - sin * y).abs() - pad.size_x * 0.5 + r).max(0.);
-    let dy = ((sin * x + cos * y).abs() - pad.size_y * 0.5 + r).max(0.);
-    dx.hypot(dy) - r
+    fp.pad_sdf(pad, (px, py))
 }
 
 impl NetGraph {

@@ -34,71 +34,10 @@ struct Pin2Pin {
     hpwl: f64,
 }
 
-pub(crate) fn seg_box_dist(a: (f64, f64), b: (f64, f64), x0: f64, y0: f64, x1: f64, y1: f64) -> f64 {
-    // Check if either endpoint or closest point to box center is inside box, plus 4 box edges.
-    let cx = 0.5 * (x0 + x1);
-    let cy = 0.5 * (y0 + y1);
-    let vx = b.0 - a.0;
-    let vy = b.1 - a.1;
-    let l2 = vx * vx + vy * vy;
-    let u = if l2 > 1e-12 {
-        (((cx - a.0) * vx + (cy - a.1) * vy) / l2).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let px = a.0 + u * vx;
-    let py = a.1 + u * vy;
-    if px >= x0 && px <= x1 && py >= y0 && py <= y1 {
-        return 0.0;
-    }
-    let edges = [
-        ((x0, y0), (x1, y0)),
-        ((x1, y0), (x1, y1)),
-        ((x1, y1), (x0, y1)),
-        ((x0, y1), (x0, y0)),
-    ];
-    let mut best = f64::INFINITY;
-    for (e0, e1) in edges {
-        best = best.min(seg_seg_dist(a, b, e0, e1));
-        if best == 0.0 {
-            return 0.0;
-        }
-    }
-    best
-}
-
-fn pt_seg_dist(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
-    let vx = b.0 - a.0;
-    let vy = b.1 - a.1;
-    let l2 = vx * vx + vy * vy;
-    let u = if l2 > 1e-12 {
-        (((p.0 - a.0) * vx + (p.1 - a.1) * vy) / l2).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    (p.0 - (a.0 + u * vx)).hypot(p.1 - (a.1 + u * vy))
-}
-
-pub(crate) fn seg_seg_dist(a: (f64, f64), b: (f64, f64), c: (f64, f64), d: (f64, f64)) -> f64 {
-    let rx = b.0 - a.0;
-    let ry = b.1 - a.1;
-    let sx = d.0 - c.0;
-    let sy = d.1 - c.1;
-    let rxs = rx * sy - ry * sx;
-    if rxs.abs() > 1e-12 {
-        let qpx = c.0 - a.0;
-        let qpy = c.1 - a.1;
-        let t = (qpx * sy - qpy * sx) / rxs;
-        let u = (qpx * ry - qpy * rx) / rxs;
-        if (0.0..=1.0).contains(&t) && (0.0..=1.0).contains(&u) {
-            return 0.0;
-        }
-    }
-    pt_seg_dist(a, c, d)
-        .min(pt_seg_dist(b, c, d))
-        .min(pt_seg_dist(c, a, b))
-        .min(pt_seg_dist(d, a, b))
-}
+pub(crate) use pcbmaxxin_core::geometry::{
+    point_segment_distance as pt_seg_dist, segment_box_distance as seg_box_dist,
+    segment_segment_distance as seg_seg_dist,
+};
 
 #[cfg(test)]
 mod tests {
