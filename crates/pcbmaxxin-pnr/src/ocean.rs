@@ -34,7 +34,7 @@ struct Pin2Pin {
     hpwl: f64,
 }
 
-fn seg_box_dist(a: (f64, f64), b: (f64, f64), x0: f64, y0: f64, x1: f64, y1: f64) -> f64 {
+pub(crate) fn seg_box_dist(a: (f64, f64), b: (f64, f64), x0: f64, y0: f64, x1: f64, y1: f64) -> f64 {
     // Check if either endpoint or closest point to box center is inside box, plus 4 box edges.
     let cx = 0.5 * (x0 + x1);
     let cy = 0.5 * (y0 + y1);
@@ -79,7 +79,7 @@ fn pt_seg_dist(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
     (p.0 - (a.0 + u * vx)).hypot(p.1 - (a.1 + u * vy))
 }
 
-fn seg_seg_dist(a: (f64, f64), b: (f64, f64), c: (f64, f64), d: (f64, f64)) -> f64 {
+pub(crate) fn seg_seg_dist(a: (f64, f64), b: (f64, f64), c: (f64, f64), d: (f64, f64)) -> f64 {
     let rx = b.0 - a.0;
     let ry = b.1 - a.1;
     let sx = d.0 - c.0;

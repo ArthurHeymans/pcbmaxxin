@@ -31,7 +31,7 @@ enum Cmd {
         #[arg(long)]
         init_knobs: Option<PathBuf>,
         /// Sample saved adjacent pour coverage under named pairs (JSON).
-        #[arg(long)]
+        #[arg(long, requires = "json")]
         reference_net: Option<String>,
         /// Optional root .kicad_sch for hierarchical cluster inference (defaults to sibling .kicad_sch)
         #[arg(long)]
@@ -636,7 +636,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             if strip {
                 board.strip_routes();
             }
-            let res = run_template_fanout(&board, &knobs);
+            let mut res = run_template_fanout(&board, &knobs);
+            res.vias.extend(res.signal_vias);
             board.append_routes(res.segments, res.vias);
             stage_rules(&board_path, &output)?;
             board.save(&output)?;
@@ -681,11 +682,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             board.strip_routes();
 
-            let tmp = std::env::temp_dir().join("pcbmaxxin-freeroute");
-            let _ = std::fs::create_dir_all(&tmp);
-            let dsn_path = tmp.join("board.dsn");
-            let ses_path = tmp.join("board.ses");
-            let _ = std::fs::remove_file(&ses_path);
+            let tmp = tempfile::Builder::new()
+                .prefix("pcbmaxxin-freeroute-")
+                .tempdir()?;
+            let dsn_path = tmp.path().join("board.dsn");
+            let ses_path = tmp.path().join("board.ses");
 
             // Generate frozen Stage-1 power/GND stitching stubs & vias and lock them inside DSN (wiring).
             let fan = run_template_fanout(&board, &knobs);
@@ -1047,9 +1048,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             if output.extension().and_then(|s| s.to_str()) != Some("kicad_pcb") || output.try_exists()? {
                 return Err("plan requires a new .kicad_pcb output".into());
             }
-            let tmp = std::env::temp_dir().join(format!("pcbmaxxin-plan-{}", std::process::id()));
-            fs::create_dir(&tmp)?;
-            let scratch = tmp.join("candidate.kicad_pcb");
+            let tmp = tempfile::Builder::new()
+                .prefix("pcbmaxxin-plan-")
+                .tempdir()?;
+            let scratch = tmp.path().join("candidate.kicad_pcb");
             let result = (|| -> Result<_, Box<dyn std::error::Error>> {
                 stage_rules(&board, &scratch)?;
                 let (candidate, report) = pcbmaxxin_pnr::ocean::negotiated::plan::run(
@@ -1066,7 +1068,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 Ok(report)
             })();
-            let _ = fs::remove_dir_all(&tmp);
             println!("{}", serde_json::to_string_pretty(&result?)?);
         }
         Cmd::Drc { board } => {
