@@ -895,8 +895,10 @@ fn prepare<'a>(
     let mut knobs = Knobs::default();
     knobs.infer_from_board(&board, input);
     let base = match plan.remaining {
-        Remaining::Route => Rules::for_project(&board, &knobs, input, 0.25, false)?,
-        Remaining::Keep | Remaining::RouteExcept(_) => Rules::for_routed(&board, &knobs, input)?,
+        Remaining::Route | Remaining::RouteExcept(_) => {
+            Rules::for_project(&board, &knobs, input, 0.25, false)?
+        }
+        Remaining::Keep => Rules::for_routed(&board, &knobs, input)?,
     };
     prepare_with(input, board, plan, rounds, knobs, base)
 }
@@ -2060,39 +2062,61 @@ pub fn run(input: &Path, spec: &Path, scratch: &Path, rounds: usize) -> Result<(
         fills,
         tasks,
     } = accepted;
-    if plan.remaining == Remaining::Route
+    if plan.remaining != Remaining::Keep
         && prepared.groups.is_empty()
         && !prepared.base.fitted_power_targets().is_empty()
     {
-        let widen_t0 = Instant::now();
-        let widened = (|| -> Result<Option<(Board, super::super::planes::CheckedPlanes)>> {
-            let fills = match fills {
-                Some(f) => f,
-                None => Board::load(scratch)?.saved_fills(),
-            };
-            let baseline = super::super::planes::CheckedPlanes {
-                checked: checked.clone(),
-                fills,
-            };
-            let (widened_board, final_planes, _) = super::widen::widen_with(
-                &board,
-                input,
-                prepared.base.fitted_power_targets(),
-                Some((&prepared.base, &baseline)),
-            )?;
-            Ok(final_planes.map(|planes| (widened_board, planes)))
-        })();
-        match widened {
-            Ok(Some((widened_board, final_planes))) => {
-                board = widened_board;
-                checked = final_planes.checked;
+        let preserved: HashSet<&str> = plan
+            .remaining
+            .preserved()
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let targets: super::widen::Targets = prepared
+            .base
+            .fitted_power_targets()
+            .iter()
+            .filter(|(name, _)| !preserved.contains(name.as_str()))
+            .map(|(name, &width)| (name.clone(), width))
+            .collect();
+        if !targets.is_empty() {
+            let widen_t0 = Instant::now();
+            let widened = (|| -> Result<Option<(Board, super::super::planes::CheckedPlanes)>> {
+                let fills = match fills {
+                    Some(f) => f,
+                    None => Board::load(scratch)?.saved_fills(),
+                };
+                let baseline = super::super::planes::CheckedPlanes {
+                    checked: checked.clone(),
+                    fills,
+                };
+                let (widened_board, final_planes, _) = super::widen::widen_with(
+                    &board,
+                    input,
+                    &targets,
+                    Some((&prepared.base, &baseline)),
+                )?;
+                let Some(planes) = final_planes else {
+                    return Ok(None);
+                };
+                if matches!(plan.remaining, Remaining::RouteExcept(_)) {
+                    let reference = runner.baseline.resolve(input, scratch, &board)?;
+                    planes.checked.reject_new_findings(&reference)?;
+                }
+                Ok(Some((widened_board, planes)))
+            })();
+            match widened {
+                Ok(Some((widened_board, final_planes))) => {
+                    board = widened_board;
+                    checked = final_planes.checked;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    eprintln!("[widen] post-fit power widening skipped: {error}");
+                }
             }
-            Ok(None) => {}
-            Err(error) => {
-                eprintln!("[widen] post-fit power widening skipped: {error}");
-            }
+            runner.stages.repair += widen_t0.elapsed().as_secs_f64();
         }
-        runner.stages.repair += widen_t0.elapsed().as_secs_f64();
     }
     let moved: Vec<_> = board
         .footprints

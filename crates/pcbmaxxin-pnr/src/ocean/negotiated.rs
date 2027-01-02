@@ -695,10 +695,11 @@ impl Rules {
         }
     }
 
-    /// Use the project's routing dimensions as defaults, not as fabrication
-    /// limits. Never shrink an explicit knob or lower a clearance. For an
-    /// already routed input, the smallest used trace and via dimensions are
-    /// candidates, not paths: no trace geometry survives into the search.
+    /// Use the project's declared routing dimensions as defaults, not as
+    /// fabrication limits. Never shrink an explicit knob or lower a clearance.
+    /// Existing vias may still supply a smaller candidate drill/land, while
+    /// track widths follow the project's Default class whenever a `.kicad_pro`
+    /// is present (including `route_except` plans that preserve narrower nets).
     pub fn for_project(
         board: &Board,
         knobs: &Knobs,

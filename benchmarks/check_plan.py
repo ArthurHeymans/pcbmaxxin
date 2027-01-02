@@ -118,6 +118,13 @@ def main():
                 require(changed == controls and result['stitch_vias'] == 0, 'unexpected sideband reroute')
             else:
                 require('GND' in changed and result['stitch_vias'] > 0, 'missing GND repair with retained arcs')
+                # Rerouted Default-class nets must honor the declared 0.15 mm width,
+                # not inherit 0.13 mm from narrower preserved copper (#43).
+                rerouted_segs = [r for n in changed for r in after[n] if r.startswith(b'(segment ')]
+                require(rerouted_segs and not any(b'(width 0.13)' in r for r in rerouted_segs),
+                        'protected: rerouted Default track shrank to 0.13 mm')
+                require(any(b'(width 0.15)' in r for r in rerouted_segs),
+                        'protected: missing declared 0.15 mm Default tracks')
             print(sum(len(before[n]) for n in keep), 'retained records,', len(changed), 'changed nets,',
                   result['stitch_vias'], 'ground stitches', flush=True)
         # Two retained tracks leave this net a diagonal lane with no slack.
