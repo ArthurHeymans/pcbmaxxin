@@ -159,15 +159,11 @@ fn tie_ends(board: &Board, layer: &str, rect: Rect) -> Option<[TieEnd; 2]> {
             net: pad.net_id,
         });
         let on_face = |pad: &pcbmaxxin_core::Pad| {
-            !pad.thru_hole
-                && pad.net_id != 0
-                && pad.corner_radius > 0.
-                && layer
-                    == if pad.copper_side.unwrap_or(fp.side) == Side::Front {
-                        "F.Cu"
-                    } else {
-                        "B.Cu"
-                    }
+            pad.smd_side().is_some_and(|side| {
+                pad.net_id != 0
+                    && pad.corner_radius > 0.
+                    && layer == if side == Side::Front { "F.Cu" } else { "B.Cu" }
+            })
         };
         let at = |p: Point, q: Point| (p.0 - q.0).hypot(p.1 - q.1) < 1e-6;
         if on_face(a)
@@ -280,11 +276,11 @@ pub(super) fn polygon_boxes(board: &Board) -> std::collections::BTreeMap<(usize,
         let has_custom = fp
             .pads
             .iter()
-            .any(|p| !p.thru_hole && p.polygon_half_size != [0., 0.]);
+            .any(|p| !p.is_thru_hole() && p.polygon_half_size != [0., 0.]);
         let has_offset = fp
             .pads
             .iter()
-            .any(|p| p.thru_hole && p.polygon_half_size != [0., 0.]);
+            .any(|p| p.is_thru_hole() && p.polygon_half_size != [0., 0.]);
         if !has_custom && !has_offset {
             continue;
         }
@@ -305,7 +301,7 @@ pub(super) fn polygon_boxes(board: &Board) -> std::collections::BTreeMap<(usize,
             // Moves the copper, but not the position, of any pad.
             let offset =
                 lists(raw, "drill").flat_map(|d| lists(d, "offset")).next().and_then(point);
-            if !p.thru_hole
+            if !p.is_thru_hole()
                 && raw.get(3).and_then(text) == Some("custom")
                 && let Some(r) = bounds(raw, p.size_x * 0.5, p.size_y * 0.5)
             {
@@ -319,7 +315,7 @@ pub(super) fn polygon_boxes(board: &Board) -> std::collections::BTreeMap<(usize,
                         y1: r.y1 + oy,
                     },
                 );
-            } else if p.thru_hole
+            } else if p.is_thru_hole()
                 && raw.get(3).and_then(text) != Some("custom")
                 && let Some((ox, oy)) = offset
             {
@@ -974,12 +970,10 @@ impl Grid {
                 // clearance from the drilled hole to foreign copper.
                 let via_limit = (via + gap).max(profile.drill * 0.5 + rules.hole_clearance);
                 let margin = via_limit.max(radius + pitch * std::f64::consts::SQRT_2 + gap);
-                let layers = if pad.thru_hole {
-                    bit_all
-                } else if pad.copper_side.unwrap_or(fp.side) == Side::Front {
-                    1
-                } else {
-                    1u32 << (grid.layers.len() - 1)
+                let layers = match pad.copper {
+                    pcbmaxxin_core::PadCopper::Through => bit_all,
+                    pcbmaxxin_core::PadCopper::Smd(Side::Front) => 1,
+                    pcbmaxxin_core::PadCopper::Smd(Side::Back) => 1u32 << (grid.layers.len() - 1),
                 };
                 grid.visit(
                     (x, y),
@@ -1027,7 +1021,7 @@ impl Grid {
                             // must still stay outside the solder mask opening.
                             let outside = rules.annulus == super::Annulus::AllowContact
                                 && dist >= profile.drill * 0.5 + pad.mask_margin.max(0.) + 0.020;
-                            if !pad.thru_hole && dist < via + gap - 1e-7 {
+                            if !pad.is_thru_hole() && dist < via + gap - 1e-7 {
                                 if pad.heatsink {
                                     smd_heatsink[id] = true;
                                 } else if outside {
@@ -1035,7 +1029,7 @@ impl Grid {
                                 }
                             }
                             let allowed = if dist >= via + gap - 1e-7
-                                || (!pad.thru_hole && (pad.heatsink || outside))
+                                || (!pad.is_thru_hole() && (pad.heatsink || outside))
                             {
                                 pad.net_id
                             } else {

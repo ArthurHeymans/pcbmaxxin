@@ -91,7 +91,7 @@ pub fn render_board_png(
             let (pw, ph) = pad.world_size();
             let rx = (0.5 * pw as f32 * scale).max(1.5);
             let ry = (0.5 * ph as f32 * scale).max(1.5);
-            let col = if pad.thru_hole {
+            let col = if pad.is_thru_hole() {
                 Color::from_rgba8(235, 200, 95, 255)
             } else {
                 Color::from_rgba8(215, 165, 75, 255)

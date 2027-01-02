@@ -85,7 +85,7 @@ pub fn run_template_fanout(board: &Board, knobs: &Knobs) -> FanoutResult {
             let (pw, ph) = pad.world_size();
             let hw = 0.5 * pw;
             let hh = 0.5 * ph;
-            let mask = match pad.copper(fp.side) {
+            let mask = match pad.copper {
                 PadCopper::Through => all_layers_mask,
                 PadCopper::Smd(Side::Front) => 1u32 << 0,
                 PadCopper::Smd(Side::Back) => 1u32 << ((nlayers - 1) & 31),
@@ -229,7 +229,7 @@ pub fn run_template_fanout(board: &Board, knobs: &Knobs) -> FanoutResult {
         let rad = fp.rot_deg.to_radians();
 
         for pad in &fp.pads {
-            let PadCopper::Smd(side) = pad.copper(fp.side) else {
+            let PadCopper::Smd(side) = pad.copper else {
                 continue;
             };
             if !plane_nets.contains(&pad.net_id) {
@@ -332,7 +332,7 @@ pub fn run_template_fanout(board: &Board, knobs: &Knobs) -> FanoutResult {
         let smd_coords: Vec<(f64, f64)> = fp
             .pads
             .iter()
-            .filter(|p| !p.thru_hole)
+            .filter(|p| !p.is_thru_hole())
             .map(|p| fp.pad_world_pos(p))
             .collect();
         let mut min_x = f64::INFINITY;
@@ -372,7 +372,7 @@ pub fn run_template_fanout(board: &Board, knobs: &Knobs) -> FanoutResult {
             let half_p = 0.5 * bga_pitch;
 
             for pad in &fp.pads {
-                let PadCopper::Smd(side) = pad.copper(fp.side) else {
+                let PadCopper::Smd(side) = pad.copper else {
                     continue;
                 };
                 if pad.net_id == 0 || plane_nets.contains(&pad.net_id) {
@@ -439,7 +439,7 @@ pub fn run_template_fanout(board: &Board, knobs: &Knobs) -> FanoutResult {
         }
 
         for (pad_idx, pad) in fp.pads.iter().enumerate() {
-            let PadCopper::Smd(side) = pad.copper(fp.side) else {
+            let PadCopper::Smd(side) = pad.copper else {
                 continue;
             };
             if pad.net_id == 0 || plane_nets.contains(&pad.net_id) {

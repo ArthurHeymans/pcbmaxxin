@@ -8,7 +8,7 @@ use super::bridge::{self, Obstacles, PadShape};
 use super::{Board, Circuit, Knobs, TrackSegment};
 use crate::octilinear::OctiChain;
 use crate::drc::Checked;
-use pcbmaxxin_core::Side;
+use pcbmaxxin_core::{PadCopper, Side};
 use std::path::{Path, PathBuf};
 
 // DRC descriptions can use KiCad's display name, but saved polygons and
@@ -819,7 +819,7 @@ fn stitch_isolated_thermal(
         let Some(pad) = board.footprints.iter().find_map(|fp| {
             fp.pads.iter().find(|p| {
                 let (u, v) = fp.pad_world_pos(p);
-                p.thru_hole
+                p.is_thru_hole()
                     && (u - x).hypot(v - y) < 1e-5
                     && board
                         .net_name_by_id
@@ -929,12 +929,10 @@ fn planar_bridges(
                 hh: (h / 2.) as f32,
                 radius: pad.corner_radius as f32,
                 net_id: pad.net_id,
-                layer_mask: if pad.thru_hole {
-                    all
-                } else if pad.copper_side.unwrap_or(fp.side) == Side::Front {
-                    1
-                } else {
-                    1 << (layers.len() - 1)
+                layer_mask: match pad.copper {
+                    PadCopper::Through => all,
+                    PadCopper::Smd(Side::Front) => 1,
+                    PadCopper::Smd(Side::Back) => 1 << (layers.len() - 1),
                 },
             });
         }

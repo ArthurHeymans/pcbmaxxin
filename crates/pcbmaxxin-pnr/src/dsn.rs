@@ -4,7 +4,7 @@ use std::process::Command;
 
 use kiutils_sexpr::{Node, parse_one};
 use pcbmaxxin_core::sexpr::{atom_str, find_child, list_head};
-use pcbmaxxin_core::{Board, Knobs, Side, TrackSegment, Via};
+use pcbmaxxin_core::{Board, Knobs, PadCopper, Side, TrackSegment, Via};
 
 use crate::PnrError;
 
@@ -102,33 +102,34 @@ pub fn export_specctra_dsn(
         let img = format!("IMG_{}", fp.index);
         out.push_str(&format!("    (image \"{img}\"\n"));
         for (p_idx, pad) in fp.pads.iter().enumerate() {
-            let fp_layer = match pad.copper_side.unwrap_or(fp.side) {
-                Side::Front => layers[0],
-                Side::Back => layers[layers.len() - 1],
-            };
             let (wx, wy) = fp.pad_world_pos(pad);
             let (w, h) = pad.world_size();
             let hw = to_um(0.5 * w).max(50);
             let hh = to_um(0.5 * h).max(50);
-            let ps_name = if pad.thru_hole {
-                format!("TH_{hw}_{hh}")
-            } else {
-                format!("SMD_{fp_layer}_{hw}_{hh}")
+            let (ps_name, smd_layer) = match pad.copper {
+                PadCopper::Through => (format!("TH_{hw}_{hh}"), None),
+                PadCopper::Smd(side) => {
+                    let lname = match side {
+                        Side::Front => layers[0],
+                        Side::Back => layers[layers.len() - 1],
+                    };
+                    (format!("SMD_{lname}_{hw}_{hh}"), Some(lname))
+                }
             };
             padstacks.entry(ps_name.clone()).or_insert_with(|| {
                 let mut s = format!("    (padstack \"{ps_name}\"\n");
-                if pad.thru_hole {
+                if let Some(fp_layer) = smd_layer {
+                    s.push_str(&format!(
+                        "      (shape (rect \"{fp_layer}\" {} {} {} {}))\n",
+                        -hw, -hh, hw, hh
+                    ));
+                } else {
                     for lname in &layers {
                         s.push_str(&format!(
                             "      (shape (rect \"{lname}\" {} {} {} {}))\n",
                             -hw, -hh, hw, hh
                         ));
                     }
-                } else {
-                    s.push_str(&format!(
-                        "      (shape (rect \"{fp_layer}\" {} {} {} {}))\n",
-                        -hw, -hh, hw, hh
-                    ));
                 }
                 s.push_str("      (attach off)\n    )\n");
                 s

@@ -89,9 +89,6 @@ pub struct Pad {
     pub heatsink: bool,
     #[serde(default)]
     pub mask_margin: f64,
-    /// A footprint can carry an SMD land on the opposite face.
-    #[serde(default)]
-    pub copper_side: Option<Side>,
     #[serde(default)]
     pub clearance: f64,
     /// Conservative local obstacle extents, separate from a custom pad's
@@ -102,14 +99,28 @@ pub struct Pad {
     #[serde(default)]
     pub rot_deg: f64,
     pub net_id: u32,
-    pub thru_hole: bool,
+    /// Resolved copper attachment: through-hole across all layers or SMD on a single face.
+    pub copper: PadCopper,
 }
 
-/// Copper face attachment of a pad, resolved against its parent footprint's side.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Copper face attachment of a pad, resolved once at load against its parent footprint's side.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PadCopper {
     Through,
     Smd(Side),
+}
+
+impl PadCopper {
+    pub fn is_through(self) -> bool {
+        matches!(self, Self::Through)
+    }
+
+    pub fn smd_side(self) -> Option<Side> {
+        match self {
+            Self::Through => None,
+            Self::Smd(side) => Some(side),
+        }
+    }
 }
 
 impl Pad {
@@ -124,13 +135,12 @@ impl Pad {
         )
     }
 
-    /// Resolve whether this pad is through-hole or SMD on a specific copper face.
-    pub fn copper(&self, footprint_side: Side) -> PadCopper {
-        if self.thru_hole {
-            PadCopper::Through
-        } else {
-            PadCopper::Smd(self.copper_side.unwrap_or(footprint_side))
-        }
+    pub fn is_thru_hole(&self) -> bool {
+        self.copper.is_through()
+    }
+
+    pub fn smd_side(&self) -> Option<Side> {
+        self.copper.smd_side()
     }
 
     /// Signed distance from `p` to this rotated rounded-rectangle pad centered at `center`.
@@ -545,10 +555,23 @@ impl Board {
                 let pad_rot = fp_cst_rots
                     .and_then(|v| v.get(pad_idx).copied())
                     .unwrap_or(0.0);
-                let thru_hole = matches!(
+                let copper = if matches!(
                     p.pad_type.as_deref(),
                     Some("thru_hole") | Some("np_thru_hole")
-                );
+                ) {
+                    PadCopper::Through
+                } else {
+                    let face = p
+                        .layers
+                        .iter()
+                        .find_map(|l| match l.as_str() {
+                            "F.Cu" => Some(Side::Front),
+                            "B.Cu" => Some(Side::Back),
+                            _ => None,
+                        })
+                        .unwrap_or(side);
+                    PadCopper::Smd(face)
+                };
                 let cst_net = fp_cst_nets.and_then(|v| v.get(pad_idx)).and_then(Option::as_ref);
                 let net_id = if let Some(PadNet::Quoted(name)) = cst_net {
                     intern_net(name)?
@@ -575,11 +598,6 @@ impl Board {
                         },
                     heatsink: p.property.as_deref() == Some("pad_prop_heatsink"),
                     mask_margin: p.solder_mask_margin.unwrap_or_default(),
-                    copper_side: p.layers.iter().find_map(|l| match l.as_str() {
-                        "F.Cu" => Some(Side::Front),
-                        "B.Cu" => Some(Side::Back),
-                        _ => None,
-                    }),
                     clearance: p.clearance.or(fp_clearance).unwrap_or_default(),
                     polygon_half_size: custom
                         .get(&(index, pad_idx))
@@ -587,7 +605,7 @@ impl Board {
                         .unwrap_or_default(),
                     rot_deg: pad_rot,
                     net_id,
-                    thru_hole,
+                    copper,
                 });
             }
 
@@ -1008,9 +1026,12 @@ impl Board {
                             .and_then(|fp| {
                                 fp.pads.iter().find(|pad| {
                                     let (u, v) = fp.pad_world_pos(pad);
-                                    let front = pad.copper_side.unwrap_or(fp.side) == Side::Front;
-                                    (pad.thru_hole || front == (side == "F"))
-                                        && (x - u).hypot(y - v) < 1e-5
+                                    let matches_side = match pad.copper {
+                                        PadCopper::Through => true,
+                                        PadCopper::Smd(Side::Front) => side == "F",
+                                        PadCopper::Smd(Side::Back) => side == "B",
+                                    };
+                                    matches_side && (x - u).hypot(y - v) < 1e-5
                                 })
                             })
                             .map_or(0, |pad| pad.net_id);

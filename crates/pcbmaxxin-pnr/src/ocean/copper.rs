@@ -63,7 +63,7 @@ impl PadClearance {
     fn new(pad: &pcbmaxxin_core::Pad, class: f64, rules: Option<&super::negotiated::Rules>) -> Self {
         match rules.map(|r| r.pad_clearance(pad, class)) {
             None => Self::Class,
-            Some(gap) if !pad.thru_hole && pad.clearance > 0. => Self::Exactly(gap),
+            Some(gap) if !pad.is_thru_hole() && pad.clearance > 0. => Self::Exactly(gap),
             Some(gap) => Self::AtLeast(gap),
         }
     }
@@ -557,16 +557,17 @@ impl<'a> Circuit<'a> {
         };
         for fp in &board.footprints {
             for pad in &fp.pads {
-                let mask = this.mask(match pad.copper_side.unwrap_or(fp.side) {
-                    Side::Front => "F.Cu",
-                    Side::Back => "B.Cu",
-                });
+                let layers = match pad.copper {
+                    pcbmaxxin_core::PadCopper::Through => this.all(),
+                    pcbmaxxin_core::PadCopper::Smd(Side::Front) => this.mask("F.Cu"),
+                    pcbmaxxin_core::PadCopper::Smd(Side::Back) => this.mask("B.Cu"),
+                };
                 let a = fp.pad_world_pos(pad);
                 let (sin, cos) = pad.rot_deg.to_radians().sin_cos();
                 let r = pad.corner_radius;
                 this.fixed.push(Body {
                     net: pad.net_id,
-                    layers: if pad.thru_hole { this.all() } else { mask },
+                    layers,
                     a,
                     b: a,
                     radius: r,
@@ -714,14 +715,15 @@ impl<'a> Circuit<'a> {
         let (sin, cos) = pad.rot_deg.to_radians().sin_cos();
         let (u, v) = rect.center();
         let a = (x + cos * u + sin * v, y - sin * u + cos * v);
-        let side = match pad.copper_side.unwrap_or(fp.side) {
-            Side::Front => "F.Cu",
-            Side::Back => "B.Cu",
+        let layers = match pad.copper {
+            pcbmaxxin_core::PadCopper::Through => self.all(),
+            pcbmaxxin_core::PadCopper::Smd(Side::Front) => self.mask("F.Cu"),
+            pcbmaxxin_core::PadCopper::Smd(Side::Back) => self.mask("B.Cu"),
         };
         let clearance = PadClearance::new(pad, self.gap(pad.net_id), Some(rules));
         self.fixed.push(Body {
             net: pad.net_id,
-            layers: if pad.thru_hole { self.all() } else { self.mask(side) },
+            layers,
             a,
             b: a,
             radius: 0.,

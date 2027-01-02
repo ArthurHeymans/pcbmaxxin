@@ -539,9 +539,10 @@ impl Spacing {
                 let hy = (pad.size_y * 0.5).max(pad.polygon_half_size[1]);
                 let own = grid.profile;
                 let margin = hx.hypot(hy) + gap + own.diameter.max(own.width) / 2. + grid.pitch;
-                let layer = match pad.copper_side.unwrap_or(fp.side) {
-                    Side::Front => 0,
-                    Side::Back => grid.layers.len() - 1,
+                let smd_layer = match pad.copper {
+                    pcbmaxxin_core::PadCopper::Through => None,
+                    pcbmaxxin_core::PadCopper::Smd(Side::Front) => Some(0),
+                    pcbmaxxin_core::PadCopper::Smd(Side::Back) => Some(grid.layers.len() - 1),
                 };
                 grid.visit(center, (margin, margin), |id, (x, y)| {
                     let (x, y) = (x - center.0, y - center.1);
@@ -556,7 +557,7 @@ impl Spacing {
                         - 1e-7
                     {
                         for l in 0..grid.layers.len() {
-                            if pad.thru_hole || l == layer {
+                            if smd_layer.is_none_or(|layer| l == layer) {
                                 mask.mark(Resource::Wire(l * grid.area + id));
                             }
                         }

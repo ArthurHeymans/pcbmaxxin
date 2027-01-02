@@ -18,13 +18,13 @@ pub(super) fn align(board: &Board, rules: &mut Rules) -> bool {
     let mut rows = Vec::new();
     for fp in &board.footprints {
         for (i, p) in fp.pads.iter().enumerate() {
-            if p.thru_hole || p.net_id == 0 || p.size_x.max(p.size_y) < LAND * p.size_x.min(p.size_y)
+            if p.is_thru_hole() || p.net_id == 0 || p.size_x.max(p.size_y) < LAND * p.size_x.min(p.size_y)
             {
                 continue;
             }
             let a = fp.pad_world_pos(p);
             for q in &fp.pads[..i] {
-                if q.thru_hole
+                if q.is_thru_hole()
                     || q.net_id == 0
                     || q.net_id == p.net_id
                     || p.size_x != q.size_x
@@ -135,7 +135,7 @@ impl PadExit<'_> {
             }
             for q in &ofp.pads {
                 if q.net_id == self.id
-                    || (!q.thru_hole && q.copper_side.unwrap_or(ofp.side) != self.pad_side)
+                    || q.smd_side().is_some_and(|side| side != self.pad_side)
                 {
                     continue;
                 }
@@ -376,8 +376,10 @@ pub(in crate::ocean::negotiated) fn leads(
         for (pi, p) in fp.pads.iter().enumerate() {
             // Skip thru-holes and custom polygon pads: a custom pad's bounding
             // box is not guaranteed conductive at its outer edge.
+            let Some(pad_side) = p.smd_side() else {
+                continue;
+            };
             if p.net_id == 0
-                || p.thru_hole
                 || p.polygon_half_size[0] > 0.
                 || p.polygon_half_size[1] > 0.
                 || polygons.contains_key(&(fi, pi))
@@ -398,7 +400,7 @@ pub(in crate::ocean::negotiated) fn leads(
             };
             let (width, search_width, own_gap, pitch, layer, area, layer_name) = {
                 let g = solver.grid.for_net(id);
-                let l = if p.copper_side.unwrap_or(fp.side) == Side::Front {
+                let l = if pad_side == Side::Front {
                     0
                 } else {
                     g.layers.len() - 1
@@ -413,7 +415,6 @@ pub(in crate::ocean::negotiated) fn leads(
                     g.layers[l].clone(),
                 )
             };
-            let pad_side = p.copper_side.unwrap_or(fp.side);
             let (sin, cos) = p.rot_deg.to_radians().sin_cos();
             let raw_axis = if p.size_x >= p.size_y {
                 (cos, -sin)
@@ -458,7 +459,7 @@ pub(in crate::ocean::negotiated) fn leads(
             };
             let crowded = mode == LeadMode::CrowdedAndTrapped
                 && fp.pads.iter().any(|q| {
-                    if q.net_id == id || q.net_id == 0 || q.thru_hole {
+                    if q.net_id == id || q.net_id == 0 || q.is_thru_hole() {
                         return false;
                     }
                     if (p.rot_deg - q.rot_deg).abs() > 1e-4 {

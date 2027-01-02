@@ -597,7 +597,7 @@ fn dense_array_windows(board: &Board, gap: f64) -> (bool, Vec<ArrayWindow>) {
                 p.corner_radius > 0.
                     && (p.size_x - p.size_y).abs() < 1e-6
                     && (p.size_x - 2. * p.corner_radius).abs() < 1e-6
-                    && !p.thru_hole
+                    && !p.is_thru_hole()
             })
             .collect();
         if balls.len() < 36 {
@@ -681,7 +681,7 @@ impl Rules {
     // KiCad lets a positive SMD override replace the class clearance, but
     // never the board minimum or an explicit routing constraint.
     pub(super) fn pad_clearance(&self, pad: &pcbmaxxin_core::Pad, class: f64) -> f64 {
-        if pad.thru_hole {
+        if pad.is_thru_hole() {
             let hole = if pad.net_id == 0 {
                 self.hole_clearance
             } else {
@@ -1250,7 +1250,7 @@ impl Rules {
                     fp.pads
                         .iter()
                         .filter(|p| {
-                            !p.thru_hole
+                            !p.is_thru_hole()
                                 && p.clearance > 0.
                                 && p.clearance.max(pad_floor) < c.normal.gap
                                 && p.size_x.min(p.size_y) < width + pitch
@@ -1262,7 +1262,7 @@ impl Rules {
         // Polygon lands can have a sub-grid anchor. Avoid wasting an
         // extra cell of clearance in their escape channels. Round up to nm.
         let small_anchor = board.footprints.iter().flat_map(|fp| &fp.pads).any(|p| {
-            !p.thru_hole && p.size_x.max(p.size_y) < pitch && p.polygon_half_size != [0., 0.]
+            !p.is_thru_hole() && p.size_x.max(p.size_y) < pitch && p.polygon_half_size != [0., 0.]
         });
         let pitch = if fine_leads || small_anchor {
             let spacing = width + clearance;
@@ -1578,11 +1578,12 @@ impl Crossover {
             let land = |net, x: f64| {
                 fp.pads.iter().find(|pad| {
                     let (s, h) = axes(fp.pad_world_pos(pad));
-                    !pad.thru_hole
-                        && pad.net_id == net
-                        && (s - x).abs() < 1e-6
-                        && (h - v).abs() < 1e-6
-                        && (pad.copper_side.unwrap_or(fp.side) == Side::Front) == (a.mask == 1)
+                    pad.smd_side().is_some_and(|side| {
+                        pad.net_id == net
+                            && (s - x).abs() < 1e-6
+                            && (h - v).abs() < 1e-6
+                            && (side == Side::Front) == (a.mask == 1)
+                    })
                 })
             };
             let Some(first) = land(pair.0, u) else {
@@ -2038,14 +2039,10 @@ fn selected_requests(
     let pairs = differential_pairs(board);
     let mut groups = BTreeMap::<u32, Vec<Pin>>::new();
     let all = (1 << grid.layers.len()) - 1;
-    let pad_mask = |fp: &pcbmaxxin_core::Footprint, pad: &pcbmaxxin_core::Pad| {
-        if pad.thru_hole {
-            all
-        } else if pad.copper_side.unwrap_or(fp.side) == Side::Front {
-            1
-        } else {
-            1 << (grid.layers.len() - 1)
-        }
+    let pad_mask = |_fp: &pcbmaxxin_core::Footprint, pad: &pcbmaxxin_core::Pad| match pad.copper {
+        pcbmaxxin_core::PadCopper::Through => all,
+        pcbmaxxin_core::PadCopper::Smd(Side::Front) => 1,
+        pcbmaxxin_core::PadCopper::Smd(Side::Back) => 1 << (grid.layers.len() - 1),
     };
     for fp in &board.footprints {
         // Group physically overlapping same-net copper pads in this footprint
@@ -2139,10 +2136,10 @@ fn selected_requests(
                     // artwork. Enter through an overlapping plated land of the
                     // same pin instead. Never assume equal numbers imply contact.
                     if access == 0
-                        && !pad.thru_hole
+                        && !pad.is_thru_hole()
                         && !pad.name.is_empty()
                         && let Some(hole) = fp.pads.iter().find(|p| {
-                            p.thru_hole
+                            p.is_thru_hole()
                                 && p.net_id == net_id
                                 && p.name == pad.name
                                 && pad_sdf(center, pad, fp.pad_world_pos(p)) + 1e-6
@@ -2502,7 +2499,7 @@ fn register_plane_anchors(
     let mut anchors: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
     for fp in &board.footprints {
         for p in &fp.pads {
-            if !p.thru_hole || p.net_id == 0 {
+            if !p.is_thru_hole() || p.net_id == 0 {
                 continue;
             }
             if !board

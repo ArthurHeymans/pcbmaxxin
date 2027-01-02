@@ -546,7 +546,7 @@ pub fn evaluate_board(board: &Board, knobs: &Knobs) -> (LayoutMetrics, Congestio
         }
         let rad = fp.rot_deg.to_radians();
         for pad in &fp.pads {
-            if pad.thru_hole || pad.net_id == 0 {
+            if pad.is_thru_hole() || pad.net_id == 0 {
                 continue;
             }
             // Only rectangular/oblong SMD pads have a well-defined long axis.
@@ -926,20 +926,24 @@ impl NetGraph {
             for pad in fp.pads.iter().filter(|p| p.net_id == net_id) {
                 let (wx, wy) = fp.pad_world_pos(pad);
                 let (x, y) = (um(wx), um(wy));
-                if pad.thru_hole {
-                    let ids: Vec<usize> = (0..nlayers).map(|l| g.intern((l, x, y))).collect();
-                    for i in 0..ids.len() {
-                        for j in i + 1..ids.len() {
-                            g.adj[ids[i]].push((ids[j], 0.0, 0));
-                            g.adj[ids[j]].push((ids[i], 0.0, 0));
+                match pad.copper {
+                    crate::PadCopper::Through => {
+                        let ids: Vec<usize> = (0..nlayers).map(|l| g.intern((l, x, y))).collect();
+                        for i in 0..ids.len() {
+                            for j in i + 1..ids.len() {
+                                g.adj[ids[i]].push((ids[j], 0.0, 0));
+                                g.adj[ids[j]].push((ids[i], 0.0, 0));
+                            }
                         }
                     }
-                } else if nlayers > 0 {
-                    let l = match pad.copper_side.unwrap_or(fp.side) {
-                        Side::Front => 0,
-                        Side::Back => nlayers - 1,
-                    };
-                    g.intern((l, x, y));
+                    crate::PadCopper::Smd(side) if nlayers > 0 => {
+                        let l = match side {
+                            Side::Front => 0,
+                            Side::Back => nlayers - 1,
+                        };
+                        g.intern((l, x, y));
+                    }
+                    crate::PadCopper::Smd(_) => {}
                 }
             }
         }
@@ -989,14 +993,10 @@ impl NetGraph {
     }
 
     fn pad_nodes(&self, board: &Board, fp: &crate::Footprint, pad: &crate::Pad) -> Vec<usize> {
-        let allowed_layer = if pad.thru_hole {
-            None
-        } else {
-            let side = pad.copper_side.unwrap_or(fp.side);
-            match side {
-                Side::Front => Some(0),
-                Side::Back => Some(board.copper_layers.len().saturating_sub(1)),
-            }
+        let allowed_layer = match pad.copper {
+            crate::PadCopper::Through => None,
+            crate::PadCopper::Smd(Side::Front) => Some(0),
+            crate::PadCopper::Smd(Side::Back) => Some(board.copper_layers.len().saturating_sub(1)),
         };
         let mut out = Vec::new();
         for (idx, &(l, x_um, y_um)) in self.nodes.iter().enumerate() {
@@ -1121,14 +1121,15 @@ pub fn bypass_loops(board: &Board) -> Vec<BypassLoop> {
             return false;
         }
         let (wx, wy) = fp.pad_world_pos(pad);
-        let pad_layer = match pad.copper_side.unwrap_or(fp.side) {
-            Side::Front => front_layer,
-            Side::Back => back_layer,
-        };
         let probe = (pad.size_x.max(pad.size_y) * 0.5) + 0.25;
-        pours
-            .iter()
-            .any(|p| (pad.thru_hole || p.layer == pad_layer) && pour_touches(p, wx, wy, probe))
+        pours.iter().any(|p| {
+            let layer_ok = match pad.copper {
+                crate::PadCopper::Through => true,
+                crate::PadCopper::Smd(Side::Front) => p.layer == front_layer,
+                crate::PadCopper::Smd(Side::Back) => p.layer == back_layer,
+            };
+            layer_ok && pour_touches(p, wx, wy, probe)
+        })
     };
     let mut graphs: HashMap<u32, NetGraph> = HashMap::new();
     let mut results = Vec::new();

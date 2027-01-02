@@ -111,17 +111,18 @@ impl Copper {
                 let xy = grid.at((x, y));
                 let (w, h) = pad.world_size();
                 let (sin, cos) = pad.rot_deg.to_radians().sin_cos();
-                let side = match pad.copper_side.unwrap_or(fp.side) {
-                    Side::Front => 0,
-                    Side::Back => grid.layers.len() - 1,
+                let smd_layer = match pad.copper {
+                    pcbmaxxin_core::PadCopper::Through => {
+                        copper.through[xy] = true;
+                        None
+                    }
+                    pcbmaxxin_core::PadCopper::Smd(Side::Front) => Some(0),
+                    pcbmaxxin_core::PadCopper::Smd(Side::Back) => Some(grid.layers.len() - 1),
                 };
-                if pad.thru_hole {
-                    copper.through[xy] = true;
-                }
                 let lo = grid.at((x - w / 2., y - h / 2.));
                 let hi = grid.at((x + w / 2., y + h / 2.));
                 for l in 0..grid.layers.len() {
-                    if !pad.thru_hole && l != side {
+                    if smd_layer.is_some_and(|side| l != side) {
                         continue;
                     }
                     let base = l * grid.area;

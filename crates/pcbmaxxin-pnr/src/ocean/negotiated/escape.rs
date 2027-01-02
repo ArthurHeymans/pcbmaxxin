@@ -13,7 +13,10 @@ fn nm(x: f64) -> i64 {
 fn rows(fp: &Footprint) -> impl Iterator<Item = (usize, i64, Vec<(i64, usize)>)> {
     let mut rows = BTreeMap::<_, Vec<_>>::new();
     for (i, p) in fp.pads.iter().enumerate() {
-        if p.thru_hole || (p.rot_deg - (p.rot_deg / 90.).round() * 90.).abs() > 1e-6 {
+        let Some(side) = p.smd_side() else {
+            continue;
+        };
+        if (p.rot_deg - (p.rot_deg / 90.).round() * 90.).abs() > 1e-6 {
             continue;
         }
         let (w, h) = p.world_size();
@@ -22,7 +25,7 @@ fn rows(fp: &Footprint) -> impl Iterator<Item = (usize, i64, Vec<(i64, usize)>)>
         }
         let (x, y) = fp.pad_world_pos(p);
         let axis = usize::from(h < w);
-        let front = p.copper_side.unwrap_or(fp.side) == Side::Front;
+        let front = side == Side::Front;
         rows.entry((axis, front, nm([y, x][axis]), nm(w.min(h))))
             .or_default()
             .push((nm([x, y][axis]), i));
@@ -406,7 +409,7 @@ fn blocked(board: &Board, grid: &Grid) -> BTreeMap<(usize, usize), (i8, i8)> {
             grid.layers.len() - 1
         };
         for (pi, pad) in fp.pads.iter().enumerate() {
-            if pad.net_id == 0 || counts[&pad.net_id] < 2 || pad.thru_hole {
+            if pad.net_id == 0 || counts[&pad.net_id] < 2 || pad.is_thru_hole() {
                 continue;
             }
             let (w, h) = pad.world_size();
@@ -454,7 +457,7 @@ pub fn shift_passives(
         for fp in &board.footprints {
             if fp.side != ic.side
                 || fp.pads.len() != 2
-                || fp.pads.iter().any(|p| p.thru_hole)
+                || fp.pads.iter().any(pcbmaxxin_core::Pad::is_thru_hole)
                 || !fp.refdes.starts_with(['R', 'C'])
                 || !fp.refdes[1..].bytes().all(|c| c.is_ascii_digit())
                 || board.doc.ast().footprints[fp.index].locked
