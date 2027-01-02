@@ -3,7 +3,7 @@
 use super::{NetClasses, Point, Profile, RoutingScope, Rules};
 use crate::ocean::{pt_seg_dist, seg_seg_dist};
 use pcbmaxxin_core::{Board, Rect, Side};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 pub(super) const WALL: u32 = u32::MAX;
@@ -432,7 +432,9 @@ impl Stencil {
 pub(super) struct Grid {
     pub profile: Profile,
     wider: Vec<Grid>,
-    members: Vec<u32>,
+    /// Nets assigned to this view, mapped to their declared class profile
+    /// (which may be narrower than `profile` when the cell budget merges views).
+    members: HashMap<u32, Profile>,
     pub nx: usize,
     pub ny: usize,
     pub layers: Vec<String>,
@@ -723,17 +725,18 @@ impl Grid {
             grid.wider.push(view);
         }
         for (&(profile, count), &index) in profiles.iter().zip(&of) {
-            let width = grid.wider[index].profile.width;
-            if width != profile.width {
+            let merged = grid.wider[index].profile;
+            if merged != profile {
                 eprintln!(
-                    "[grid] cell budget widened {count} nets from {} to {width} mm",
-                    profile.width
+                    "[grid] cell budget merged {count} nets from w/d/dr/g {:.3}/{:.3}/{:.3}/{:.3} into {:.3}/{:.3}/{:.3}/{:.3} mm view (emitting at declared class)",
+                    profile.width, profile.diameter, profile.drill, profile.gap,
+                    merged.width, merged.diameter, merged.drill, merged.gap
                 );
             }
         }
         for (id, p) in active_assigned() {
             let i = profiles.iter().position(|&(q, _)| q == p)?;
-            grid.wider[of[i]].members.push(id);
+            grid.wider[of[i]].members.insert(id, p);
         }
         let profiles: Vec<_> = grid.views().map(|g| g.profile).collect();
         let stencils = |view: &Grid| -> Option<Vec<Stencil>> {
@@ -753,8 +756,17 @@ impl Grid {
     pub fn for_net(&self, net: u32) -> &Grid {
         self.wider
             .iter()
-            .find(|g| g.members.contains(&net))
+            .find(|g| g.members.contains_key(&net))
             .unwrap_or(self)
+    }
+
+    /// Declared class profile for copper emission. May be narrower than the
+    /// merged search view when the cell budget combines class views; narrower
+    /// copper on the same centerline preserves every clearance checked in search.
+    pub(super) fn emitted_profile(&self, net: u32) -> Profile {
+        self.views()
+            .find_map(|g| g.members.get(&net).copied())
+            .unwrap_or(self.profile)
     }
 
     pub fn views(&self) -> impl Iterator<Item = &Grid> {
@@ -899,7 +911,7 @@ impl Grid {
         let mut grid = Self {
             profile,
             wider: Vec::new(),
-            members: Vec::new(),
+            members: HashMap::new(),
             nx,
             ny,
             area,
@@ -1802,7 +1814,7 @@ impl Grid {
     pub fn view_of(&self, net: u32) -> usize {
         self.wider
             .iter()
-            .position(|g| g.members.contains(&net))
+            .position(|g| g.members.contains_key(&net))
             .map_or(0, |i| i + 1)
     }
 
@@ -2209,6 +2221,46 @@ mod tests {
         assert!(pitch <= 0.113, "expected <= 0.113 mm, got {pitch}");
         assert!(Grid::fits_region(large, 10, pitch, MAX_HOLES));
         assert!(!Grid::fits_region(large, 10, pitch - 0.001, MAX_HOLES));
+    }
+
+    #[test]
+    fn merged_class_view_emits_declared_profile() {
+        use super::super::{Edges, Path as RoutePath};
+
+        let file = Path::new("tests/fixtures/rectangle.kicad_pcb");
+        let mut board = Board::load(file).unwrap();
+        board.outline = Rect { x0: 0., y0: 0., x1: 200., y1: 130. };
+        let mut rules = Rules::for_project(&board, &Knobs::default(), file, 0.15, false).unwrap();
+        rules.pitch = 0.15;
+        let narrow = Profile { width: 0.13, diameter: 0.45, drill: 0.2, gap: 0.13 };
+        let wide = Profile { width: 0.4, diameter: 0.8, drill: 0.4, gap: 0.2 };
+        let normal = Profile { width: 0.2, diameter: 0.6, drill: 0.3, gap: 0.2 };
+        let net_narrow = 1;
+        let net_wide = 2;
+        rules.classes = Some(NetClasses {
+            normal,
+            exceptions: [(net_narrow, narrow), (net_wide, wide)].into(),
+        });
+        let scope = RoutingScope::full(&board, rules);
+        let grid = Grid::routing_in(&board, &scope, None).unwrap();
+
+        // Cell budget merges both exception classes into one wider search view,
+        // while copper emission keeps each net's declared class dimensions.
+        assert_eq!(grid.wider.len(), 1);
+        assert_eq!(grid.for_net(net_narrow).profile, wide);
+
+        let a = grid.at((1.0, 1.0));
+        let b = a + 1;
+        let c = b + grid.area;
+        let path = RoutePath { task: 0, nodes: vec![a, b, c], drills: vec![b % grid.area] };
+        let mut edges = Edges::new(std::slice::from_ref(&path));
+        let (mut tracks, mut vias) = (Vec::new(), Vec::new());
+        path.emit(net_narrow, &grid, &mut tracks, &mut vias, &mut edges);
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].width, narrow.width);
+        assert_eq!(vias.len(), 1);
+        assert_eq!(vias[0].size, narrow.diameter);
+        assert_eq!(vias[0].drill, narrow.drill);
     }
 }
 

@@ -386,7 +386,7 @@ impl Blocked {
         let board = solver.board;
         let scope = solver.scope;
         // The copper this net tried, with its class dimensions.
-        let own = solver.grid.for_net(n.id).profile;
+        let own = solver.grid.emitted_profile(n.id);
         let mut failure = Self {
             net: solver.board.net_name_by_id[&n.id].clone(),
             missing_branches: (0..n.tasks.len())
@@ -479,29 +479,6 @@ enum Mode {
     /// The nets around laid pairs. Missing branches are left out, and KiCad
     /// must judge the opens.
     Remainder,
-}
-
-fn check_class_widths(
-    board: &Board,
-    grid: &super::Grid,
-    rules: &Rules,
-    ids: impl IntoIterator<Item = u32>,
-) -> Result<()> {
-    let Some(classes) = &rules.classes else {
-        return Ok(());
-    };
-    for id in ids {
-        let requested = classes.profile(id).width;
-        let actual = grid.for_net(id).profile.width;
-        if actual != requested {
-            return Err(format!(
-                "{}: grid budget would change class width from {requested} to {actual} mm",
-                board.net_name_by_id[&id]
-            )
-            .into());
-        }
-    }
-    Ok(())
 }
 
 fn strict_plane_for(board: &Board, rules: &Rules, task: Option<&Task>) -> bool {
@@ -647,7 +624,6 @@ fn group_once(
                 .collect();
             return Err(format!("{missing:?}: no routable terminal pair").into());
         }
-        check_class_widths(board, &solver.grid, rules, nets.iter().map(|n| n.id))?;
         for n in &nets {
             if !matches!(t.route, Route::Power { .. })
                 && n.tasks.iter().any(|j| matches!(j.goal, Goal::Plane))

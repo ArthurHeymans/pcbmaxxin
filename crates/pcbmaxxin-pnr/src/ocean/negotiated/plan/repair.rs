@@ -276,12 +276,6 @@ impl Site<'_> {
         } else {
             self.scope.clone()
         };
-        super::check_class_widths(
-            board,
-            &self.grid,
-            scope.rules(),
-            std::iter::once(target).chain(movable.iter().copied()),
-        )?;
         let requests = selected_requests(&self.grid, board, scope.rules(), |n| {
             n == target || movable.contains(&n)
         });

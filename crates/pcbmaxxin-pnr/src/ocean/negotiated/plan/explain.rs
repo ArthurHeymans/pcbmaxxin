@@ -271,5 +271,5 @@ fn diagnose(
         "independent_branch_probes"
     };
     json!({"verified":false,"net":net,"scope":scope,"pitch_mm":grid.pitch,
-        "width_mm":grid.profile.width,"clearance_mm":grid.profile.gap,"layers":layers,"branches":branches,"blockers":blockers})
+        "search_width_mm":grid.profile.width,"search_clearance_mm":grid.profile.gap,"layers":layers,"branches":branches,"blockers":blockers})
 }

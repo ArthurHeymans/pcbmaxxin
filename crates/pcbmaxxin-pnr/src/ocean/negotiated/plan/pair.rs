@@ -460,7 +460,7 @@ pub(super) fn route(solver: &mut Solver<'_>, nets: &mut [Net], gap: f64) -> Resu
     // The grid reserves ordinary clearance around each leg. Search there and
     // let the continuous fit close the last step to a tighter declared gap.
     let gap = gap.max(solver.rules.net_gap(nets[0].id));
-    if solver.grid.view_of(nets[0].id) != solver.grid.view_of(nets[1].id) {
+    if solver.grid.emitted_profile(nets[0].id) != solver.grid.emitted_profile(nets[1].id) {
         return Err("pair nets have different net class dimensions".into());
     }
     let g = solver.grid.for_net(nets[0].id);
